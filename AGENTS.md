@@ -21,7 +21,7 @@
 1. **【INV-01 · 无 AI 完整性红线】** `MUST` 保证在未配置任何 AI API Key 的情况下，所有传统启动器能力（安装、多源下载、三类登录、0ms 中文搜索、Mod 关系图体检、0 AI 补齐确定性缺前置、0 AI 批量更新 Mod、15 条离线规则崩溃诊断与导出脱敏报告、存档保护）100% 独立可用；`MUST NOT` 弹窗催促配置 AI。
 2. **【INV-02 · 单向依赖与领地隔离】** `dmc-protocol` `MUST NOT` 依赖任何业务 Crate；4 个业务插件 Crate（`infra` / `mc` / `content` / `harness`）之间 `MUST NOT` 直接互相引用内部实现，跨模块协作一律通过 `dmc-kernel` 注册的 Service Trait 或统一 Command 网关。并行 Agent `MUST NOT` 私自修改非自己领地目录的文件。
 3. **【INV-03 · 插件可逆生命周期】** 所有 L1 插件在 `apply()` 中注册的服务、Command、监听、后台任务、UI Slot `MUST` 绑定到本插件 `EffectScope`，禁用或启动失败时 `MUST` 严格按逆序（LIFO）全部清理零残留。
-4. **【INV-04 · 动态三级风控与 GUI 真身防冒充】** 风险评估 `MUST` 由 L0 `SecurityGateway` 按「命令 + 实际目标路径」动态判定（`MUST NOT` 仅凭命令名静态布尔值判断）。Level 3（删/覆写 `saves/`、删正式实例、越沙盒改系统文件）`MUST` 仅接受经私密管道 `gui_session_secret` 或 OS 内核对端进程路径校验（`LOCAL_PEERPID`/`SO_PEERCRED`/`GetNamedPipeClientProcessId`）认证过的唯一受信 GUI 回复且校验 `approval_nonce`；CLI 等超时 60s（可 `--timeout`）。
+4. **【INV-04 · 动态三级风控与 GUI 真身防冒充】** 风险评估 `MUST` 由 L0 `SecurityGateway` 按「命令 + 实际目标路径」动态判定（`MUST NOT` 仅凭命令名静态布尔值判断）；实例内命令越出沙盒边界 `MUST` 直接硬拒 `SANDBOX_VIOLATION`，仅显式宿主机系统路径操作（如切换 `DataRoot`、外部目录导入）进入 Level 3。Level 3（删/覆写 `saves/`、删正式实例、显式宿主机路径操作）`MUST` 仅接受经私密管道 `gui_session_secret` 或 OS 内核对端进程路径校验（`LOCAL_PEERPID`/`SO_PEERCRED`/`GetNamedPipeClientProcessId`）认证过的唯一受信 GUI 回复且校验 `approval_nonce`；CLI 等超时 60s（可 `--timeout`）。
 5. **【INV-05 · 5 出口全局脱敏与私有加密凭据】** 所有令牌、API Key、代理账密 `MUST` 存于 `<AppDir>/credentials.enc`（Unix `0600` / Win 当前用户 ACL + `XChaCha20-Poly1305`），且在 ① 游戏日志 ② Tool Result ③ Session JSONL ④ LLM 请求 ⑤ 错误导出报告（含路径 `<USER_HOME>` 匿名化）这 5 个出口前 `MUST` 全部经 L0 脱敏；`MUST NOT` 将真实 Microsoft Client ID / API Key 明文提交进仓库。
 6. **【INV-06 · 副本隔离与只读大包防写穿】** AI 试启动排错 `MUST` 默认在 `<DataRoot>/clones/<clone_id>/` 执行且 `MUST NOT` 复制 `saves/`；副本中只读大包（`.jar`/资源包/光影包）在无 CoW 平台用同盘硬链接 + OS 只读位保护，内核与插件 `MUST NOT` 原地 `open(O_WRONLY)` 修改任何 `.jar`/`.zip`，替换一律走新建临时文件 + 原子 `rename` 或 `unlink`。副本在「应用」或「丢弃」后 `MUST` 立即删除（用完即焚）。
 7. **【INV-07 · 多文件写入 WAL 崩溃恢复与回收区预检】** `apply_clone` 与 `snapshot.rollback` `MUST` 走 `instance_transactions`（`PREPARING → APPLYING → DONE`），崩溃重启未达 `DONE` 时 `MUST` 自动回退至完整旧实例并在恢复期将实例置为 `RECOVERING` 锁启动。移除/替换旧 Mod `MUST` 先同盘原子 `rename` 移入 `<DataRoot>/trash/blobs/`（淘汰时优先保留 `has_remote_source = 0` 本地绝版 Mod）；回滚动任何文件前 `MUST` 先做完整性预检，缺文件立即返回 `ROLLBACK_MISSING_FILES`。
@@ -40,10 +40,10 @@
 | 波次 / 战线 | 独占写入目录 | 必读规格文档 | 核心验收门禁 |
 | :--- | :--- | :--- | :--- |
 | **Wave 0（底座）** | `Cargo.toml`, `crates/dmc-protocol/`, `crates/dmc-kernel/` | `docs/PLUGIN_KERNEL.md`, `docs/PROTOCOL.md`, `docs/STORAGE_SCHEMA.md` | 插件 5 状态机/逆序清理、5 出口脱敏、三级风控单测全绿 |
-| **Wave 1 · A（基建）** | `crates/dmc-plugins-infra/` | `docs/ECOSYSTEM.md`, `docs/STORAGE_SCHEMA.md`, `docs/PROTOCOL.md` | 微软 Mock 双模式、断网回收区回滚/预检、热关 BMCLAPI 换源/0 源暂停 |
-| **Wave 1 · B（MC 运行）** | `crates/dmc-plugins-mc/` | `docs/ECOSYSTEM.md`, `docs/STORAGE_SCHEMA.md` | Java 25 / Rosetta 匹配、5 大核心启动、WAL 故障注入断电回退旧实例 |
-| **Wave 1 · C（体检崩报）** | `crates/dmc-plugins-content/` | `docs/INSPECTOR_CRASH_SPEC.md`, `docs/ECOSYSTEM.md` | `fabric-api.jar` 套娃 0 误报、0 AI 补前置、15 类崩报规则与脱敏 `.zip` |
-| **Wave 1 · D（AI 大脑）** | `crates/dmc-harness/` | `docs/HARNESS_SPEC.md`, `docs/WORKFLOWS.md`, `docs/PROTOCOL.md` | 前缀序列化字节 100% 稳定、悬空 `tool_call` 幂等补全、连错 4 轮早停 |
+| **Wave 1 · A（基建）** | `crates/dmc-plugins-infra/` | `docs/PLUGIN_KERNEL.md`, `docs/ECOSYSTEM.md`, `docs/STORAGE_SCHEMA.md`, `docs/PROTOCOL.md` | 微软 Mock 双模式、断网回收区回滚/预检、热关 BMCLAPI 换源/0 源暂停 |
+| **Wave 1 · B（MC 运行）** | `crates/dmc-plugins-mc/` | `docs/PLUGIN_KERNEL.md`, `docs/ECOSYSTEM.md`, `docs/STORAGE_SCHEMA.md` | Java 25 / Rosetta 匹配、5 大核心启动、WAL 故障注入断电回退旧实例 |
+| **Wave 1 · C（体检崩报）** | `crates/dmc-plugins-content/` | `docs/PLUGIN_KERNEL.md`, `docs/INSPECTOR_CRASH_SPEC.md`, `docs/ECOSYSTEM.md` | `fabric-api.jar` 套娃 0 误报、0 AI 补前置、15 类崩报规则与脱敏 `.zip` |
+| **Wave 1 · D（AI 大脑）** | `crates/dmc-harness/` | `docs/PLUGIN_KERNEL.md`, `docs/HARNESS_SPEC.md`, `docs/WORKFLOWS.md`, `docs/PROTOCOL.md` | 前缀序列化字节 100% 稳定、悬空 `tool_call` 幂等补全、连错 4 轮早停 |
 | **Wave 1 · E（桌面 GUI）** | `apps/desktop/` | `docs/GUI_SPEC.md`, `docs/PROTOCOL.md`, `docs/PLUGIN_KERNEL.md` | 新构成主义审美（纸底/墨黑/单信号色钴蓝&朱红/1px细线/微纸纹/准星与斜线进度条/等宽数字）、单屏零滚动、精密微倒角（8/6/4/2px）、去 AI 味、PCL 级动效、OLED 主题、颜文字开关、取消勾选黄条、L3 60s 倒计时弹窗 |
 | **Wave 2（总装）** | `crates/dmc-daemon/`, `crates/dmc-cli/` | `docs/PROTOCOL.md`, `docs/ECOSYSTEM.md` | OS 对端真身防冒充（拦截伪造 GUI）、三程序同包握手自愈、CLI 退出码 0–4 |
 | **Wave 3（总验收）** | 集成测试与跨端打包 | `docs/DESIGN.md` (§7), `docs/ROADMAP_PHASE1.md` | macOS Apple Silicon + Windows x64 实机全过 Tier 1（2 旅程 + 底线 A~E） |
