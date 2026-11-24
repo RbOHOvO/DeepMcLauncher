@@ -13,9 +13,9 @@ status: locked
 > 🧭 导航：[返回总目录与名词词典](./README.md) · 上一篇：[硬盘文件与数据库](./STORAGE_SCHEMA.md) · 下一篇：[体检算法与离线崩报](./INSPECTOR_CRASH_SPEC.md)
 >
 > **⚡ 30 秒看懂本篇**：
-> * **深度对齐 `dsh` 与 DeepSeek**：只追加日记本支持断点续跑（带幂等键防重跑）和历史分叉；严格遵守 DeepSeek `reasoning_content` 同轮回传、跨轮剥离铁律。
-> * **省钱近 10 倍的 90%+ 缓存优化**：三段静动分层 + `BTreeMap` 死排序 + 8–12 KB 大产物外置落盘 + 顶栏实时显示缓存命中率。
-> * **让模型更聪明还不烧钱**：精简 ~15–20 个高内聚工具、Rust 预消化体检单、报错带纠偏线索、只读并发、75%–80% 防失忆压缩与 60 轮软熔断 / 4 轮原地打转早停。
+> * **深度对齐 `dsh` 与多模型思考链**：只追加日记本支持断点续跑（先刷盘再记幂等账本防重跑、取消绝不篡改已落盘操作）和历史分叉；按模型/供应商配置 `ReasoningReplayPolicy`（DeepSeek 思考模式配工具时完整保留历史 `reasoning_content` 防 HTTP 400）。
+> * **确定性前缀工程 + 可回读大产物**：三段静动分层 + `BTreeMap` 内容寻址冻结工具字节（硬性字节稳定门禁）+ 8–12 KB 大产物外置并通过 `artifact.read` 会话授权分页回读；云端缓存命中率作为分模型/分场景的观测指标，以**真实修崩溃成功率、单次成功修复成本、无进展轮数**为核心验收。
+> * **让模型更聪明还不烧钱**：精简 ~15–20 个高内聚工具、Rust 预消化体检单、报错带纠偏线索、同目标读写屏障并发、闭合批次边界压缩与 60 轮软熔断 / 4 轮原地打转早停。
 
 ---
 
@@ -45,7 +45,7 @@ AI 干的每一件事，都按时间顺序一行行追加写进 `.jsonl` 文本�
 | `compaction` | 记忆压缩检查点 | 压缩后的工作记忆卡片（旧行仍留着，以后只从这里往后读） |
 | `feedback_requested` | 弹给玩家的卡片 | 审批卡片、蓝图确认卡、副本对比卡的内容 |
 | `feedback_resolved` | 玩家点的按钮 | 你点了同意、拒绝、超时取消，还是选了哪几项 |
-| `turn_snapshot_ref` | 本轮快捷撤回锚点 | 绑定 `{ snapshot_id, instance_id, after_rev }`，对齐 `instances.mutation_rev` 判定撤回有效性（详见第 10.3 节） |
+| `turn_snapshot_ref` | 本轮快捷撤回锚点 | 绑定连续修订段 `{ snapshot_id, instance_id, base_rev, last_rev, interrupted_by_external_write, target_fingerprints }`，遇跨写者插队立刻切断一键撤回（详见第 10.3 节） |
 
 ### 崩溃重启续跑（防重跑）& 历史分叉（Fork）
 * **断点续跑（Resume）与防崩溃重跑**：
@@ -57,20 +57,26 @@ AI 干的每一件事，都按时间顺序一行行追加写进 `.jsonl` 文本�
 
 ---
 
-## 3. 兼容各家模型 & 对齐 DeepSeek 思考链的铁律
+## 3. 兼容各家模型 & 按供应商适配思考链回放策略
 
 * **OpenAI 兼容接口全通吃**：支持自定义网址和模型名（DeepSeek / OpenAI / OpenRouter / 本地 Ollama），流式解析思考链、正文和工具调用，同时兼容部分本地模型的 `<think>...</think>` 标签。
-* **DeepSeek 推理模型（`deepseek-reasoner`）的黄金协议**：
-  1. **同一轮连环调工具期间**：AI 思考 → 调工具 1 → 看结果 → 再思考 → 调工具 2，这中间产生的 `reasoning_content` **必须原封不动回传给 DeepSeek**，保证它的推理脉络不断裂，发挥 100% 实力；
-  2. **你发下一句新消息之后**：上一轮的旧思考链自动从发给模型的请求里剥离掉（日记本里依然完整留着给你看），省下大量 Token 钱。
+* **按供应商/模型自动选择思考链回放策略（`ReasoningReplayPolicy`）**：
+  * 不同模型厂商对历史 `reasoning_content` 的接口协议并不相同，**绝不能写死“跨 User Turn 一律剥离”**——例如 DeepSeek 官方 Thinking Mode 规范明确要求，当请求携带 `tools` 时，后续轮次必须完整回传先前各轮的 `reasoning_content`，盲目剥离会直接触发 **HTTP 400**！
+  * 因此 Harness 按 `(provider, model, api_mode, protocol_version)` 自动匹配 **`ReasoningReplayPolicy`**，并与 SQLite `ai_profiles.reasoning_replay_policy`（`'auto' | 'preserve_across_turns_with_tools' | 'current_user_turn_only' | 'omit'`）完全对应（精确枚举与规则见第 10.2.4 节）：
+    1. **自动匹配（`'auto'`，默认）**：DeepSeek 思考模式配工具自动解析为 **`PreserveAcrossTurnsWithTools`**（`'preserve_across_turns_with_tools'`），跨 User Turn 完整回传先前各轮的 `reasoning_content`，杜绝第二轮续聊炸 400；
+    2. **仅当前轮回传（`'current_user_turn_only'` / `CurrentUserTurnOnly`）** / **不回传（`'omit'` / `Omit`）**：分别适配支持跨轮剥离的模型与常规非推理模型；
+  * **脱敏安全永远优先于原文回放**：如果某段思考链触发了 L0 凭据脱敏（命中 `<REDACTED:...>`）且改写原文会破坏供应商签名/回放校验，**严禁为了凑协议而回传未脱敏原文**，必须立刻截断原文回放，改为从已脱敏摘要开启新上下文。
 * **界面呈现对齐 `dsh`**：思考链和每一步工具的入参/出参都作为清晰的轨迹节点展示，随时可看可折叠。
 * **双模型省钱分流**：默认填一个模型就能开箱即用；进阶玩家可以在设置里配第二个便宜快模型（`lightweight`），专门负责做记忆压缩、翻译简介和跑简单检索小弟，主模型（`primary`）只干动脑子的重活。
 
 ---
 
-## 4. 极致缓存命中优化（目标：90%–97%+，API 省钱近 10 倍）
+## 4. 确定性前缀缓存工程与大产物按需回读
 
-DeepSeek 的硬盘上下文缓存（Context Caching）和主流大模型的 KV Cache 都有一条铁律：**「从第 0 个字开始，必须一字不差完全一样」**（Prefix Exact Match）。只要开头改了一个字或字段顺序抖动了一下，后面几万字的缓存就会瞬间报废。为了把命中率拉满，我们立下 **4 条缓存铁律**：
+DeepSeek 的硬盘上下文缓存（Context Caching）和主流大模型的 KV Cache 都有一条铁律：**「从第 0 个字开始，必须一字不差完全一样」**（Prefix Exact Match）。只要开头改了一个字或字段顺序抖动了一下，前面几万字的缓存就会瞬间报废。为了在客户端侧做到极致稳定，同时避免把不受客户端控制的云端命中率当成脆弱红线，我们明确区分 **硬性工程门禁** 与 **观测指标**：
+
+* **硬性单元测试门禁**：第 1 层静态前缀与 `FrozenToolCatalog` 序列化字节 **100% 确定性稳定**（跨轮次、跨重启、跨插件开关、跨 Fork 不抖动 1 字节）。
+* **核心产品验收指标**：以**真实修崩溃成功率、单次成功修复成本、无进展轮数**（叠加单次 Token 预算上限）作为 Phase 1 核心验收门禁；**云端缓存命中率**（如 `上下文 32% · 缓存 94%`）改为按模型与场景分别报告的**观测指标**（因服务端 KV 淘汰、输出占比和压缩后有效前缀不受客户端单方决定）。
 
 ### 4.1 严格「三段静动分层」（绝对不把会变的东西塞在开头）
 1. **第 1 层：绝对冻结层（Token 0 起点，整场会话纹丝不动）**
@@ -82,26 +88,29 @@ DeepSeek 的硬盘上下文缓存（Context Caching）和主流大模型的 KV C
    * 建出的新 `clone_id`、刚改完的配置变化、当前时间、新的工具返回，全部作为**新消息追加在对话最尾部**，前面已经算过缓存的几万字纹丝不动。
 
 ### 4.2 确定性序列化与静态工具集（消灭 Rust `HashMap` 隐形杀手）
-* Rust 默认的 `HashMap` 转 JSON 时键的顺序是**随机的**，会悄悄把缓存砸成 0%！因此发给大模型的所有 `tools` 列表与 JSON Schema 强制用 **`BTreeMap` 按字典序死排序**，并缓存已序列化好的静态字节；
+* Rust 默认的 `HashMap` 转 JSON 时键的顺序是**随机的**，会悄悄把缓存砸成 0%！因此发给大模型的所有 `tools` 列表与 JSON Schema 强制用 **`BTreeMap` 按字典序死排序**，并按内容寻址持久化到 `<AppDir>/tool_catalogs/<tools_sha256>.json`；
 * 同一场会话内**绝不在中途动态增删或重排 `tools` 数组**（哪怕玩家在设置页热关了某个插件，也绝不动已冻结的 `tools` 定义，而是在执行门禁层返回 `PLUGIN_INACTIVE` 给模型，详见第 10.1 节）；
 * 已经发给过模型的历史 `tool_result` **绝不回头原地修改或事后二次截断**（截断和外置必须在第一次入队前就一次性做好）。
 
-### 4.3 大产物外置（Artifact Offloading，大幅延缓上下文膨胀）
-* 单次工具吐出超过 **8–12 KB** 的大文件（比如几万行游戏日志或 200 个 Mod 的原始清单）时，**第一时间落盘成只读临时文件**（存放于 `<DataRoot>/cache/artifacts/`，详见 [STORAGE_SCHEMA.md](./STORAGE_SCHEMA.md)）；
-* 塞进聊天上下文的 `tool_result` 只保留「关键摘要 + 文件路径 + 总行数」（已过 5 出口脱敏，敏感串统一替换为 `<REDACTED:...>`），避免 3 轮就把上下文塞爆触发压缩，让前缀缓存可以连续命中几十轮不中断。
+### 4.3 大产物外置 + `artifact.read` 会话授权分页回读
+* 单次工具吐出超过 **8–12 KB** 的大文件（比如几万行游戏日志或 200 个 Mod 的原始清单）时，**第一时间完成 `<REDACTED:...>` 脱敏并落盘成只读临时文件**，统一存入按会话隔离的目录：
+  **`<DataRoot>/cache/artifacts/<session_id>/<artifact_id>.txt`**（详见 [STORAGE_SCHEMA.md](./STORAGE_SCHEMA.md)）；
+* 塞进聊天上下文的 `tool_result` 只保留「结构化摘要 + `artifact_id` + 总行数 + 回读提示」，避免 3 轮就把上下文塞爆触发压缩；
+* **解决“实例沙盒外无法回读”盲区**：因为外置目录位于实例文件夹之外，普通 `workspace.read_file` 会将其拦截为 `SANDBOX_VIOLATION`；因此内置核心只读工具 **`artifact.read`**（`AgentExposure::CoreTool`、`SideEffect::ReadOnly`）——其暴露给大模型的工具参数 Schema **严格只包含 `{ artifact_id, offset_line, limit_lines }`**（绝不接受模型自填 `session_id`），由 Harness 在派发内核指令时通过私有不可伪造的 **`CommandExecContext::authenticated_session_id()`** 自动强绑定当前会话 ID，只允许分页读取本会话名下的 `<artifact_id>.txt`（校验 `artifact_id` 仅含合法字符防路径穿越，严禁跨会话读取），当摘要遗漏关键报错堆栈时模型可精准翻页查阅而不空转！
 
-### 4.4 实时缓存命中率监控（对齐 `dsh-context`）
-* 每次 API 返回后自动读取 `usage.prompt_cache_hit_tokens` / `prompt_cache_miss_tokens`（OpenAI 为 `cached_tokens`），记录进事件日志，并在 AI 抽屉与全屏工作台顶栏展示 **实时上下文水位圆环 + 缓存命中率（如 `上下文 32% · 缓存 94%`）**，一旦异常掉缓存一眼可见。
+### 4.4 实时观测指标与顶栏监控（对齐 `dsh-context`）
+* 每次 API 返回后自动读取 `usage.prompt_cache_hit_tokens` / `prompt_cache_miss_tokens`（OpenAI 为 `cached_tokens`），记录进事件日志，并在 AI 抽屉与全屏工作台顶栏展示 **实时上下文水位圆环 + 本会话缓存命中率观测值（如 `上下文 32% · 缓存 94%`）**，按模型与任务类型单独汇总成本与命中观测，一旦异常掉缓存一眼可见。
 
 ---
 
 ## 5. 聊久了怎么压缩记忆还「绝不失忆」？（Compaction）
 
-因为做了大产物外置，平时很少需要压缩；直到真正逼近高水位（上下文占用达到 **75%–80%**）才批量压缩一次：
-1. **保住第 1 层静态缓存**：压缩只替换旧对话历史区，**第 1 层的 System Prompt + Tools Schema 纹丝不动**，压缩完第一轮依然能命中大段静态前缀缓存；
-2. 原始日记本一行都不删，只在末尾新加一条 `compaction` 检查点；
-3. **最近 4 轮完整原文原样保留**，保证手头正在干的事衔接丝滑；
-4. **强制留存「工作记忆卡片」**，逼着压缩摘要必须清清楚楚填好下面 6 项，防止 AI 压缩完像金鱼一样把刚才试过的坑全忘光：
+因为做了大产物外置与 `artifact.read` 分页回读，平时很少需要压缩；直到真正逼近高水位（上下文占用达到 **75%–80%**）才批量压缩一次：
+1. **严格闭合批次边界铁律**：Compaction **只允许在所有 `tool_call` / `tool_result` 完整 1-to-1 闭合的批次边界触发**，严禁在工具批执行中途、悬空审批期或未闭合的 `assistant` 工具消息之后强行压缩；
+2. **保住第 1 层静态缓存**：压缩只替换旧对话历史区，**第 1 层的 System Prompt + Tools Schema 纹丝不动**，压缩完第一轮依然能复用静态前缀；
+3. 原始日记本一行都不删，只在末尾新加一条 `compaction` 检查点；
+4. **最近 4 轮完整原文原样保留**（若第 4 轮边界落在工具调用链中间，自动向前/向后对齐至最近一个完整闭合的 User Turn 边界），保证手头正在干的事衔接丝滑；
+5. **强制留存「工作记忆卡片」**，逼着压缩摘要必须清清楚楚填好下面 6 项，防止 AI 压缩完像金鱼一样把刚才试过的坑全忘光：
    * 当前操作哪个正式实例（`active_instance_id`）；
    * 当前正在用哪个隔离副本（`active_clone_id`）；
    * 还有哪些游戏进程在跑（`active_run_ids`）；
@@ -142,7 +151,7 @@ DeepSeek 的硬盘上下文缓存（Context Caching）和主流大模型的 KV C
 2. **过三级风险门禁**：1 级直接放行（若改正式实例先自动打快照记下撤回锚点）；2 级弹确认卡；3 级弹最高级红框弹窗；你点了拒绝就优雅告诉 AI 别干了；
 3. **带幂等号进内核执行**：写操作统一挂上 `idempotency_key` 记入数据库账本（同实例写操作串行，独立只读操作可并行）；
 4. **过 5 出口脱敏网关**：先把结果里可能藏着的令牌密码与隐私路径全打码（统一替换为 `<REDACTED:...>` 与 `<USER_HOME>`）；
-5. **大产物外置与预消化**：单次输出超过 **8–12 KB** 时立刻落盘成只读临时文件，上下文只进「结构化摘要 + 文件路径 + 总行数」（落盘后不再回头修改）；
+5. **大产物外置与按需回读**：单次输出超过 **8–12 KB** 时立刻脱敏落盘至 `<DataRoot>/cache/artifacts/<session_id>/<artifact_id>.txt`，上下文只进「结构化摘要 + `artifact_id` + 总行数」（落盘后不再回头修改），模型按需调 `artifact.read` 分页查阅；
 6. **记进日记本 + 实时推到屏幕**，然后把结果喂给 AI 决定下一步。
 
 ---
@@ -170,10 +179,10 @@ Harness 启动新会话时，从内核 `CommandRegistry` 读取所有已注册�
 | `CommandMeta` 字段 | 枚举值 / 产出 | Harness 运行时行为（强制契约） |
 | :--- | :--- | :--- |
 | **`agent_exposure`** | `AgentExposure::Hidden` | **永不暴露**给 AI（如纯 UI 设置、凭据读写、内部健康检查等） |
-| | `AgentExposure::CoreTool` | 纳入默认会话的 **~15–20 个核心工具集**（实例/副本、拆包体检、崩溃分析、Mod 搜索与管理、试启动/停机/日志、沙盒文件读写、目标进度等） |
+| | `AgentExposure::CoreTool` | 纳入默认会话的 **~15–20 个核心工具集**（实例/副本、拆包体检、崩溃分析、Mod 搜索与管理、试启动/停机/日志、沙盒文件读写、外置产物分页回读 **`artifact.read`**〔模型入参仅 `{ artifact_id, offset_line, limit_lines }`，禁止模型自填 `session_id`，由 Harness 经内核私有只读 `CommandExecContext::authenticated_session_id()` 强绑当前会话〕、目标进度等） |
 | | `AgentExposure::OptionalPack(pack)` | 默认排错会话**不注入**；仅当创建指定专题工作流会话并显式启用 `pack`（如 Phase 2 的 `"modpack_authoring"`、`"server_sync"`）时，在**创建会话瞬间**一次性并入冻结菜单 |
-| **`side_effect`** | `SideEffect::ReadOnly` | 无状态只读查询：同一 `target_key` 上相邻的多个只读调用可走 `tokio` **自动并发执行**；不申请实例写锁、不打前置快照、不写 `command_executions` |
-| | `SideEffect::Mutating` | 持久化写操作，**严格要求 `supports_idempotency == true`**，强制触发 4 条保护：<br>① **同目标读写屏障**：在所属 `target_key` 上独占串行，严禁与同目标的只读或写操作并发交错；<br>② **先刷盘再派发**：向内核派发前必须先将 `tool_call` 写入 JSONL 并执行 `flush() + sync_data()`（防崩溃留下无日记对应的孤立账本）；<br>③ **强制幂等落账**：注入 `idempotency_key = "<session_id>:<call_id>"` 写入 SQLite `command_executions`（守住 INV-10）；<br>④ **正式实例自动快照**：目标为正式实例（非 `<DataRoot>/clones/` 副本）时先打前置快照，成功后在账本同步记入 `snapshot_id` 与写后新 `after_mutation_rev` |
+| **`side_effect`** | `SideEffect::ReadOnly` | 无状态只读查询（含 `artifact.read`）：同一 `target_key` 上相邻的多个只读调用可走 `tokio` **自动并发执行**；不申请实例写锁、不打前置快照、不写 `command_executions` |
+| | `SideEffect::Mutating` | 持久化写操作，**严格要求 `supports_idempotency == true`**，强制触发 4 条保护：<br>① **同目标读写屏障**：在所属 `target_key` 上独占串行，严禁与同目标的只读或写操作并发交错；<br>② **先刷盘再派发**：向内核派发前必须先将 `tool_call` 写入 JSONL 并执行 `flush() + sync_data()`（防崩溃留下无日记对应的孤立账本）；<br>③ **强制幂等落账**：注入 `idempotency_key = "<session_id>:<call_id>"` 写入 SQLite `command_executions`（守住 INV-10）；<br>④ **统一走 L0 事务与自动快照**：目标为正式实例（非 `<DataRoot>/clones/` 副本）时一律经由 L0 不可卸载的 `InstanceCoordinator` 提交 `FileMutationPlan`，自动打前置快照并记录写前/写后版本（`before_rev`、`after_mutation_rev`）与变更文件指纹 |
 | | `SideEffect::TransientControl` | 非持久化瞬态控制指令（如 `mc.launch`、`mc.stop`、`goal.update` 等）：不写 `command_executions` 幂等重放账本、不打快照、不递增 `instances.mutation_rev`；但在所属 `target_key` 上同样作为**顺序控制屏障**（防止同批次“先停机再改文件”或“先启动再读日志”乱序并发） |
 | **`target_key_extractor`** | `"instance:<id>"` / `"clone:<id>"` / `"global"` | 从单次调用参数提取标准化目标键，驱动 Harness 的**同目标分波次读写屏障**（详见第 10.2 节场景 4） |
 
@@ -234,7 +243,7 @@ pub struct ToolDispatchMeta {
 对任意一条发出 `tool_calls = [c_0, c_1, ..., c_{k-1}]` 的 `role: "assistant"` 消息：
 1. **先落盘刷盘，再派发写操作（派发前持久化铁律）**：收到 LLM 返回的 `tool_calls` 后，Harness 必须先将 `assistant_reasoning` / `assistant_text` 与全部 `tool_call` 事件（含 `call_id`、`call_index`、`command_id` 与经 `<REDACTED:...>` 脱敏的参数）按 `call_index = 0..k-1` 写入 JSONL；**在向内核派发任何 `SideEffect::Mutating` 工具之前，必须对会话 JSONL 文件句柄执行 `flush() + sync_data()` 确认落盘**，彻底杜绝崩溃时在 SQLite `command_executions` 留下无 JSONL `tool_call` 对应的孤立记录；
 2. 紧随其后**必须存在且仅存在 $k$ 条 `role: "tool"` 消息**，其 `tool_call_id` 严格 1-to-1 覆盖 `c_0.id .. c_{k-1}.id`；
-3. **先整批闭合刷盘，再发起下一轮请求（续跑前持久化铁律）**：全部 $k$ 条 `tool_result` 按 `call_index = 0..k-1` 顺序写入 JSONL 后、**在发起下一轮 LLM 请求或允许追加新 `role: "user"` 消息之前，必须对会话 JSONL 执行一次批次级 `flush() + sync_data()`**，杜绝模型已基于新结果继续推进而本批 `tool_result` 却因断电丢失导致重放错位；
+3. **先整批闭合与撤回锚点同批刷盘，再发起下一轮请求（续跑前持久化铁律）**：全部 $k$ 条 `tool_result` 按 `call_index = 0..k-1` 顺序写入 JSONL，并**在同一 JSONL 批次内写出对应的 `turn_snapshot_ref`（含最新 `base_rev`/`last_rev`/`interrupted_by_external_write`/`target_fingerprints`）**，随后**在发起下一轮 LLM 请求或允许追加新 `role: "user"` 消息之前，必须对会话 JSONL 执行一次批次级 `flush() + sync_data()`**，杜绝模型已基于新结果继续推进而本批 `tool_result` 或撤回锚点却因断电丢失；
 4. 发往 LLM 的 `role: "tool"` 消息顺序与 JSONL 落盘顺序必须严格一致（按 `call_index = 0..k-1` 原始发射顺序排列）。
 
 ```text
@@ -250,30 +259,33 @@ pub struct ToolDispatchMeta {
        │                              │                                                    │
        │                              │                   (拒绝 / 60s超时 / 取消生成) ──────┤
        │                              ▼                                                    ▼
-       │                       [全部 k 项就绪]                                  先写 `feedback_resolved`
+       │                       [全部 k 项就绪]               先落盘 `feedback_resolved` + `flush()/sync_data()`
        │                              │                                                    │
        ▼ (异常闪退后 Resume)           │                                                    ▼
-[CRASH_RECONCILE] ────────────────────┴──────▶ [1-to-1 闭合器：按 0..k-1 原序写 `tool_result`]
-  (查 `command_executions` 账本，绝不重跑)                          │
-                                                                 ▼  整批 `jsonl.flush() + sync_data()`
-                                                        [ALL_CLOSED（100% 可合法发起下轮 LLM / 续聊）]
+[CRASH_RECONCILE] ────────────────────┴──────▶ [1-to-1 闭合器：按 0..k-1 写 `tool_result` + 同批写 `turn_snapshot_ref`]
+  (查 `command_executions` 账本 + 核验 `turn_snapshot_ref` 齐备，绝不重跑)     │
+                                                                             ▼  整批 `jsonl.flush() + sync_data()`
+                                                                    [ALL_CLOSED（100% 可合法发起下轮 LLM / 续聊）]
 ```
 
 #### 2. 四种核心场景的精确处理契约
 
-##### 场景 1 · 崩溃恢复且 `command_executions.status == 'SUCCEEDED'`
-* **触发条件**：软件异常退出后重开，Resume 扫描最后一条 `compaction` 之后的日记本，发现存在未闭合的 `tool_call`，且按 `idempotency_key = "<session_id>:<call_id>"` 查询 SQLite `command_executions` 命中 `status == 'SUCCEEDED'`。
+##### 场景 1 · 崩溃恢复且 `command_executions.status == 'SUCCEEDED'`（含 `turn_snapshot_ref` 遗漏补齐）
+* **触发条件**：软件异常退出后重开，Resume 扫描最后一条 `compaction` 之后的日记本，同时核查两类窗口：
+  1. 存在未闭合的 `tool_call`，且按 `idempotency_key = "<session_id>:<call_id>"` 查询 SQLite `command_executions` 命中 `status == 'SUCCEEDED'`；
+  2. **本轮已有 `Mutating` 的 `tool_result(status: "OK")` 落盘，但崩溃恰好卡在 `tool_result` 与 `turn_snapshot_ref` 之间导致锚点缺失或未更新到最新 `after_mutation_rev`**。
 * **强制处理**：
-  1. **绝不重跑命令**；直接从该账本行同步读取已脱敏的 **`result_json`**、**`snapshot_id`**、**`instance_id`** 与 **`after_mutation_rev`**（见 [STORAGE_SCHEMA.md](./STORAGE_SCHEMA.md) 第 5 节表 10）；
-  2. 补写一条 `tool_result` 事件进 JSONL（`status: "OK"`，可附审计字段 `recovered_from_ledger: true`）；
-  3. 若账本中 `snapshot_id` 与 `after_mutation_rev` 非空且本轮尚未写入对应 `turn_snapshot_ref`，直接以 `{ snapshot_id, instance_id, after_rev: after_mutation_rev }` **100% 精确重建 `turn_snapshot_ref`**（严格使用账本落盘时的 `after_mutation_rev` 而非盲取当前表值，确保重启后若又发生外部改动，旧撤回按钮依然准确失效），随后刷新并 `sync_data()`，界面准确恢复「已完成 + ↩ 撤回」状态。
+  1. **绝不重跑命令**；直接从对应 `command_executions` 行同步读取已脱敏的 **`result_json`**、**`snapshot_id`**、**`instance_id`**、**`after_mutation_rev`** 与 **`target_fingerprints_json`**（已在 WAL `DONE` 提交删除 `tx_plan.json` **之前**持久化落库，见 [STORAGE_SCHEMA.md](./STORAGE_SCHEMA.md) 第 4.3 & 5.3 节）；
+  2. 对尚无 `tool_result` 的项，补写一条 `tool_result` 事件进 JSONL（`status: "OK"`，可附审计字段 `recovered_from_ledger: true`）；
+  3. 无论 `tool_result` 是本次补写还是崩溃前已落盘，只要账本中 `snapshot_id` 与 `after_mutation_rev` 非空且本轮尚未配齐/同步该次写入对应的 `turn_snapshot_ref`，Resume 必须按第 10.3 节连续修订段规则从账本幂等重建/更新 `turn_snapshot_ref`——其中 **`target_fingerprints` 直接从 `command_executions.target_fingerprints_json` 反序列化为 `BTreeMap<String, Option<String>>`**（绝不依赖已被清理的 `tx_plan.json` 或可变 `result_json`），同时完成 `base_rev`、`last_rev = after_mutation_rev` 与 `interrupted_by_external_write` 连续性判定，随后在同一批次执行 `jsonl.flush() + sync_data()`，杜绝任何「已落盘成功却丢撤回锚点或丢指纹」窗口。
 
 ##### 场景 2 · 崩溃恢复且 `command_executions.status` 为 `FAILED` / `ROLLED_BACK` / `RUNNING` 或查无记录
 * **触发条件**：Resume 发现未闭合的 `tool_call`，查询 `command_executions` 为 `FAILED`、`ROLLED_BACK`、`RUNNING`，或查无记录（包括不入写账本的 `ReadOnly` / `TransientControl` 工具，或来不及入账就崩溃的 `Mutating` 工具）。
 * **强制处理**：
   1. **严禁静默重跑**（死守 INV-10）；
   2. 若查得账本为 **`FAILED`** 或 **`ROLLED_BACK`**：直接读取账本已脱敏的 **`error_json`** 字段，忠实补写对应 `tool_result`（`status: "ERROR"`，`recovered_from_ledger: true`，完整保留原始错误码、原因与纠偏提示；若为 `ROLLED_BACK` 同时明确说明操作已安全回滚）；
-  3. 若查得账本仍停在 **`RUNNING`**（上次塔台在工具执行半路异常退出；若涉及 WAL 事务，塔台启动期已先自动完成 `instance_transactions` 回退恢复）或**查无记录**：先将遗留 `RUNNING` 行更新为终止态，并向 JSONL 补写一条**合法合成 `tool_result`**（`status: "INTERRUPTED"`）：
+  3. 若查得账本仍停在 **`RUNNING`**（上次塔台在工具执行半路异常退出；若涉及 WAL 事务，塔台启动期已先自动完成 `instance_transactions` 全量预检与回退恢复）或**查无记录**：先将遗留 `RUNNING` 行更新为终止态，随后检查日记本是否已落盘该批次的取消决定 `feedback_resolved(decision = "cancelled")`——
+     * 若取消决定**尚未落盘**即发生强杀：诚实补写合成 `tool_result`（`status: "INTERRUPTED"`）：
      ```json
      {
        "type": "tool_result",
@@ -292,21 +304,26 @@ pub struct ToolDispatchMeta {
        }
      }
      ```
-  4. 同样在 Resume 阶段若发现悬空未决的 `feedback_requested`，先补写一条 `feedback_resolved`（`resolution: "interrupted"`），再补写对应 `INTERRUPTED` 合成结果。
+     * 若日记本已落盘 **`feedback_resolved(decision = "cancelled")`**（说明取消决定已先刷盘持久化再发生强杀）：未提交的待决项按场景 3 准确闭合为 `status: "CANCELLED"`（而已提交项仍按场景 1 保留 `OK` 与 `turn_snapshot_ref`）；
+  4. 若 Resume 阶段发现悬空未决的 `feedback_requested`（且无已落盘的 `feedback_resolved`），先补写 `feedback_resolved`（`decision: "interrupted"`），再补写对应 `INTERRUPTED` 合成结果并执行批次级 `flush() + sync_data()`。
 
-##### 场景 3 · L2/L3 审批挂起被拒、60s 超时，或中途点击「取消生成」
+##### 场景 3 · L2/L3 审批挂起被拒、60s 超时，或中途点击「取消生成」（严禁把已落盘操作写成 `CANCELLED`！）
 * **触发条件**：
   * L2 确认卡片或 L3 红框弹窗等待期间，用户点「拒绝」（`APPROVAL_DENIED`）；
   * L3 审批弹窗等待满 `approval_timeout_sec`（默认 60s）无人操作（`APPROVAL_TIMEOUT`）；
   * 思考流、等待审批或工具执行中途，玩家在 GUI 点「取消生成」或外部发来 IPC `cancel` 帧（`CANCELLED`）。
-* **严格闭合步骤（缺一不可）**：
-  1. 若存在未决的 `feedback_requested`，**必须先向 JSONL 追加写入 `feedback_resolved`**（标明 `resolution: "denied" | "timeout" | "cancelled"`）；
-  2. 触发当前回合的 `CancellationToken`，立即中断尚未开始的任务及可取消的在途只读任务（已进入 WAL `APPLYING` 阶段的原子事务等待自然收尾，避免强杀留下半残状态）；
-  3. 为本轮 assistant 消息中**所有尚未闭合的 `tool_call_id`**（一个不漏！）逐一补写对应的合法合成 `tool_result`：
-     * 被拒那一项 → `status: "APPROVAL_DENIED"`（错误码 `APPROVAL_DENIED`）；
-     * 超时那一项 → `status: "APPROVAL_TIMEOUT"`（错误码 `APPROVAL_TIMEOUT`）；
-     * 取消生成时的全部未闭合项，以及同批次中因前置写操作被拒/超时而被级联中止的后续未执行项 → `status: "CANCELLED"`（错误码 `CANCELLED`）；
-  4. 推送本轮结束事件。所有 `tool_call_id` 100% 闭合后，玩家紧接着发任何新消息都能无缝合法续聊。
+* **核心防失真红线（P0-6）**：
+  * **取消只作用于“尚未开始执行”或“仍在等待审批/可安全中断”的项，绝对禁止把已经提交落盘（`SUCCEEDED`）或已进入 WAL `APPLYING` 阶段的写操作篡改写成 `CANCELLED`！** 否则磁盘已真改、玩家和模型却以为被取消，下一轮必然发生重复写入或数据错乱。
+* **严格闭合与落盘时序（缺一不可）**：
+  1. **先持久化取消/审批决定**：用户点击取消（或拒绝/超时）时，Harness **必须先向 JSONL 追加写入 `feedback_resolved`（如 `decision: "cancelled" | "denied" | "timeout"`）并立刻执行 `jsonl.flush() + sync_data()`**，确认用户决定落盘后再中止待决项——由此建立清晰崩溃边界：**“取消决定落盘后重启”**未提交项恢复为 `CANCELLED`，**“取消指令尚未落盘前即强杀”**未提交项诚实恢复为 `INTERRUPTED`；
+  2. 触发当前回合的 `CancellationToken`，仅中断尚未开始的任务、等待审批的挂起项与可安全取消的在途只读任务；**对同一批次中已提交或已进入 `APPLYING` 阶段的项，必须等待其结账并读取内核/`command_executions` 权威终态**；
+  3. 逐项按 **`call_index = 0..k-1` 原始发射顺序**在同一 JSONL 批次内落盘所有 `tool_result` 与对应的 `turn_snapshot_ref`：
+     * **已提交成功项（SQLite `command_executions.status == 'SUCCEEDED'`，含等结账成功的 `APPLYING` 项）** → **如实保留 JSONL `tool_result.status == "OK"`，并同批落盘对应的 `turn_snapshot_ref` 撤回锚点**（绝不改写成 `CANCELLED`！）；
+     * 已正常失败/回滚项 → 如实保留 `status: "ERROR"` 及脱敏错误信息；
+     * 审批被拒那一项 → 补写合成 `status: "APPROVAL_DENIED"`（错误码 `APPROVAL_DENIED`）；
+     * 审批超时那一项 → 补写合成 `status: "APPROVAL_TIMEOUT"`（错误码 `APPROVAL_TIMEOUT`）；
+     * 尚未开始或被安全中止的其余项（含因前置写操作被拒/取消而被级联中止的后续未执行项） → 补写合成 `status: "CANCELLED"`（错误码 `CANCELLED`）；
+  4. 执行批次级 **`jsonl.flush() + sync_data()`**，随后推送本轮结束事件。此时无论正常续聊还是取消落盘后强杀重启，已提交项在账本（`SUCCEEDED`）与日记（`OK` + `turn_snapshot_ref`）中均 100% 一致，未执行项闭合为 `CANCELLED`，玩家随时输入下一句话都能合法续聊。
 
 ##### 场景 4 · 单轮多 `tool_calls` 的同目标读写屏障与确定性顺序铁律
 当单条 assistant 消息一口气发射 `[c_0, c_1, ..., c_{k-1}]` 时：
@@ -317,53 +334,104 @@ pub struct ToolDispatchMeta {
      * 连续相邻的多个 `SideEffect::ReadOnly` 归入同一个**只读并行波次**，走 `tokio` 并发执行（受单会话最大并发数限制，默认 6）；
      * 凡遇到 `SideEffect::Mutating` 或 `SideEffect::TransientControl`，它单独构成一个**独占屏障波次**——必须等该 `target_key` 之前所有波次全部结束才启动，且必须等它彻底完成，才放行该 `target_key` 之后的下一个只读波次或写操作！
      * 典型例：同一轮对 `clone:cln_1` 先发 `mod.install`（`Mutating`）再发 `jar.inspect`（`ReadOnly`）时，**严禁并发交错**，必须等 `mod.install` 落盘后再执行 `jar.inspect`，保证体检看到的是安装后的最新状态；
-2. **内存槽位暂存 + 原始发射序落盘屏障**：
-   * 尽管并发波次中 `c_2` 可能比 `c_0` 早 100ms 跑完，Harness 仅在内存固定长度数组 `slots[call_index]` 中暂存其已脱敏（`<REDACTED:...>`）并完成 8–12 KB 外置截断（落盘 `<DataRoot>/cache/artifacts/`）的最终结果（期间可通过 `harness.stream_delta` 实时推送进度微标给界面，不卡体感）；
-   * 待 `0..k-1` 全部槽位填充完毕（包含正常结果与场景 3 的合成结果）后，**严格按照 `call_index = 0, 1, ..., k-1` 的原始发射顺序**依次写入 JSONL `tool_result`，随后**在发起下一轮 LLM 请求前强制执行一次批次级 `jsonl.flush() + sync_data()`**，再以完全相同的顺序构造 `role: "tool"` 消息数组送入下一轮 LLM 请求；
+2. **内存槽位暂存 + 原始发射序与撤回锚点同批落盘屏障**：
+   * 尽管并发波次中 `c_2` 可能比 `c_0` 早 100ms 跑完，Harness 仅在内存固定长度数组 `slots[call_index]` 中暂存其已脱敏（`<REDACTED:...>`）并完成 8–12 KB 外置截断（落盘 `<DataRoot>/cache/artifacts/<session_id>/<artifact_id>.txt`）的最终结果（期间可通过 `harness.stream_delta` 实时推送进度微标给界面，不卡体感）；
+   * 待 `0..k-1` 全部槽位填充完毕（包含正常结果、已提交项权威终态与场景 3 的合成结果）后，**严格按照 `call_index = 0, 1, ..., k-1` 的原始发射顺序**依次写入 JSONL `tool_result`，并在**同一批次内写出本轮更新后的 `turn_snapshot_ref`**，随后**在发起下一轮 LLM 请求前强制执行一次批次级 `jsonl.flush() + sync_data()`**，再以完全相同的顺序构造 `role: "tool"` 消息数组送入下一轮 LLM 请求；
    * 一旦落盘入队，**永不重排、永不原地改写或二次截断**，确保重放、断点恢复与前缀缓存字节级 100% 确定。
 
 #### 3. `tool_result.status` 与错误码速查表（对齐 `PROTOCOL.md`）
 | `tool_result.status` | `synthetic` | 对应 `error.code` | 含义与模型后续指引 |
 | :--- | :--- | :--- | :--- |
-| `OK` | `false` | — | 正常执行成功（含崩溃恢复从账本补齐的成功结果） |
+| `OK` | `false` | — | 正常执行成功（对应 SQLite `command_executions.status == 'SUCCEEDED'`，含崩溃恢复补齐与取消批次中已提交/结账的项） |
 | `ERROR` | `false` | 业务错误码（如 `PLUGIN_INACTIVE` / `INSTANCE_BUSY`） | 正常执行但业务失败，模型按 `hint` 纠偏或转告玩家 |
-| `INTERRUPTED` | `true` | `INTERRUPTED` | 上次进程异常中断状态未知，**严禁直接盲目重跑**，先只读核对状态 |
+| `INTERRUPTED` | `true` | `INTERRUPTED` | 上次进程异常中断（或取消决定尚未落盘前即强杀）状态未知，**严禁直接盲目重跑**，先只读核对状态 |
 | `APPROVAL_DENIED` | `true` | `APPROVAL_DENIED` | 玩家拒绝了 L2/L3 审批，停手尊重决定 |
 | `APPROVAL_TIMEOUT` | `true` | `APPROVAL_TIMEOUT` | L3 弹窗 60s（或自定义时长）超时自动撤回 |
-| `CANCELLED` | `true` | `CANCELLED` | 玩家点击「取消生成」或同批次级联中止 |
+| `CANCELLED` | `true` | `CANCELLED` | 玩家取消决定已持久化落盘且该项尚未提交，或同批次级联中止的未执行项 |
+
+#### 4. `ReasoningReplayPolicy` 多供应商思考链回放与脱敏优先契约（P0-7）
+```rust
+/// 按 `(provider, model, api_mode, protocol_version)` 确定的思考链回放策略
+/// 精确对齐 SQLite `ai_profiles.reasoning_replay_policy` 列的 4 个枚举值：
+/// 'auto' | 'preserve_across_turns_with_tools' | 'current_user_turn_only' | 'omit'
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReasoningReplayPolicy {
+    /// `'auto'`（默认）：按 `ModelReplayKey` 自动选择最安全的供应商协议策略
+    Auto,
+    /// `'preserve_across_turns_with_tools'`：携带 `tools` 时跨 User Turn 完整回传先前各轮的 `reasoning_content`
+    /// （DeepSeek Thinking Mode / deepseek-reasoner 配工具默认解析结果，防第二轮报 HTTP 400）
+    PreserveAcrossTurnsWithTools,
+    /// `'current_user_turn_only'`：仅在当前 User Turn 的多轮工具调用内回传，跨入新 User Turn 后剥离旧轮思考链
+    CurrentUserTurnOnly,
+    /// `'omit'`：不向模型回传思考链（常规非推理模型，或仅保留于本地 JSONL 供人类查看）
+    Omit,
+}
+
+pub struct ModelReplayKey {
+    pub provider: String,                 // "deepseek" | "openai" | "openrouter" | "ollama" | "custom"
+    pub model_id: String,                 // 如 "deepseek-reasoner" / "deepseek-chat" / "gpt-..."
+    pub api_mode: String,                 // "chat_completions" | "thinking_mode" | ...
+    pub protocol_version: Option<String>, // 可选上游协议版本标签（如 "2025-12"），随供应商协议演进精准分流
+    pub has_tools: bool,
+}
+```
+* **默认映射规则（对齐 `STORAGE_SCHEMA.md` `ai_profiles.reasoning_replay_policy`）**：
+  * `ai_profiles.reasoning_replay_policy` 默认值为 **`'auto'`**，运行期依据 `ModelReplayKey` 解析：
+    * DeepSeek Thinking Mode / `deepseek-reasoner` 且 `has_tools == true` → 自动解析为 **`PreserveAcrossTurnsWithTools`**（`'preserve_across_turns_with_tools'`）；
+    * OpenAI 兼容常规模型 / 无 `reasoning_content` 字段模型 → 自动解析为 **`Omit`**（`'omit'`）；兼容 `<think>` 或支持跨轮剥离的模型可按档案设为 **`CurrentUserTurnOnly`**（`'current_user_turn_only'`）；
+  * 支持在 `ai_profiles.reasoning_replay_policy` 中显式覆写为 `'auto' | 'preserve_across_turns_with_tools' | 'current_user_turn_only' | 'omit'` 任一值，随上游模型协议升级零改代码切换。
+* **脱敏安全永远优先于原文回放**：若某条历史 `assistant_reasoning` 在写入前命中了 L0 凭据脱敏（存在 `<REDACTED:...>` 替换），且与供应商对原文/签名回放的要求冲突时，**绝不为了兼容协议而回传原始敏感文本**——直接触发安全截断，基于已脱敏的工作记忆摘要开启新上下文。
+* **Compaction 闭合边界**：压缩只可在所有 `tool_call`/`tool_result` 1-to-1 闭合的批次边界执行，确保压缩后发送给任何供应商的消息历史始终合法。
 
 ---
 
-### 10.3 最新一轮「↩ 撤回」权威锚点与 `mutation_rev` 对齐（守住 INV-08）
+### 10.3 连续修订段「↩ 撤回」权威锚点与锁内指纹复核（守住 INV-08 · P0-1）
 
-**大白话**：为了防止你三天后手滑点一条旧聊天卡片上的「↩ 撤回」，把后来新装的 Mod 一锅端，我们绝不让前端靠“这是不是最后一条消息”来瞎猜按钮能不能点。相反，我们在数据库里给每个正式实例配了一块**只增不减的里程表（`instances.mutation_rev`）**——不管谁（GUI、CLI、AI、合并副本或回滚快照）成功改了一次正式实例，里程表就 `+1`。AI 每次改完把当时的新里程记在日记本里；只要后来又发生过任何新改动，里程表一跳，旧卡片的撤回按钮就立刻权威失效变灰！
+**大白话**：想象一个致命陷阱——AI 先装了个 Mod 把版本号从 `10` 改到 `11`，紧接着你在中途用命令行或界面手动改了个配置把版本号推到 `12`，然后同一轮里 AI 又改了一下变 `13`。如果只看最后版本号是不是 `13`，点一次「↩ 撤回本次修改」就会把你第 `12` 次手动修改一锅端删掉！所以新铁律非常简单：**只有同一实例上一段连续、中间没插过任何外人的本轮修改，才能合并成一键撤回**；只要中途检测到任何其他写者插队，按钮立刻变灰停用并明确告诉你原因；真点撤回时，还要在写锁里再核对一遍版本号和待覆写文件的指纹，确保 100% 不误删你的手动改动！
 
-#### 1. `turn_snapshot_ref` 事件精确契约
+#### 1. `turn_snapshot_ref` 连续修订段事件精确契约
 ```json
 {
   "type": "turn_snapshot_ref",
   "turn_id": "turn_01JXYZ...",
   "snapshot_id": "snap_01JXYZ...",
   "instance_id": "inst_01JXYZ...",
-  "before_rev": 12,
-  "after_rev": 13,
+  "base_rev": 10,
+  "last_rev": 11,
+  "interrupted_by_external_write": false,
+  "target_fingerprints": {
+    "mods/create-1.21.1.jar": "sha256:9f86d081...",
+    "config/create-client.toml": "sha256:4e074085..."
+  },
   "created_at": "2026-11-24T12:34:56Z"
 }
 ```
-* **权威三元组**：`{ snapshot_id, instance_id, after_rev }`（`before_rev` 仅用于审计展示）；
-* **同轮多次写正式实例的归并规则**：若 AI 在同一个 User Turn 内连续对同一正式实例做了多次修改（例如装了 2 个 Mod 又改了 1 项配置），该轮的 `turn_snapshot_ref` 锚定**本轮首次改动该正式实例前拍摄的 `snapshot_id`**，并将 `after_rev` 更新为**本轮最后一次成功写入后的 `instances.mutation_rev`**，确保点一次「↩ 撤回本次修改」能整轮干干净净退回原点；
-* **副本操作不触碰 `mutation_rev`**：AI 在隔离副本 `<DataRoot>/clones/<clone_id>/` 内反复试错不会递增正式实例的 `mutation_rev`，也不写 `turn_snapshot_ref`；只有当玩家在变更对比卡片点「应用到正式实例」并完成 `instance.apply_clone` WAL 事务后，才以正式实例的新 `mutation_rev` 落盘 `turn_snapshot_ref`。
+* **核心字段契约**：`{ snapshot_id, instance_id, base_rev, last_rev, interrupted_by_external_write, target_fingerprints }`：
+  * `base_rev`：本轮首次改写该正式实例**之前**的 `instances.mutation_rev`（对应 `snapshot_id` 拍摄时刻）；
+  * `last_rev`：本轮连续修订段最后一次成功写入**之后**的 `instances.mutation_rev`；
+  * `interrupted_by_external_write`：布尔标记，一旦本轮写入序列中途被任何其他写者（GUI / CLI / 外部手改）打断即永久置为 `true`；
+  * `target_fingerprints`：类型为 **`BTreeMap<String, Option<String>>`**（对齐 `PLUGIN_KERNEL.md` 的 `expected_target_fingerprints`），记录本轮实际新增/修改/删除的受管相对路径及其写后指纹（`Some("sha256:...")` 表示文件须仍存在且哈希吻合；`None` / JSON `null` 表示该路径须仍不存在，防止玩家删除后又手工新建同名文件被静默覆盖）。
+* **同轮多次写入的连续性校验与断锚规则（守死 P0-1）**：
+  1. 本轮首次成功改写某正式实例（例如 `before_rev = 10 → after_rev = 11`）：建立 `turn_snapshot_ref`，锚定本次自动拍摄的 `snapshot_id`，设 `base_rev = 10, last_rev = 11, interrupted_by_external_write = false`，记录 `target_fingerprints`；
+  2. 同一 User Turn 内 AI 再次成功改写同一正式实例（本次事务写前版本为 `before_rev`，写后版本为 `after_rev`）：**先强校验连续性 `before_rev == turn_ref.last_rev`**：
+     * **连续（`before_rev == turn_ref.last_rev`）**：说明中间无任何外部写者介入，安全归并更新 `last_rev = after_rev` 并合并最新 `target_fingerprints`；
+     * **断续（`before_rev != turn_ref.last_rev`，例如 `AI 10→11`、`CLI 11→12`、`AI 12→13`）**：**立即将 `interrupted_by_external_write = true` 落盘，永久切断本轮一键撤回！** 绝不允许用本轮的 `snapshot_id` 跨过外部写者一并回滚；前端按钮立即置灰并显示清晰提示：**「中途检测到你的手动修改，为防误删已停用一键撤回，可去快照历史恢复」**；
+* **副本操作不触碰 `mutation_rev`**：AI 在隔离副本 `<DataRoot>/clones/<clone_id>/` 内反复试错不会递增正式实例的 `mutation_rev`，也不写 `turn_snapshot_ref`；只有当玩家在变更对比卡片点「应用到正式实例」并经 L0 `InstanceCoordinator` 完成 `apply_clone` WAL 事务后，才以正式实例的 `base_rev`/`last_rev` 与变更指纹落盘 `turn_snapshot_ref`。
 
-#### 2. 后端权威判定公式（对齐 `STORAGE_SCHEMA.md`）
-前端展示每张带 `turn_snapshot_ref` 的历史卡片时，是否可点击「↩ 撤回本次修改」**完全以后端权威计算的 `can_undo` 为准**，严禁前端自行推测：
+#### 2. 两阶段权威校验：UI 展示初筛 + 锁内执行复核（对齐 `STORAGE_SCHEMA.md` & `PLUGIN_KERNEL.md`）
+前端展示每张带 `turn_snapshot_ref` 的历史卡片时，是否可点击「↩ 撤回本次修改」**完全以后端权威计算的 `can_undo` 为准**，且真正点击执行撤回时必须在 L0 `InstanceWriteGuard` 内二次复核版本号与待覆写文件指纹：
 
 ```rust
 use dmc_kernel::types::InstanceHealthState;
 
 pub enum UndoDisabledReason {
-    /// 实例后续已产生新改动（turn_ref.after_rev != instance.mutation_rev）
+    /// 本轮多次写入中途检测到其他写者插队（interrupted_by_external_write == true）
+    InterruptedByExternalWrite,
+    /// 实例在本轮结束后又产生了新改动（turn_ref.last_rev != instance.mutation_rev）
     StaleRevision,
-    /// 实例当前正在运行游戏中
+    /// 待覆写的可变文件当前磁盘指纹与本轮写后记录不符（检测到玩家手改）
+    TargetFingerprintMismatch,
+    /// 实例当前正在运行游戏中（含 `active_runs` 对账到的存活脱管 JVM）
     InstanceBusy,
     /// 实例正处于断电 WAL 崩溃恢复中（`INSTANCE_RECOVERING`）
     InstanceRecovering,
@@ -373,7 +441,7 @@ pub enum UndoDisabledReason {
     SnapshotMissing,
 }
 
-/// 后端权威判定（唯一真值源：SQLite `instances.mutation_rev` 与 `InstanceHealthState`）
+/// 阶段一：后端展示态权威判定（唯一真值源：SQLite `instances.mutation_rev` 与 `InstanceHealthState`）
 pub fn evaluate_can_undo(
     turn_ref: &TurnSnapshotRef,
     instance_mutation_rev: i64,
@@ -381,7 +449,10 @@ pub fn evaluate_can_undo(
     instance_health: &InstanceHealthState, // Ready | Recovering | RecoveryFailed { .. }
     snapshot_exists: bool,
 ) -> (bool, Option<UndoDisabledReason>) {
-    if turn_ref.after_rev != instance_mutation_rev {
+    if turn_ref.interrupted_by_external_write {
+        return (false, Some(UndoDisabledReason::InterruptedByExternalWrite));
+    }
+    if turn_ref.last_rev != instance_mutation_rev {
         return (false, Some(UndoDisabledReason::StaleRevision));
     }
     match instance_health {
@@ -403,5 +474,8 @@ pub fn evaluate_can_undo(
 }
 ```
 
-* **核心等式**：`can_undo = (turn_ref.after_rev == instance.mutation_rev)`（叠加 `InstanceHealthState::Ready` 健康门禁——恢复中 `Recovering` 与恢复失败 `RecoveryFailed` 均禁用撤回——以及非运行中与快照存在性保护）；
-* **全路径联动**：任何入口（GUI 手动装删 Mod、改配置、`dmc CLI`、AI 新一轮直改、`instance.apply_clone`、甚至点击「↩ 撤回」自身执行的 `snapshot.rollback`）成功写入正式实例时，都在 `STORAGE_SCHEMA.md` 事务内将 `instances.mutation_rev` 原子 `+1`；旧卡片按钮随之自动置灰失效，既防误删后续改动，也防重复点撤回；若玩家希望退回更早的历史状态，统一前往「快照历史」页执行带预检的 `snapshot.rollback`。
+* **阶段二（点击撤回时的 L0 锁内二次复核）**：
+  1. 向 L0 `InstanceCoordinator` 申请目标实例唯一不可伪造的 `InstanceWriteGuard`（同时核验 `InstanceHealthState::Ready` 与 `active_runs` 无存活进程）；
+  2. 在持有 `InstanceWriteGuard` 期间，再次校验 `!turn_ref.interrupted_by_external_write` 且 **`current_rev == turn_ref.last_rev`**；
+  3. 逐一计算 `turn_ref.target_fingerprints` 中即将被覆盖/删除的可变文件（尤其是允许玩家外部手改的 `config/`、`defaultconfigs/`、`kubejs/`、`instance.toml` 等）的当前磁盘 SHA-256，与记录指纹精确比对；若发现任一文件不匹配，立刻中止撤回并返回 `TargetFingerprintMismatch`（一字节不动，引导玩家前往「快照历史」页核对后决定）；
+  4. 全部复核通过后，提交 `snapshot_rollback` `FileMutationPlan` 给 L0 `InstanceCoordinator` 执行（走回收区预检 `ROLLBACK_MISSING_FILES` + WAL 事务），回滚成功后 `mutation_rev` 原子 `+1`，旧卡片按钮自然置灰防二次误点。

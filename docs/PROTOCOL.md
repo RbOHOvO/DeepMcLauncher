@@ -26,69 +26,79 @@ status: locked
 
 ## 1. 怎么连上单内核塔台？（本地通道、防撞车锁与真假 GUI 核验）
 
-### 1.1 本地连接地址与单实例锁文件（只允许当前登录用户自己连）
+### 1.1 本地连接地址、固定单例锁与端点发现（只允许当前登录用户自己连）
 
-* **macOS / Linux**：使用 Unix Domain Socket（套接字权限 `0600`，运行目录权限 `0700`，同机其他用户连不上）
-  * **macOS**：`~/Library/Application Support/DeepMinecraft/run/daemon.sock`（同目录配 `daemon.lock`）
-  * **Linux**：优先 `${XDG_RUNTIME_DIR}/deep-minecraft/daemon.sock`；无该环境变量时回退至 `~/.local/state/deep-minecraft/daemon.sock`（同目录配 `daemon.lock`）
-* **Windows**：使用当前登录用户专属命名管道 + 本地排他锁文件
-  * **Named Pipe**：`\\.\pipe\DeepMinecraft-<当前用户 SID SHA256 前 16 位>`（显式设置 `SECURITY_ATTRIBUTES` DACL，仅限当前进程 Token User SID 可读写，拒绝其他本地账户与网络匿名访问）
-  * **锁文件**：`%APPDATA%\DeepMinecraft\run\daemon.lock`
+* **全局唯一单例锁文件（三平台永远固定绑定 `<AppDir>/run/daemon.lock`，严禁随临时目录飘移！）**：
+  * **macOS**：`~/Library/Application Support/DeepMinecraft/run/daemon.lock`
+  * **Windows**：`%APPDATA%\DeepMinecraft\run\daemon.lock`
+  * **Linux**：`${XDG_DATA_HOME:-~/.local/share}/deep-minecraft/run/daemon.lock`（**绝对禁止**把 `daemon.lock` 放到 `$XDG_RUNTIME_DIR`！否则桌面会话与无 `$XDG_RUNTIME_DIR` 的纯终端/SSH 会话会各抢一把锁，导致两个塔台同时读写同一个 `app.db` 脑裂。）
+* **本地通信端点与 `<AppDir>/run/daemon.endpoint` 原子发现**：
+  * **macOS**：Unix Domain Socket `~/Library/Application Support/DeepMinecraft/run/daemon.sock`（套接字权限 `0600`，目录权限 `0700`）。
+  * **Linux**：Unix Domain Socket 优先监听 `${XDG_RUNTIME_DIR}/deep-minecraft/daemon.sock`（权限 `0600`，父目录 `0700`）；无 `$XDG_RUNTIME_DIR` 时监听 `<AppDir>/run/daemon.sock`。胜出 `daemon.lock` 的塔台在完成 `bind` 后，将实际监听地址与 `daemon_pid` 以 `.tmp` + `fsync` + 原子 `rename` 写入 **`<AppDir>/run/daemon.endpoint`**（权限 `0600`），所有客户端统一先读该端点发现文件定位活跃 Socket。
+  * **Windows**：当前登录用户专属命名管道 `\\.\pipe\DeepMinecraft-<当前用户 SID SHA256 前 16 位>`（显式设置 `SECURITY_ATTRIBUTES` DACL 仅允许当前进程 Token User SID 读写，同步写入 `<AppDir>\run\daemon.endpoint` 供诊断对账）。
 
-### 1.2 单实例拉起防撞车与残留 `daemon.sock`「先探活再清理」规则
+### 1.2 单实例拉起防撞车、残留套接字探活与脱管 JVM 重启对账
 
-**大白话**：假如你双击打开桌面软件的同一毫秒，外部脚本刚好也敲了 `dmc instance list`，两边发现塔台没醒，同时去拉起后台塔台——怎么保证不会跑起两个塔台抢数据库，也不会把正在干活的真塔台插座拔掉？靠**先抢文件锁、再探活清死尸**：
+**大白话**：假如双击打开桌面软件的同一毫秒，外部脚本刚好敲了 `dmc instance list`；或者上一任塔台意外退出了但 Minecraft 游戏还在跑——怎么保证全局只活一个塔台、不拔真塔台插座、也不在游戏运行中误改实例文件？靠**固定文件锁 + 探活清死尸 + `active_runs` 启动对账**：
 
-1. **锁死运行目录**：`dmc-daemon` 启动第一步先创建/校验运行目录（Unix 强制 `chmod 0700` 且校验目录 `uid == geteuid()`，不符立即报错中止，防符号链接抢注）。
-2. **先抢 `daemon.lock` 排他锁（未拿锁前严禁触碰 `daemon.sock`）**：
-   * 打开 `<RunDir>/daemon.lock`（不存在则以 `0600` 创建），**任何时候都严禁 `unlink` 删除 `daemon.lock` 文件本身**（防止新旧进程锁在不同 inode 上造成双主脑裂）；
+1. **锁死 `<AppDir>/run/` 目录**：`dmc-daemon` 启动首步创建/校验 `<AppDir>/run/`（Unix 强制 `chmod 0700` 且校验目录 `uid == geteuid()`，不符立即报错中止，防符号链接抢注）。
+2. **先抢固定 `<AppDir>/run/daemon.lock` 排他锁（未拿锁前严禁碰任何 Socket 或数据库写操作）**：
+   * 打开 `<AppDir>/run/daemon.lock`（不存在则以 `0600` 创建），**任何时候都严禁 `unlink` 删除 `daemon.lock` 文件本身**（防止新旧进程锁在不同 inode 上造成双主脑裂）；
    * **Unix (macOS / Linux)**：调用非阻塞 `flock(lock_fd, LOCK_EX | LOCK_NB)`；
    * **Windows**：调用非阻塞 `LockFileEx(lock_handle, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &overlapped)`；
-   * **败者零破坏退让**：若抢锁返回 `EWOULDBLOCK` / `ERROR_LOCK_VIOLATION`，说明已有另一个塔台赢下抢占——当前进程**不改任何文件、不碰 `daemon.sock`，立即以退出码 `0` 安静退出**。胜出者在整个生命周期内保持 `lock_fd` 打开；万一塔台崩溃或被 `SIGKILL`，操作系统内核会自动释放文件锁。
-3. **Unix 疑似残留 `daemon.sock`「先探活、仅 `ECONNREFUSED` 才清理」铁律**：
-   * 拿到 `daemon.lock` 后，若磁盘上已存在 `daemon.sock`（通常是上次断电留下的死文件），**绝对禁止无脑直接删除**！必须按顺序执行：
-     1. 对该 `daemon.sock` 发起一次 `200ms` 超时的本地 `UnixStream::connect` 探活；
+   * **败者零破坏退让**：若抢锁返回 `EWOULDBLOCK` / `ERROR_LOCK_VIOLATION`，说明已有胜出塔台在线——当前进程**不改任何文件、不碰 `daemon.sock` / `daemon.endpoint`，立即以退出码 `0` 安静退出**。胜出者在整个生命周期内保持 `lock_fd` 打开；崩溃或被 `SIGKILL` 时 OS 内核自动释放文件锁。
+3. **启动首步对账 `active_runs`（接管脱管存活 JVM 写保护）**：
+   * 持锁打开 `app.db` 后，在对外开放 IPC 请求前，L0 `InstanceCoordinator` 先扫描 SQLite `active_runs` 表中未标 `EXITED` 的记录，按 `(pid, proc_start_time_ns)` 向 OS 核验原脱管 Minecraft 进程是否仍存活（防 PID 复用）；
+   * 凡原 JVM **仍在运行或进程身份不明无法排除存活**的正式实例，立即在内存恢复运行占用锁（标记 `busy = true`），严禁任何客户端在游戏退出前对该实例执行写操作、合并副本或快照回滚！
+4. **Unix 疑似残留 `daemon.sock`「先探活、仅 `ECONNREFUSED` 才清理」铁律**：
+   * 拿到 `daemon.lock` 后，对目标 Socket 路径（以及旧 `daemon.endpoint` 中可能记录的遗留路径）若发现文件已存在，**绝对禁止无脑直接删除**！必须按顺序执行：
+     1. 对该 Socket 发起一次 `200ms` 超时的本地 `UnixStream::connect` 探活；
      2. 若连接**成功**：说明仍有活塔台在线监听，当前进程立即放弃启动并报错退出，**绝不误删活塔台套接字**；
-     3. 仅当连接返回 **`ECONNREFUSED`**（内核确认无任何进程监听该套接字）且校验该路径确实是 Socket 类型（`FileType::is_socket()`）时，才执行 `unlink(daemon.sock)` 清理残留；
-     4. 在已锁死 `0700` 的运行目录内执行 `bind(daemon.sock)` 并确保套接字文件权限为 `0600`。
-   * **Windows 管道防重名抢注**：服务端创建首个管道实例时必须携带 `FILE_FLAG_FIRST_PIPE_INSTANCE`，若管道名已被占用则直接失败退出。
-4. **客户端自动拉起与退避重连**：
-   * 桌面端或 `dmc` CLI 首次连接失败（`ENOENT` / `ECONNREFUSED` / 管道不存在）时，以独立后台进程（Detached）拉起同包内的 `dmc-daemon`，随后按指数退避重试连接（`20ms → 40ms → 80ms → 160ms ...`，总等待上限 **5 秒**），连上后首帧立刻发 `hello` 握手。
-5. **闲时 30 秒自动下班**：当满足「0 活跃客户端连接 + 0 下载/事务任务 + 0 运行中 MC 游戏」且持续安静满 **30 秒** 后，塔台刷盘并优雅退出，零后台常驻负担（2 级确认口令 `confirm_tokens` 持久化在 SQLite 中，塔台重启也不丢）。
+     3. 仅当连接返回 **`ECONNREFUSED`**（内核确认无任何进程监听）且校验该路径确属 Socket 类型（`FileType::is_socket()`）时，才执行 `unlink` 清理死残留；
+     4. 在已锁死 `0700` 的目录内执行 `bind(daemon.sock)`（权限 `0600`），随后原子落盘更新 `<AppDir>/run/daemon.endpoint`。
+   * **Windows 管道防重名抢注**：服务端创建首个管道实例必须携带 `FILE_FLAG_FIRST_PIPE_INSTANCE`，若已被占用则直接失败退出。
+5. **客户端自动拉起与退避重连**：
+   * 桌面端或 `dmc` CLI 先读 `<AppDir>/run/daemon.endpoint`（不存在则用默认路径）尝试连接；首次失败时以 Detached 方式拉起同包内的 `dmc-daemon`，随后按指数退避重连（`20ms → 40ms → 80ms → 160ms ...`，总等待上限 **5 秒**），连上后首帧立刻发 `hello` 握手。
+6. **闲时 30 秒自动下班**：当满足「0 活跃客户端连接 + 0 下载/事务任务 + 0 运行中 MC 游戏（`active_runs` 全空）」且持续安静满 **30 秒** 后，塔台刷盘优雅退出（2 级确认口令持久化在 SQLite 中，重启不丢）。
 
-### 1.3 「真假 GUI」防冒充双通道与 OS 进程真身路径规范化（守死 INV-04）
+### 1.3 「真假 GUI」两条入口合流核验、连接代次与路径规范化（守死 INV-04）
 
-**大白话**：任何本地脚本都能往管道里发一句 `"role": "gui"` 谎称自己是桌面窗口！如果塔台信了，恶意脚本就能自己给自己点“同意删除存档”。所以塔台**绝不轻信客户端自报的身份和 `client_pid`**，连安装在同一个文件夹里的 `dmc` 命令行想冒充桌面窗口也会被当场识破：
+**大白话**：不仅口头自报 `"role": "gui"` 不可信，哪怕是某个恶意父进程亲手拉起 `dmc-daemon` 并顺着匿名管道塞一串自己编的暗号，也不能证明它就是正版桌面主程序！因此**所有声称自己是 GUI 的连接必须 100% 通过操作系统同包真身二进制核验**，连同文件夹里的 `dmc` 命令行或已被替换的旧映像都绝不放行：
 
-1. **双通道核验规则（仅对 `hello.role == "gui"` 执行；其他角色 `gui_trusted` 恒为 `false`）**：
-   * **通道 A · 父子进程私密管道暗号（桌面端亲手拉起塔台）**：桌面端拉起 `dmc-daemon` 子进程时，生成 32 字节（64 个 hex 字符 / 256 bit）CSPRNG 随机串 `gui_session_secret`，**仅允许通过父子进程继承的私密匿名管道 / 私有文件描述符传递**（Unix 为匿名 `pipe` fd、Windows 为显式句柄白名单继承的匿名管道；子进程启动首步单次读完后立即关闭该管道句柄），**严禁通过命令行参数 `argv` 或子进程环境变量 `env` 传递**（彻底封死同用户其他进程通过 `ps eww`、`/proc/<pid>/environ` 等接口窃取密钥的旁路，守死 INV-04）；握手时执行**常量时间比对（constant-time eq）**，并同时读取 OS `peer_pid` 记入安全审计日志。
-   * **通道 B · OS 内核态反查对端真身路径（CLI 先拉起塔台、桌面端后连入或重连时）**：塔台直接调用操作系统内核 API 获取连接对端真实的进程 PID 与磁盘可执行文件路径，两边统一规范化后与期望的桌面主程序路径严格比对：
+1. **两条接入入口合流核验真身（仅对 `hello.role == "gui"` 执行；其他角色 `gui_trusted` 恒为 `false`）**：
+   * **强制共性前提（入口 A 与入口 B 均必做！）**：无论塔台是由桌面端亲手拉起（入口 A），还是先由 CLI 拉起后桌面端才连入/重连（入口 B），塔台**都必须调用下方 OS 内核态 API 反查对端进程的真实可执行文件路径**，确认其精确匹配当前安装包内的桌面 GUI 主程序！
+   * **父子私密管道会话绑定（入口 A 叠加校验）**：当桌面端作为父进程拉起 `dmc-daemon` 时，额外生成 32 字节（64 个 hex 字符 / 256 bit）CSPRNG 随机串 `gui_session_secret`，**仅允许通过父子进程继承的私密匿名管道 / 私有文件描述符传递**（单次读完立即关闭句柄，**严禁走 `argv` 或环境变量 `env`**）；该 `secret` 仅用于将首次 GUI 会话与本次父进程启动实例常量时间绑定，**绝不替代或豁免 OS 对端可执行文件真身核验**。
 
 | 操作系统 | 内核态身份反查 API | 路径规范化与防坑细则（两侧均对 `dmc-daemon` 自身 `current_exe()` 做同等规范化） |
 | :--- | :--- | :--- |
 | **macOS** | `getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID)` + 校验 `peer_uid == geteuid()` → `proc_pidpath(peer_pid)` | 对双方路径执行 `std::fs::canonicalize()`，彻底消解 macOS 系统软链差异（如 `/var/...` ↔ `/private/var/...`、`/tmp` ↔ `/private/tmp`）。 |
-| **Linux** | `getsockopt(fd, SOL_SOCKET, SO_PEERCRED)` 拿 `(pid, uid, gid)` + 强制校验 `uid == geteuid()` → `read_link("/proc/<pid>/exe")` | **剥离热更新后缀**：若桌面二进制刚被更新替换，内核返回的链接目标末尾会带 `" (deleted)"`，须先精确剥离尾部 `" (deleted)"` 后再对路径/父目录做 `canonicalize()` 规范化比对。 |
+| **Linux** | `getsockopt(fd, SOL_SOCKET, SO_PEERCRED)` 拿 `(pid, uid, gid)` + 强制校验 `uid == geteuid()` → `read_link("/proc/<pid>/exe")` | **严禁剥离 `(deleted)` 后缀**：Phase 1 已禁止运行期热替换安装包二进制；Release 下只要 `/proc/<pid>/exe` 带 `" (deleted)"` 后缀或 `canonicalize()` 后与当前包桌面二进制不一致，说明运行映像已失配，**一律按 `GUI_AUTH_FAILED` 拒绝**！ |
 | **Windows** | `GetNamedPipeClientProcessId(pipe, &pid)` → `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` → `QueryFullProcessImageNameW` | 统一规范化路径并剥离扩展长度前缀 `\\?\`（若为 `\\?\UNC\server\share` 则还原为 `\\server\share`），统一反斜杠 `\` 后执行 **Unicode 大小写不敏感比对**。 |
 
 2. **正式打包（Release）vs 开发调试态（Debug）白名单编译期硬隔离**：
    * **正式发布态（`#[cfg(not(debug_assertions))]`）—— 零环境变量后门**：
-     * 白名单**唯一锁定**与当前 `dmc-daemon` 同包绑定的桌面 GUI 主程序可执行文件（注意：同目录下的 `dmc` / `dmc.exe` 命令行因文件名不是桌面主程序，同样绝不会通过 GUI 白名单）：
+     * 白名单**唯一锁定**与当前 `dmc-daemon` 同包绑定的桌面 GUI 主程序可执行文件（同目录下的 `dmc` / `dmc.exe` 因文件名不是桌面主程序，同样绝不会通过 GUI 白名单）：
        * **macOS (`.app` Sidecar)**：`<App>.app/Contents/MacOS/DeepMinecraft`（对应同目录 `dmc-daemon`）；
        * **Windows（同安装目录）**：`<InstallDir>\DeepMinecraft.exe`（对应同目录 `dmc-daemon.exe`）；
        * **Linux（同安装目录）**：`<InstallDir>/deep-minecraft`（或打包约定的同目录主程序 `DeepMinecraft`）。
-     * **编译期彻底剔除后门**：Release 构建下不读取任何可放宽白名单的环境变量或配置项，杜绝通过篡改环境变量绕过 L3 审批校验。
+     * **编译期彻底剔除后门**：Release 构建下不读取任何可放宽白名单的环境变量或配置项，杜绝篡改环境绕过 L3 审批。
    * **开发与测试态（仅 `#[cfg(debug_assertions)]` 编译生效）**：
      * 允许同一 Cargo 编译产物目录（如 `target/debug/` 或 `target/<triple>/debug/`）下的桌面端调试二进制通过核验；
-     * 允许通过显式测试环境变量 `DMC_DEV_TRUSTED_GUI_BIN=<绝对路径>` 指定自动化测试桩以运行 Wave 2 防冒充与 L3 审批集成测试，命中时强制在 `daemon.log` 输出 `WARN [DEV-ONLY] trusted GUI override active`。
-3. **核验失败与唯一受信窗口席位**：
-   * 凡自称 `"role": "gui"` 却未通过上述核验者，塔台立即在 `hello_ack` 返回 `ok: false` 与错误码 **`GUI_AUTH_FAILED`**，记录告警日志并当场关闭连接；
-   * 同一时刻全局最多只允许 **1 个活跃连接** 持有 `gui_trusted = true`（若旧 GUI 连接已半开断线则平滑移交席位给新通过真身校验的 GUI 连接），杜绝多窗口抢批或幽灵审批。
+     * 允许通过显式测试环境变量 `DMC_DEV_TRUSTED_GUI_BIN=<绝对路径>` 指定自动化测试桩以运行防冒充与 L3 审批集成测试，命中时强制在 `daemon.log` 输出 `WARN [DEV-ONLY] trusted GUI override active`。
+3. **唯一受信席位与连接代次 `conn_generation` 绑定**：
+   * 凡自称 `"role": "gui"` 却未通过上述真身核验者，塔台立即在 `hello_ack` 返回 `ok: false` 与错误码 **`GUI_AUTH_FAILED`**，记录告警日志并当场关闭连接；
+   * 同一时刻全局最多只允许 **1 个活跃连接** 持有 `gui_trusted = true`；每次授信新连接（含 GUI 闪断重连移交席位）时，全局单调递增 **`conn_generation: u64`**；旧 `conn_generation` 名下所有尚未点击完结的待决 L3 审批在席位变更或断连瞬间**立即全部作废**，杜绝跨代次幽灵重放。
+4. **物理传输通道与 `CallerRole` 可信归属硬打标（严禁自报提权）**：
+   * **通用本地套接字（Unix `0600` + `uid == geteuid()` / Windows 当前用户 SID Named Pipe）**：已由操作系统内核鉴权为「当前本机登录用户本人」。此通道仅接受 `"gui"`（过真身核验授 `CallerRole::TrustedGui`）与 `"cli"`（授本机用户 `CallerRole::LocalCli`），**拒绝通用连接自报 `"external_plugin"`**；
+   * **L2 外部插件专属通道（Phase 3 受管子进程 `stdio` / 私有管道）**：仅由 Daemon 拉起外部插件子进程时按物理通道**在服务端硬打标为 `CallerRole::ExternalPlugin`**（子进程即使谎报 `"cli"` 或 `"gui"` 也绝不可提权；业务请求里的 `meta.caller` 仅作审计参考，内核一律以私有只读 `CommandExecContext::caller_role()` 为准）。
 
-### 1.4 三程序跨版本握手自愈（新壳撞旧塔台怎么无缝换班？）
+### 1.4 三程序跨版本握手自愈（Phase 1 取消游戏中强换塔台）
 
 客户端与塔台在 `hello` / `hello_ack` 中互报 `app_version` 与 `protocol_version`（格式 `"<major>.<minor>"`，如 `"1.0"`；主版本 `major` 不同代表不兼容，次版本 `minor` 向后兼容）：
-* **旧塔台空闲（`busy == false`）**：新桌面端或新 `dmc` CLI 发现 `daemon_version != app_version` 时，自动调用 `kernel.shutdown_for_update` 请旧塔台存盘退场，紧接着自动拉起同目录新版塔台重连，全程零感知无缝切换；
-* **旧塔台正忙（`busy == true`，如玩家正在打游戏）**：若 `protocol_version` 主版本相同，允许兼容连入并在界面轻提示“新版后台将在本局游戏退出后自动切换”；若主版本不兼容，握手直接返回 `DAEMON_VERSION_MISMATCH` 提示玩家先正常退出当前游戏再完成切换，**绝不强杀正在运行的 Minecraft 进程**（详见 [ECOSYSTEM.md](./ECOSYSTEM.md) 第 7 节）。
+* **旧塔台空闲（`busy == false`，无运行中游戏及活跃事务）**：新桌面端或新 `dmc` CLI 发现 `daemon_version != app_version` 时，自动调用 `kernel.shutdown_for_update` 请旧塔台存盘退场，紧接着自动拉起同目录新版塔台重连，全程零感知无缝切换；
+* **旧塔台正挂着游戏（`busy == true`）—— Phase 1 严禁游戏中强行换班**：
+  * **Phase 1 彻底取消“游戏运行中强行热换塔台”**：只要存在运行中或启动中的 MC 游戏（含 `active_runs` 恢复的存活 JVM），任何调用 `kernel.shutdown_for_update` 的请求一律**直接返回 `DAEMON_BUSY_GAME_RUNNING` 拒绝退场**，等待本局游戏正常退出后再无缝切换新塔台；
+  * 若新客户端与旧塔台 `protocol_version` 主版本相同，兼容连入并在界面轻提示“更新已就绪，将在本局游戏退出后自动生效”；若主版本不兼容，握手直接返回 `DAEMON_VERSION_MISMATCH` 提示玩家先正常退出当前游戏再完成切换，**绝不强杀正在运行的 Minecraft 进程**（详见 [ECOSYSTEM.md](./ECOSYSTEM.md) 第 7 节）。
 
 ---
 
@@ -99,7 +109,9 @@ status: locked
 * **编码格式与超长/违例帧处置**：每条消息是一行 UTF-8 编码的紧凑 JSON，以单个换行符 `\n` 结尾（NDJSON / JSON Lines）。入站读取器使用有界流式限长（`take(4 MiB + 1)`），单行最大长度硬限制为 **`4 MiB`**：
   * 当遇到**无合法 `req_id` 可挂载**的连接级致命协议错误——包括单行超过 `4 MiB`（`FRAME_TOO_LARGE`）、顶层 JSON 语法损坏（`INVALID_PARAMS`）、或在尚未完成 `hello` 握手前抢先发送其他任何帧（`INVALID_PARAMS`）——塔台立即停读后续入站字节，向对端回写一条标准 **`protocol_error`** 帧（带 `200ms` 写超时刷盘）、在 `daemon.log` 记录 `WARN` 并**立即强制关闭连接**。
 * **多态标签**：所有帧均以顶层 `"type"` 字段作为判别标签（Rust `dmc-protocol` 使用 `#[serde(tag = "type")]`；注意带点号的帧名 `"security.approval_reply"` 须显式标注 `#[serde(rename = "security.approval_reply")]`）。
-* **脱敏纪律**：`gui_session_secret`、`confirm_token`、`approval_nonce` 及各类凭据在 `daemon.log` 与全部脱敏出口中一律替换为统一占位符 **`<REDACTED:...>`**（如 `<REDACTED:SECRET>`、`<REDACTED:TOKEN>`），严禁明文落盘（守住 INV-05）。
+* **结构化出站分流与五出口脱敏纪律（守死 INV-04 / INV-05）**：
+  * **五出口全量脱敏投影**：游戏运行日志、业务 `response` (`tool_result`)、普通广播事件（含完结通知 `security.approval_resolved`）、会话日记 `.dmc/sessions/*.jsonl`、发往云端 LLM 的请求、错误导出 `.zip` 包以及 `daemon.log` 自身审计日志，一律只接收经 L0 `SecurityGateway::redact` 清洗后的**脱敏投影**（`gui_session_secret`、`approval_nonce`、凭据与代理口令统一替换为 `<REDACTED:...>`）；
+  * **唯一窄化原值特权控制帧**：全系统**唯独**发往当前唯一 `gui_trusted == true` 连接的 **`security.approval_request`** 控制帧（对应 L0 `OutboundFrame::TrustedGuiApprovalControl`）允许在其类型化 `approval_nonce` 字段携带未脱敏原值供桌面弹窗点击回传（帧内其余路径/文本字段仍照常脱敏；完结通知 `security.approval_resolved` 仅携带非秘密 `approval_id` 与 `req_id`，绝不含 `approval_nonce`；L2 挑战口令仅在首次签发该 CLI 请求的 `CONFIRMATION_REQUIRED` 结构化响应字段返回，绝不写入日志、JSONL 或 LLM 上下文）。
 
 | 方向 | `type` 值 | 用途一句话说明 |
 | :--- | :--- | :--- |
@@ -169,7 +181,7 @@ status: locked
 
 | 帧类型 | 字段名 | Rust / JSON 类型 | 必填 | 精确契约说明 |
 | :--- | :--- | :--- | :---: | :--- |
-| `hello` | `role` | `"gui" \| "cli" \| "external_plugin"` | 是 | 客户端角色声明；仅 `"gui"` 会进入真身校验流程 |
+| `hello` | `role` | `"gui" \| "cli" \| "external_plugin"` | 是 | 角色声明：通用本地套接字仅接受 `"gui"`（真身校验）或 `"cli"`（OS 已验本机用户）；`"external_plugin"` 仅限 Daemon 受管 L2 子进程专属 `stdio`/独立通道并由服务端硬打标 `CallerRole::ExternalPlugin` |
 | `hello` | `app_version` | `String` | 是 | 客户端构建版本号（SemVer，如 `"0.1.0"`） |
 | `hello` | `protocol_version` | `String` | 是 | IPC 协议版本号（`"<major>.<minor>"`，Phase 1 固定为 `"1.0"`） |
 | `hello` | `gui_session_secret` | `Option<String>` | 否 | 父进程桌面端经私密匿名管道注入的一次性随机密钥（64 个 hex 字符 / 256 bit）；CLI 或后连入的 GUI 传 `null` 或省略 |
@@ -270,7 +282,7 @@ status: locked
 **大白话**：为什么“点同意删存档”要做成底层专属控制帧，而不是普通的 `dmc call` 指令？因为从协议根上就不让 `dmc call` 和 AI 工具列表摸到这个开关，只有通过真身核验的唯一桌面窗口才能收发这对审批暗号！
 
 ```json
-// 1. Daemon → 唯一受信 GUI（最高优先级 event）：弹出红框 60s 倒计时确认窗
+// 1. Daemon → 唯一受信 GUI（唯一允许携带原始 approval_nonce 的特权控制帧）：弹出红框 60s 倒计时确认窗
 {
   "type": "event",
   "topic": "security.approval_request",
@@ -278,7 +290,9 @@ status: locked
   "ts_ms": 1763996540123,
   "dropped_frames": 0,
   "payload": {
+    "approval_id": "apr_01JXYZ8A7B6C5D4E3F2G1H0J9K",
     "approval_nonce": "apv_01JXYZ9K8M7N6P5Q4R3S2T1U0V",
+    "req_id": "r_01JXYZ_del_save",
     "caller_info": {
       "role": "cli",
       "pid": 48210,
@@ -296,15 +310,16 @@ status: locked
   }
 }
 
-// 2. 唯一受信 GUI → Daemon（专属控制帧）：回传主人的点击决定
+// 2. 唯一受信 GUI → Daemon（专属控制帧）：回传主人的点击决定与原始防重放口令
 {
   "type": "security.approval_reply",
   "req_id": "r_apv_01",
+  "approval_id": "apr_01JXYZ8A7B6C5D4E3F2G1H0J9K",
   "approval_nonce": "apv_01JXYZ9K8M7N6P5Q4R3S2T1U0V",
   "decision": "approve"
 }
 
-// 3. Daemon → 唯一受信 GUI（完结/超时撤回通知 event）：驱动界面立即收起弹窗
+// 3. Daemon → 唯一受信 GUI（完结/超时撤回通知 event，走普通脱敏投影，彻底不带 approval_nonce！）：驱动界面收起弹窗
 {
   "type": "event",
   "topic": "security.approval_resolved",
@@ -312,20 +327,22 @@ status: locked
   "ts_ms": 1763996543800,
   "dropped_frames": 0,
   "payload": {
-    "approval_nonce": "apv_01JXYZ9K8M7N6P5Q4R3S2T1U0V",
+    "approval_id": "apr_01JXYZ8A7B6C5D4E3F2G1H0J9K",
+    "req_id": "r_01JXYZ_del_save",
     "resolution": "approved"
   }
 }
 ```
 
-* **`security.approval_request` 必填载荷字段**：
-  * `approval_nonce: String`：CSPRNG 生成的单次有效防重放随机令牌（审批完结、拒绝或超时后立即作废）；
-  * `caller_info`：包含塔台从 OS 内核实测拿到的发起方 `role`、`pid`、`exe_path` 及拼好的人话标签 `display_label`（弹窗醒目展示是谁想删档）；
-  * `command: String`、`instance_id: Option<String>`、`target_paths: Vec<String>`（实际命中的高危目标路径列表）、`risk_summary: String`（中文风险摘要）、`timeout_sec: u32`（默认 `60`，可由请求 `meta.approval_timeout_sec` 指定，上限 `300` 秒）、`expires_at_ms: i64`。
-* **`security.approval_reply` 校验铁律**：
+* **`security.approval_request` 必填载荷字段与四元组状态绑定**：
+  * `approval_id: String`：公开非秘密的审批单编号（ULID，用于前端关联弹窗与接收 `security.approval_resolved` 完结通知）；
+  * `approval_nonce: String`：CSPRNG 生成的单次有效防重放秘密口令（**全系统唯独在此 `security.approval_request` 帧经 `TrustedGuiApprovalControl` 向唯一受信 GUI 原值下发**；`security.approval_resolved` 及日志、AI、导出投影均绝不包含该秘密值）；
+  * **L0 内存四元组绑定**：每笔待决 L3 审批在 `SecurityGateway` 内强绑定 **`(conn_generation, req_id, canonical_target_paths, expires_at)`**——一旦当前受信 GUI 连接断开或重连切换至新 `conn_generation`，旧代次下未决审批立即全部失效作废；
+  * `req_id: String`、`caller_info`（塔台从 OS 内核实测拿到的发起方 `role`、`pid`、`exe_path` 及人话标签 `display_label`）、`command: String`、`instance_id: Option<String>`、`target_paths: Vec<String>`、`risk_summary: String`、`timeout_sec: u32`（默认 `60`，上限 `300` 秒）、`expires_at_ms: i64`。
+* **`security.approval_reply` 校验铁律与 `security.approval_resolved` 非秘密通知**：
   * `decision` 仅允许枚举值 `"approve"` 或 `"deny"`；
-  * 塔台收到后**第一步先验 `conn.gui_trusted == true`**——若非受信连接胆敢发送此帧，无视 `approval_nonce` 直接返回 `GUI_AUTH_FAILED`；第二步原子消费匹配的未过期 `approval_nonce`（过期或不存在则返回 `APPROVAL_TIMEOUT` / `INVALID_PARAMS`）；
-  * 无论因用户点击（`"approved"` / `"denied"`）、倒计时归零（`"timeout"`）还是发起方主动取消（`"caller_cancelled"`）结束，塔台均推送一条 `security.approval_resolved` 事件让桌面弹窗即时关闭。
+  * 塔台收到后**第一步先验 `conn.gui_trusted == true` 且 `conn.generation == pending.conn_generation`**——若非受信连接胆敢发送此帧直接返回 `GUI_AUTH_FAILED`，若连接代次已过期则返回 `APPROVAL_TIMEOUT`；第二步按 `approval_id` 定位记录并常量时间核对、原子消费未过期的 `approval_nonce`；
+  * 无论因用户点击（`"approved"` / `"denied"`）、倒计时归零（`"timeout"`）还是发起方主动取消（`"caller_cancelled"`）结束，塔台均推送一条仅含非秘密 `{ approval_id, req_id, resolution }` 的 `security.approval_resolved` 事件让桌面弹窗即时关闭。
 
 ---
 
@@ -347,9 +364,10 @@ status: locked
 | `mod.*` | 列表、安装、批量启停、批量查更新、移除（原子移入回收区） |
 | `log.*` / `crash.*` | 按 `run_id` 读脱敏日志与存活状态 `log.read`、15 条离线规则崩溃诊断与导出脱敏包 `crash.analyze` |
 | `workspace.*` | 实例沙盒内读文件、改文件、搜索关键字、列目录 |
+| `artifact.*` | 分页回读超长外置产物 `artifact.read`（AI 工具经私有 `CommandExecContext::authenticated_session_id()` 强绑当前会话且禁填 `session_id`；OS 已验本机用户的 `gui`/`cli` 可查阅自有会话产物；硬打标的 `ExternalPlugin` 硬禁调用） |
 | `harness.*` | 会话列表、发消息给 AI、取消生成 `harness.cancel`、回复 2 级确认卡片、从历史某步分叉 `harness.session_fork` |
 
-* **单一真值与确定性序列化（守住 INV-02 / INV-09）**：每个指令在 `dmc-protocol` / `dmc-kernel` 注册时自动用 `schemars` 生成标准 JSON Schema（入参、出参、风险说明），且所有指令注册表与 JSON Schema 属性字典**强制使用 `BTreeMap` 按键名字典序确定性序列化**（严禁使用遍历顺序随机的 `HashMap`），确保桌面端、`dmc schema` 与发给大模型的 `tools` 前缀字节 100% 稳定一致。
+* **单一真值与确定性序列化（守住 INV-02 / INV-09）**：每个指令在 `dmc-protocol` / `dmc-kernel` 注册时自动用 `schemars` 生成标准 JSON Schema（入参、出参、风险说明），且所有指令注册表与 JSON Schema 属性字典**强制使用 `BTreeMap` 按键名字典序确定性序列化**（严禁使用遍历顺序随机的 `HashMap`），将「前缀字节 100% 稳定」作为硬性单测门禁（云端缓存命中率作为按模型/场景报告的观测指标）。
 
 ---
 
@@ -426,7 +444,8 @@ status: locked
 | `SANDBOX_VIOLATION` | 实例内命令（如 `workspace.*`）试图越出实例根目录或命中悬空/越界软链 | **硬性拦截（绝不走审批放行）**，仅限在当前实例允许目录内操作 |
 | `CONFIRMATION_REQUIRED` | 命中 **2 级中危**，需要二次确认 | 把风险说明拿给主人确认，再带上 `confirm_token` 重发 |
 | `GUI_NOT_CONNECTED` | 命中 **3 级极危**，但唯一受信桌面窗口没开，没人能点弹窗 | 提醒主人先打开 DeepMinecraft 桌面窗口再试 |
-| `GUI_AUTH_FAILED` | 未通过系统进程真身核验或非受信连接尝试发审批帧 | 拒绝伪造审批并断开违规连接 |
+| `GUI_AUTH_FAILED` | 未通过系统进程真身核验（含 Linux `(deleted)` 失配映像）或非受信连接尝试发审批帧 | 拒绝伪造审批并断开违规连接 |
+| `DAEMON_BUSY_GAME_RUNNING` | 正有 Minecraft 游戏在运行（含 `active_runs` 存活脱管 JVM），Phase 1 禁止游戏中重启换新塔台 | 保持当前游戏不中断，提示玩家等本局游戏正常退出后再执行更新切换 |
 | `DAEMON_VERSION_MISMATCH` | 新版客户端撞上正挂着游戏的旧不兼容主版本塔台 | 提示玩家正常退出当前游戏后自动切换新版塔台 |
 | `APPROVAL_TIMEOUT` | 3 级弹窗等满 60 秒（或自定义超时）没人点，已自动撤回 | 通知超时，按需重发或调大 `--timeout` |
 | `APPROVAL_DENIED` | 主人在 2 级卡片或 3 级红框弹窗点了「拒绝」 | 立即停手，尊重主人决定 |
@@ -443,9 +462,9 @@ status: locked
 | **正常成功 / 崩溃后查账已成功** | `ok: true`（或 `command_executions == 'SUCCEEDED'`） | `OK` | `false` | 直接写入（或从幂等账本取 `result_json`、`snapshot_id`、`after_mutation_rev` 补齐）已脱敏结果，绝不重跑 |
 | **常规业务失败（含账本已记失败）** | `PLUGIN_INACTIVE` / `INSTANCE_BUSY` 等（或账本 `'FAILED' \| 'ROLLED_BACK'`） | `ERROR` | `false` | 保持会话 `tools` 数组冻结不变（保 INV-09 缓存），回填已脱敏 `error_json` 与 `hint` 供模型纠偏 |
 | **崩溃重启且账本处于未决态** | `command_executions == 'RUNNING'` 或无记录 → **`INTERRUPTED`** | `INTERRUPTED` | `true` | **严禁静默重跑写操作（INV-10）**；补写合成结果提示模型先调只读工具核实状态 |
-| **玩家点拒绝审批（L2/L3）** | `APPROVAL_DENIED` | `APPROVAL_DENIED` | `true` | 先记 `feedback_resolved("denied")`，再补写拒绝结果，同批未跑后续项标 `CANCELLED` |
-| **L3 红框弹窗倒计时超时** | `APPROVAL_TIMEOUT` | `APPROVAL_TIMEOUT` | `true` | 先记 `feedback_resolved("timeout")`，再补写超时结果，同批未跑后续项标 `CANCELLED` |
-| **主动取消（点取消生成 / `cancel` 帧）** | `CANCELLED` | `CANCELLED` | `true` | 中断在途可取消任务，为本轮所有未闭合 `tool_call_id` 补写 `CANCELLED` 保证可续聊 |
+| **玩家点拒绝审批（L2/L3）** | `APPROVAL_DENIED` | `APPROVAL_DENIED` | `true` | 先记 `feedback_resolved(decision = "denied")`，被拒项写 `APPROVAL_DENIED`，同批尚未执行的后续项标 `CANCELLED`（已落盘项如实保留 `OK`） |
+| **L3 红框弹窗倒计时超时** | `APPROVAL_TIMEOUT` | `APPROVAL_TIMEOUT` | `true` | 先记 `feedback_resolved(decision = "timeout")`，超时项写 `APPROVAL_TIMEOUT`，同批尚未执行的后续项标 `CANCELLED`（已落盘项如实保留 `OK`） |
+| **主动取消（点取消生成 / `cancel` 帧）** | `CANCELLED` | `CANCELLED` | `true` | 先持久化刷盘 `feedback_resolved(decision = "cancelled")` 再仅中止尚未开始或仍在等待审批的可取消项并补写 `CANCELLED`；**已提交或已入 `APPLYING` 阶段的写操作等待结账并如实保留权威 `OK` 与撤回锚点（绝不把已生效操作谎报为 `CANCELLED`）** |
 
 ---
 
@@ -512,9 +531,9 @@ Writer Task 严格优先排空高优控制队列（其中 `security.approval_*` 
 | `mc.log_batch` | Tier 2（可丢预览） | 全量日志 100% 写盘；每 **50ms** 批打包推送（单批最多 200 行，前端配 5,000 行环形虚拟滚动） | `run_id`、`batch_seq`、`dropped_lines`（暴雪刷屏或慢连接跳过的预览行数）、已脱敏日志行数组 `lines` |
 | `mc.process_state` | Tier 1（不可丢） | 进程生命周期每次跳变立刻推送 | `run_id`、`instance_id`、状态（`starting` / `running` / `exited` / `crashed`）、`exit_code` |
 | `harness.stream_delta` | Tier 1（不可丢） | AI 会话流式增量实时推送 | `session_id`、`turn_id`、思考链增量、正文增量、工具调用起止状态、Diff/确认卡片与 `turn_snapshot_ref` |
-| `kernel.capabilities` | Tier 1（不可丢） | 插件启用/禁用/级联挂起状态一变立刻广播 | 最新 `active_plugins` 名单与前端 `ui_slots` 插槽描述符列表 |
-| `security.approval_request` | Tier 1（最高优） | 命中 3 级极危立刻仅推给唯一受信 GUI | `approval_nonce`、`caller_info`、`command`、`target_paths`、`risk_summary`、`timeout_sec` |
-| `security.approval_resolved` | Tier 1（最高优） | 3 级审批点击完结、超时或取消时立刻推给唯一受信 GUI | `approval_nonce`、`resolution`（`"approved" \| "denied" \| "timeout" \| "caller_cancelled"`） |
+| `kernel.capabilities` | Tier 1（不可丢） | 插件启用/禁用/级联挂起状态一变立刻广播 | 单调递增 `capabilities_rev`、最新 `active_plugins` 名单与前端 `ui_slots` 插槽描述符列表 |
+| `security.approval_request` | Tier 1（最高优） | 命中 3 级极危立刻仅推给唯一受信 GUI（唯一含原值 `approval_nonce` 的帧） | `approval_id`、`approval_nonce`、`req_id`、`caller_info`、`command`、`target_paths`、`risk_summary`、`timeout_sec` |
+| `security.approval_resolved` | Tier 1（最高优） | 3 级审批点击完结、超时或取消时立刻推给唯一受信 GUI（纯非秘密载荷） | `approval_id`、`req_id`、`resolution`（`"approved" \| "denied" \| "timeout" \| "caller_cancelled"`） |
 
 ---
 
@@ -550,8 +569,11 @@ dmc log <run_id> [--tail 200]                            # 查看已脱敏日志
 
 ---
 
-## 8. AI 工具与聊天日记白名单（守死 5 出口脱敏 INV-05）
+## 8. AI 核心工具集与聊天日记白名单（守死 5 出口脱敏 INV-05）
 
-* 内置 AI 拿到的工具说明书直接从内核 `CommandMeta` 注册表按 `BTreeMap` 确定性导出，三端零重复维护；
-* 写进会话日记 `.dmc/sessions/*.jsonl`、返回给调用方的 `response` / `event` 以及导出错误报告的内容，出站前一律经过 L0 全局脱敏网关清洗（凭据/令牌替换为 `<REDACTED:...>`，导出报告路径额外匿名化为 `<USER_HOME>`）；
-* 会话日记严格执行字段白名单（仅记录脱敏后的对话、思考链、工具名/参数/结果摘要、Token 用量与 `turn_snapshot_ref`），**绝不把原始启动命令行里的 `--accessToken`、`gui_session_secret` 或未脱敏环境变量写进日记或日志**。
+* **三端同源核心工具集与 `artifact.read` 可信身份鉴权契约（对齐私有 `CommandExecContext::authenticated_session_id()` / `caller_role()`）**：内置 AI 的默认核心工具集（`AgentExposure::CoreTool`）直接从内核 `CommandMeta` 注册表按 `BTreeMap` 确定性导出并按内容寻址冻结落盘。针对超 8–12 KB 外置至 `<DataRoot>/cache/artifacts/<session_id>/<artifact_id>.txt` 的大产物分页回读工具 **`artifact.read`**，按服务端硬打标的可信身份严格分流：
+  1. **AI 模型工具调用（Harness 内部派发）**：导出的工具 Schema **只暴露 `{ artifact_id, offset_line, limit_lines }`**，**禁止模型自填 `session_id`**；由 Harness 在构造内核上下文时注入私有不可篡改字段 `CommandExecContext::authenticated_session_id()`，锁死仅可读取当前会话产物；
+  2. **本机用户 IPC（通用本地套接字上的受信 `gui` 或本机 `cli`）**：由于通用套接字（Unix `0600` / Windows 当前用户 SID Named Pipe）已由操作系统内核证实对端为「当前本机登录用户本人」，该通道上 `gui` 或 `cli` 传入 `{ session_id, artifact_id, offset_line, limit_lines }` 均属本机用户查阅自有会话产物，内核强制执行 `session_id` / `artifact_id` 合法性、存在性与防路径穿越（禁 `..` / `/` / `\`）校验；
+  3. **L2 外部插件（受管子进程 `stdio`/独立通道硬打标 `CallerRole::ExternalPlugin`）**：外部插件角色由 Daemon 按物理子进程通道硬打标（绝不接受通用套接字自报或伪装为 `cli`），**一律硬禁调用 `artifact.read`（直接返回 `SANDBOX_VIOLATION`）**。
+* **结构化出站分流与五出口零漏密**：全系统**唯独**发往当前唯一受信 GUI 的 **`security.approval_request`** 控制帧允许携带原始 `approval_nonce`（完结通知 `security.approval_resolved` 仅带非秘密 `approval_id`）；写进游戏日志、业务 `response` (`tool_result`)、普通事件、会话日记 `.dmc/sessions/*.jsonl`、发往 LLM 的请求以及导出错误报告 `.zip` 的内容，一律只消费经 L0 全局脱敏网关清洗后的脱敏投影（凭据/令牌替换为 `<REDACTED:...>`，路径匿名化为 `<USER_HOME>`）；
+* **会话日记白名单**：严格仅记录脱敏后的对话、按模型策略保留的思考链、工具名/参数/结果摘要、Token 用量与 `turn_snapshot_ref`，**绝不把原始启动命令行里的 `--accessToken`、`gui_session_secret`、`approval_nonce` 或未脱敏环境变量写进日记或日志**。

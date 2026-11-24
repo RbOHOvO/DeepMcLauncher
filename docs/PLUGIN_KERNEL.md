@@ -13,10 +13,10 @@ status: locked
 > 🧭 导航：[返回总目录与名词词典](./README.md) · 上一篇：[AI 怎么干活](./WORKFLOWS.md) · 下一篇：[三端统一通信协议](./PROTOCOL.md)
 >
 > **⚡ 30 秒看懂本篇**：
-> * **9 包硬隔离**：逻辑上拆成 40+ 细粒度积木插件，物理上整理成 9 个 Rust 代码包（Cargo Crate），编译快且天生适合多 Agent 并行。
-> * **三层积木 + 倒序打扫**：L0 水电地基焊死、L1 业务插件支持 5 状态机与逆序零残留清理、L2 外部进程崩了不拖垮主内核。
-> * **热关不翻车**：下载中途关掉单镜像自动换源续下（全关才暂停）；后端一关插件，前端对应 UI 插槽同步消失。
-> * **Wave 0 精确契约锁定（第 8 节）**：单实例服务 vs 多实现扩展、10 个跨包抽象 Trait、`CommandMeta` 声明式风控/缓存元数据与防死锁热卸载锁顺序全部定死，编码直接照抄。
+> * **9 包硬隔离 + L0 唯一写权收口**：逻辑上拆成 40+ 积木模块，物理上整理成 9 个 Rust Crate；正式实例写锁、脱管 JVM 运行占用（`active_runs`）与防断电文件事务全部收归 L0 不可卸载的 **`InstanceCoordinator`**，彻底消灭跨包依赖环。
+> * **务实分层插拔 + 倒序打扫**：L0 水电地基焊死；Phase 1 的 L1 插件明确区分「**可在线热切插件**（镜像/内容源/AI/可选 UI 插槽，严格执行原子准入与 INV-03 逆序零残留清理）」与「**常驻核心服务**（`critical: true` 运行期常驻，配置重启生效）」。
+> * **热关不翻车**：下载中途关掉单镜像自动换源续下（全关才暂停）；后端开关插件后递增 `capabilities_rev`，前端按最新版本号同步收敛 UI 插槽。
+> * **Wave 0 精确契约锁定（第 8 节）**：L0 `InstanceCoordinator`（私有构造不可伪造写锁令牌）、精简后的 **6 个跨包抽象 Trait**、`CommandMeta` 声明式风控/缓存元数据、L3 审批连接代次绑定与修复版原子准入热卸载协议全部定死。
 
 ---
 
@@ -42,7 +42,7 @@ deep-mc-launcher/
 
 ### 防混乱铁律（单向依赖，守住 INV-02）
 * `dmc-protocol` 是最底层的“普通话词典”，谁都能用，但它不依赖任何人；
-* 四个业务插件包（`infra` / `mc` / `content` / `harness`）之间**严禁直接互相引用内部实现**，跨包协作一律通过 `dmc-kernel` 注册的 10 个抽象 Service/Extension Trait（见第 8.2 节）或统一 Command 网关沟通；
+* 四个业务插件包（`infra` / `mc` / `content` / `harness`）之间**严禁直接互相引用内部实现**，跨包协作一律通过 **L0 `CoreServices.instances`（`InstanceCoordinator`）**、`dmc-kernel` 精简保留的 **6 个跨包抽象 Trait**（3 单实例 + 3 扩展点，见第 8.2 节）或统一 Command 网关沟通；同包实现、同包消费的扩展（`LoaderInstaller`、`JarMetaParser`）留在各自领域 Crate 内部定义，不污染全局内核；
 * `dmc-cli` 和桌面壳 `src-tauri` 都是极轻的“遥控器”，只引用词典包连塔台，所以命令行启动只要几毫秒，桌面壳和业务核心也彻底解耦。
 
 ---
@@ -50,31 +50,43 @@ deep-mc-launcher/
 ## 2. 三层插件机制怎么运作？
 
 ### 2.1 第 0 层：固定地基（L0 `CoreServices`，焊死在底座里）
-文件系统、数据库这种永远不可能被关掉的水电煤气，直接打包成一个强类型结构体传给每个插件，省去无意义的动态查找：
+文件系统、数据库、实例写锁与统一防断电事务执行器这些永远不可能被关掉的“水电承重墙”，直接打包成强类型 `CoreServices` 传给每个插件，既省去无意义的动态查找，又从根源消灭跨包循环依赖：
 
 | 地基组件 | 管什么事？ |
 | :--- | :--- |
-| `fs: FsPaths` | 管系统目录和用户自选大硬盘的路径，同时守住沙盒边界（防乱删实例外的文件） |
-| `db: SqlitePool` | 数据库连接池、自动建表升级、中文全文字段检索 |
-| `config: ConfigStore` | 读写全局设置与 `plugins.toml`，保证写坏不丢原文件 |
-| `events: EventBus` | 内部广播喇叭 + 对外（桌面端/CLI）节流打包的事件频道 |
-| `commands: CommandRegistry` | 统一指令总台（自动生成 JSON Schema 说明书，三端共用） |
-| `security: SecurityGateway` | **动态三级风险裁判** + **`0600` 本地加密凭据箱** + **5 出口全局打码脱敏器** |
+| `fs: FsPaths` | 管系统目录和用户自选大硬盘的路径，提供句柄锚定防 TOCTOU 沙盒校验（守住实例边界） |
+| `db: SqlitePool` | 数据库连接池（`WAL` + `synchronous = FULL`）、11 张表自动建表迁移、中文 FTS5 全文检索 |
+| `config: ConfigStore` | 读写全局设置与 `plugins.toml`，保证原子落盘不丢原文件 |
+| `instances: InstanceCoordinator` | **唯一不可热卸载的实例总管家（P0-2/P0-3/P1-1）**：唯一签发不可伪造写锁令牌 `InstanceWriteGuard`、持久化运行占用对账（`active_runs`）、全渠道统一防断电文件事务执行器（`execute_mutation_plan`）与启动崩溃恢复 |
+| `events: EventBus` | 内部广播喇叭 + 对外节流打包频道 + 版本化能力快照（`capabilities_rev`）；**结构化出站分流**：仅发往唯一受信 GUI 的 `security.approval_request` 类型化控制帧放行原始 `approval_nonce`，其余全部走脱敏投影（P0-4） |
+| `commands: CommandRegistry` | 统一指令总台（全程 `BTreeMap` 确定性注册与 Schema 规范化，三端共用） |
+| `security: SecurityGateway` | **动态三级风险裁判** + **双入口合流同包真身核验与 L3 审批绑定 `(conn_generation, req_id, target_paths, expires_at)`** + **受保护本地加密凭据箱** + **5 出口全局打码脱敏器** |
 
-### 2.2 第 1 层：可插拔业务积木（L1 `Plugin`，对齐 `dsh` / Cordis）
-每个业务插件就像一块带说明书的积木，只要实现下面这个统一接口就能挂进内核：
+### 2.2 第 1 层：分层可插拔业务积木（L1 `Plugin`，务实区分热切与常驻）
+Phase 1 采取务实的分层生命周期模型（P1-2）——**只让真正需要在线即时开关的模块承担热卸载复杂度，核心运行与写服务保持常驻稳如磐石**：
+* **`PluginLifecycleMode::HotSwappable`（可在线热切换 L1 插件）**：下载镜像（`download.mirror.*`）、内容市场源（`content.modrinth` / Phase 2 `curseforge`）、AI 助手（`harness.core`）与可选 UI 插槽插件（如 Phase 2 `ui.wallpaper`）。支持运行期秒级开关，严格执行原子任务准入与 INV-03 逆序零残留清理；
+* **`PluginLifecycleMode::Resident`（常驻核心 L1 服务）**：标记 `critical: true` 的核心运行与底座服务（`core.net`、`download.core`、`core.snapshot`、`instance.core`、`mc.launch`、`auth.core`、`java.*`、`mc.installer` 等）。随塔台同启同停，运行期拒绝在线卸载（避免在途 `Arc` 悬挂与复杂状态重绑定），其配置修改于重启后生效。
 
 ```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PluginLifecycleMode {
+    /// 支持运行期在线启停（执行原子准入、Drain 与 INV-03 逆序零残留清理）
+    HotSwappable,
+    /// 常驻核心服务（随塔台同启同停，运行期拒绝在线卸载，配置变更重启生效）
+    Resident,
+}
+
 pub struct PluginMeta {
-    pub id: &'static str,              // 身份证号，例如 "loader.fabric"、"content.modrinth"
-    pub display_name: &'static str,    // 给人看的名字
-    pub category: PluginCategory,      // 分类：底座 / 登录 / 运行时 / 内容 / AI / 界面
-    pub critical: bool,                // true = 必选核心（设置页锁住不让误关）；false = 玩家可自由开关
-    pub inject: InjectSpec,            // 依赖清单：需要哪些前置插件
+    pub id: &'static str,                // 身份证号，例如 "download.mirror.bmclapi"、"content.modrinth"
+    pub display_name: &'static str,      // 给人看的名字
+    pub category: PluginCategory,        // 分类：底座 / 登录 / 运行时 / 内容 / AI / 界面
+    pub critical: bool,                  // true = 必选核心（设置页加锁禁关）；false = 玩家可自由开关
+    pub lifecycle: PluginLifecycleMode,  // HotSwappable（在线热切）| Resident（常驻核心）
+    pub inject: InjectSpec,              // 依赖清单：需要哪些前置插件
 }
 
 pub struct InjectSpec {
-    pub requires: &'static [&'static str], // 强依赖：名单里缺一个就先等着；上线后如果有人关了，我也自动挂起
+    pub requires: &'static [&'static str], // 强依赖：名单里缺一个就先等着；上游热停时自动级联挂起
     pub optional: &'static [&'static str], // 弱依赖：有的话锦上添花，没有我也能照常工作
 }
 
@@ -128,44 +140,46 @@ pub trait Plugin: Send + Sync + 'static {
 1. **不怕加载顺序乱**：启动时先查有没有「A 等 B、B 又等 A」的死循环（有的话直接报错）；其余插件谁的前置先好，谁就自动从 `PENDING` 醒来变成 `ACTIVE`。
 2. **关掉上游，下游自动体面休眠**：如果玩家关了插件 A，内核先按**从下游到上游的倒序**，把所有强依赖 A 的插件一个个清理干净退回 `PENDING`，最后再关 A。
 3. **重开上游，下游自动苏醒**：玩家重新打开 A 后，内核自动唤醒刚才休眠的下游插件恢复工作。
-4. **防手滑保护**：核心必选插件（`critical: true`，如实例管理、游戏启动、下载总控）在设置页里带一把小锁，不能关，防止玩家把启动器关瘫痪。
+4. **常驻核心防手滑保护（P1-2）**：核心必选服务（`critical: true` / `PluginLifecycleMode::Resident`，如实例管理、游戏启动、下载总控、快照核心）在设置页带锁且运行期常驻不可在线卸载，配置更改于下次启动生效；只有 `HotSwappable` 插件（如镜像源、内容市场、AI、可选 UI 插槽）执行在线热启停与完整逆序清理。若热卸载 Drain 超时仍有残留任务，插件进入可观测异常态 `DRAIN_TIMED_OUT`（禁止立即重开，见第 8.4 节），绝不静默宣称卸载干净。
 5. **正在下载时手动关掉镜像怎么办？**
    * 如果你在装整合包中途关掉一个镜像（比如 `download.mirror.bmclapi`）：该镜像正在连的网络立刻掐断，没下完的文件**无缝重新排队到剩下的可用源（如官方源）接着下**，整个整合包安装不会失败；
    * 只有当你把**全部**下载源都关掉（一个源都不剩）时，任务才会优雅暂停成 **`PAUSED_NO_MIRROR`**（下了一半的碎片保留不丢），等你重开任意一个下载源就能一键续传。
 
 ---
 
-## 4. 第一期核心插件依赖关系图
+## 4. 第一期核心插件依赖关系图（零循环、L0 收口写权与运行占用）
 
 ```text
-[L0 固定地基: 路径 / SQLite / 配置 / 事件 / 指令总台 / 安全与脱敏]
+[L0 固定地基: FsPaths / SQLite(11表) / Config / InstanceCoordinator(写锁·active_runs·统一WAL事务) / EventBus / CommandRegistry / SecurityGateway]
    │
-   ├──▶ core.net ──▶ download.core ◀──(镜像)── download.mirror.mojang / bmclapi
-   │                      │
-   ├──▶ auth.core ◀── auth.offline / auth.microsoft / auth.yggdrasil
+   ├──▶ core.net (Resident) ──▶ download.core (Resident) ◀──(HotSwappable镜像)── download.mirror.mojang / bmclapi
+   │
+   ├──▶ auth.core (Resident) ◀── auth.offline / auth.microsoft / auth.yggdrasil
    │
    ├──▶ java.probe ──▶ java.installer (按版本元数据动态装 Java，含 Java 25 / Rosetta)
    │
-   ├──▶ core.snapshot (轻快照 + 本地回收区) ──▶ instance.core (纯净实例 + 零拷贝副本 + WAL 合并)
-   │                                               │
-   ├──▶ workspace (实例沙盒内读写搜索) ◀────────────┤
-   │                                               ▼
-   ├──▶ mc.manifest + mc.pool ──▶ mc.installer ◀── loader.fabric / neoforge / forge / quilt
+   ├──▶ core.snapshot (轻快照 + 本地回收区; 写盘计划提交 L0 InstanceCoordinator)
+   │
+   ├──▶ instance.core (纯净实例 + 副本构建/Diff; 写盘计划提交 L0 InstanceCoordinator，零反向依赖 mc.launch!)
+   │
+   ├──▶ workspace (实例沙盒内读写搜索; 写盘计划提交 L0 InstanceCoordinator)
+   │
+   ├──▶ mc.manifest + mc.pool ──▶ mc.installer ◀── [Crate内私有扩展] loader.fabric / neoforge / forge / quilt
    │                                  │
    │                                  ▼
-   ├──▶ log.stream ◀─────────── mc.launch / mc.stop (多开进程池 + run_id + 实例锁)
+   ├──▶ log.stream ◀─────────── mc.launch / mc.stop (向 L0 InstanceCoordinator 登记 active_runs，零循环依赖!)
    │        │
    │        ▼
-   │    crash.analyzer (无 AI 离线规则诊断 + 给 AI 浓缩堆栈)
+   │    crash.analyzer (无 AI 离线规则诊断 + 黄金四件套流式脱敏导出)
    │
-   ├──▶ jar.inspector ◀── jar.meta.fabric / quilt / forge / neoforge
-   │        │
-   ├──▶ content.zh_index ──▶ content.hub ◀── content.modrinth (+ Phase 2: CurseForge)
+   ├──▶ jar.inspector ◀── [Crate内私有扩展] jar.meta.fabric / quilt / forge / neoforge
+   │
+   ├──▶ content.zh_index ──▶ content.hub ◀──(HotSwappable)── content.modrinth (+ Phase 2: CurseForge)
    │                             │
    │                             ▼
-   │                        mod.manager (批量启停/更新/0 AI 补前置/安全替换)
+   │                        mod.manager (批量启停/更新/0 AI 补前置; 写盘统一提交 L0 FileMutationPlan!)
    │
-   └──▶ harness.core (内置 AI 大脑: 日记本 / 工具管线 / 循环 / 压缩 / 熔断 / 卡片)
+   └──▶ harness.core (HotSwappable 内置 AI 大脑: 日记本 / artifact.read / 工具管线 / 熔断 / 卡片)
 ```
 
 ---
@@ -204,9 +218,10 @@ api_key_ref = "cred:curseforge_custom"
 
 后端是 Rust，界面是 React 网页，后端关掉一个插件时，前端怎么知道要把对应按钮藏起来？靠一张极简单的广播清单：
 
-1. 每当有插件开启或关闭，内核就给桌面端广播一次 **`kernel.capabilities`**：
+1. 每当有插件开启或关闭，内核递增单调版本号 `capabilities_rev` 并给客户端广播 **`kernel.capabilities`**（前端与订阅方一律按最新高版本号收敛状态，乱序旧快照直接丢弃）：
    ```json
    {
+     "capabilities_rev": 7,
      "active_plugins": ["ui.theme", "harness.core", "content.modrinth", "ui.wallpaper"],
      "ui_slots": [
        { "slot": "topbar.right", "widget_id": "harness.drawer_toggle", "plugin_id": "harness.core", "order": 10 },
@@ -228,19 +243,20 @@ api_key_ref = "cred:curseforge_custom"
 
 > [!IMPORTANT]
 > **前后端命名边界锁定（避免混淆）**：
-> 前端中文界面按国内 MC 玩家习惯将单个独立游戏环境/整合包展示为 **「版本」**（如「新建版本」「版本管理」）；但 **后端全部代码——包括所有插件 ID（`instance.core`）、Service Trait（`InstanceDirectoryService`）、指令名（`instance.*`）、目录路径（`instances/<instance_id>/`）与数据库列（`instance_id`、`instances.mutation_rev`）——一律严格保持 `instance` 语义不变**，避免与 Minecraft 官方游戏版本号 `mc_version`（如 `"1.21.1"`、`"26.1"`）混淆。
+> 前端中文界面按国内 MC 玩家习惯将单个独立游戏环境/整合包展示为 **「版本」**（如「新建版本」「版本管理」）；但 **后端全部代码——包括所有插件 ID（`instance.core`）、L0 协调器（`InstanceCoordinator`）、指令名（`instance.*`）、目录路径（`instances/<instance_id>/`）与数据库列（`instance_id`、`instances.mutation_rev`）——一律严格保持 `instance` 语义不变**，避免与 Minecraft 官方游戏版本号 `mc_version`（如 `"1.21.1"`、`"26.1"`）混淆。
 
 本节把 Wave 0（`dmc-kernel`）与 Wave 1（4 个业务插件包）之间必须对齐的底层接口一次锁死。每一小节先用大白话讲清“为什么要这么设计”，再给出可直接照抄进 `crates/dmc-kernel/` 的 Rust 契约骨架。
 
 ### 8.1 单实例服务 vs 多实现扩展点（守住 INV-03 & INV-12）
 
-**大白话先懂**：内核把插件提供的能力分成截然不同的两类，绝不混为一谈：
-* **单实例服务（Singleton Service）= 全城唯一的“总管局”**：比如全塔台只能有一个 `DownloadService`（下载总控）和一个 `InstanceDirectoryService`（实例总管）。提供方在 `apply()` 中调 `ctx.provide_singleton::<dyn DownloadService>(svc)` 挂牌；其他插件先在 `InjectSpec::requires` 声明强依赖，再通过 `ctx.get_singleton::<dyn DownloadService>()` 拿总管句柄。若有两个插件抢注同一单实例类型，内核直接报错 `PluginError::DuplicateSingleton`。
-* **多实现扩展点（Extension Point）= 可同时挂牌排队的“多门店联盟”**：比如 `DownloadMirror` 可同时挂 `download.mirror.bmclapi (priority = 100)` 与 `download.mirror.mojang (priority = 10)`；`JarMetaParser` 可同时挂 Fabric / Quilt / NeoForge / Forge 4 家。插件通过 `ctx.register_extension::<dyn DownloadMirror>(priority, ext)` 登记，内核返回绑定到该插件 `EffectScope` 的句柄，并始终按 **`(priority 降序, plugin_id 字典序升序)`** 排好队（支持被 `plugins.toml` 里的 `priority` 覆写）。
-* **热关单镜像为什么不会误杀其他下载源？（独立 `CancellationToken` + 回调）**：
+**大白话先懂**：内核把跨包能力按职责清晰拆成三档，绝不混为一谈：
+* **L0 固定地基总管家（`CoreServices.instances: InstanceCoordinator`）**：正式实例的写锁签发、脱管 JVM 运行占用（`active_runs`）与全渠道防断电文件事务执行器全部焊死在 L0 不可热卸载地基中（见第 8.2 节），从根源消灭跨包写权分散与启动依赖环。
+* **L1 单实例服务（Singleton Service）= 全城唯一的“专业总管局”**：比如全塔台只能有一个 `NetClientService`（网络出口）、一个 `DownloadService`（下载总控）和一个 `SnapshotTrashService`（快照与回收区）。提供方在 `apply()` 中调 `ctx.provide_singleton::<dyn DownloadService>(svc)` 挂牌；其他插件先在 `InjectSpec::requires` 声明强依赖，再通过 `ctx.get_singleton::<dyn DownloadService>()` 拿句柄。重复抢注直接报错 `PluginError::DuplicateSingleton`。
+* **L1 多实现扩展点（Extension Point）= 可同时挂牌排队的“多门店联盟”**：跨包共享的扩展点仅保留真正跨 Crate 协作的 3 组——`DownloadMirror`、`AuthProvider`、`ModSourceProvider`（同包实现、同包消费的 `LoaderInstaller` 与 `JarMetaParser` 留在 `dmc-plugins-mc` 与 `dmc-plugins-content` 各自 Crate 内部，不污染全局内核）。插件通过 `ctx.register_extension::<dyn DownloadMirror>(priority, ext)` 登记，内核返回绑定到该插件 `EffectScope` 的句柄，并始终按 **`(priority 降序, plugin_id 字典序升序)`** 排好队（支持被 `plugins.toml` 里的 `priority` 覆写）。
+* **热关单镜像为什么不会误杀其他下载源？（独立 `CancellationToken` + 版本化回调）**：
   * 依赖方向规定：**扩展插件强依赖总管插件**（如 `download.mirror.bmclapi` 的 `requires` 为 `["download.core"]`），**严禁反向依赖**；因此关闭单个镜像绝不会把 `download.core` 级联挂起。
   * 内核会为每一次 `register_extension` 单独派发一把 **专属取消令牌 `ext_token`**（它是该插件根 `CancellationToken` 的子令牌）。`download.core` 给每个发往 BMCLAPI 的在途 HTTP 请求都挂上 `entry.cancel_token.child_token()`。
-  * 玩家在下载中途关掉 `download.mirror.bmclapi` 时：① 内核只触发 BMCLAPI 的 `ext_token.cancel()`，正在连 BMCLAPI 的连接立刻掐断，而正在连官方源的连接毫发无损；② 内核摘除该条目后，通过独立异步通知通道在释放 `registry` 与 `lifecycle_op_lock` **锁外**派发 `ExtensionChangeEvent::Removed { plugin_id, remaining_count }` 回调；③ `download.core` 立刻把被掐断的未完成文件重新排队给剩余活跃源继续断点续传；仅当 `remaining_count == 0` 时保留 `.part` 碎片并将任务优雅暂停为 `PAUSED_NO_MIRROR`（守住 INV-12）。
+  * 玩家在下载中途关掉 `download.mirror.bmclapi` 时：① 内核只触发 BMCLAPI 的 `ext_token.cancel()`，正在连 BMCLAPI 的连接立刻掐断，而正在连官方源的连接毫发无损；② 内核摘除该条目后，通过独立异步通知通道在释放 `registry` 与 `lifecycle_op_lock` **锁外**派发带单调版本号 `ext_rev` 的 `ExtensionChangeEvent::Removed { ext_rev, plugin_id, remaining_count }` 回调；③ `download.core` 依据最新高版本号拉取 `list_extensions` 快照收敛状态，立刻把被掐断的未完成文件重新排队给剩余活跃源继续断点续传；仅当 `remaining_count == 0` 时保留 `.part` 碎片并将任务优雅暂停为 `PAUSED_NO_MIRROR`（守住 INV-12）。
 
 ```rust
 // crates/dmc-kernel/src/context.rs
@@ -262,15 +278,18 @@ pub struct ExtensionEntry<T: ?Sized + Send + Sync + 'static> {
     pub cancel_token: CancellationToken,
 }
 
-/// 扩展点动态增删通知（由内核通过独立异步通知通道在释放 `registry` 与 `lifecycle_op_lock` 锁外派发，彻底杜绝回调重入死锁）
+/// 扩展点动态增删通知（带单调 `ext_rev`；由内核通过独立异步通知通道在释放 `registry` 与 `lifecycle_op_lock` 锁外派发）
+/// 订阅方（如 `download.core`）收到通知后按最新版本号拉取 `list_extensions` 快照收敛状态，乱序旧通知直接忽略。
 #[derive(Debug, Clone)]
 pub enum ExtensionChangeEvent {
     Added {
+        ext_rev: u64,
         plugin_id: &'static str,
         priority: i32,
         active_count: usize,
     },
     Removed {
+        ext_rev: u64,
         plugin_id: &'static str,
         remaining_count: usize,
     },
@@ -296,7 +315,7 @@ impl ExtensionHandle {
 ///
 /// 【Wave 0 实现提示】因为 `T: ?Sized`（如 `dyn DownloadService`）不能直接调 `TypeId::of::<T>()`，
 /// 内部 `TypeMap` 统一以 `std::any::TypeId::of::<Arc<T>>()` 作为 Key（`Arc<T>` 恒为 `Sized + 'static`）。
-pub struct PluginContext { /* 内部持有 CoreServices、plugin_id、根 CancellationToken、EffectScope 等 */ }
+pub struct PluginContext { /* 内部持有 CoreServices、plugin_id、根 CancellationToken、PluginTaskGroup、EffectScope 等 */ }
 
 impl PluginContext {
     pub fn plugin_id(&self) -> &'static str { todo!() }
@@ -336,7 +355,7 @@ impl PluginContext {
         F: Fn(ExtensionChangeEvent) + Send + Sync + 'static,
     { todo!() }
 
-    // ── 3. 指令、事件、后台任务、UI 插槽与自定义收尾 ──
+    // ── 3. 指令、事件、受管后台任务、UI 插槽与自定义收尾 ──
     /// 注册指令：入参为 `CommandMetaSpec`（不含 `owner_plugin`），
     /// 内核自动写入 `self.plugin_id()` 生成不可篡改的 `CommandMeta`，并校验 `Mutating => supports_idempotency == true`。
     pub fn register_command<H>(&mut self, spec: CommandMetaSpec, handler: H) -> Result<(), PluginError>
@@ -347,8 +366,9 @@ impl PluginContext {
     where
         F: Fn(EventEnvelope) + Send + Sync + 'static,
     { todo!() }
-    /// 派生受管后台任务：内核同步登记进本插件的 `TaskTracker` 并留存 `AbortHandle`，供停用 Drain 限时等待与超时强杀。
-    pub fn spawn_task<Fut>(&mut self, name: &'static str, fut: Fut)
+    /// 原子派生受管后台任务：在 `PluginTaskGroup` 互斥门禁内先核验 `accepting == true` 再同时登记
+    /// `TaskTracker` 与 `AbortHandle`；若插件已进入停用关闭期，返回 `Err(PluginError::PluginStopping)`（P1-2）。
+    pub fn spawn_task<Fut>(&mut self, name: &'static str, fut: Fut) -> Result<(), PluginError>
     where
         Fut: Future<Output = ()> + Send + 'static,
     { todo!() }
@@ -364,30 +384,37 @@ impl PluginContext {
 
 ---
 
-### 8.2 跨包抽象 Trait 清单（守住 INV-02：4 大业务 Crate 零直接互引）
+### 8.2 L0 `InstanceCoordinator` 与精简跨包 Trait 清单（守住 INV-02、P0-2 & P1-1）
 
-**大白话先懂**：`dmc-plugins-infra`、`dmc-plugins-mc`、`dmc-plugins-content`、`dmc-harness` 这四个业务代码包的 `Cargo.toml` 里**禁止互相依赖**。需要跨包干活时（比如装 Mod 时既要调下载、又要拿实例写锁递增 `mutation_rev`、还要把旧 Mod 移进回收区），全部只面向下面锁死在 `dmc-kernel` 里的 **10 张标准合约（5 个单实例 Service + 5 个多实现 Extension）** 编程。这样 Wave 1 的 5 条并行 Agent 战线互不卡脖子，还能用纯内存 Mock 跑完 100% 单元测试。
+**大白话先懂**：四个业务代码包（`infra` / `mc` / `content` / `harness`）的 `Cargo.toml` 里**严禁互相依赖**。同时为了彻底根除「三方各写正式文件断电无法整批恢复」与「`instance.core` ↔ `mc.launch` 启动强依赖环」，我们把跨包架构大瘦身并收口写权：
+1. **写锁 + 运行占用 + 统一防断电文件事务收归 L0 `InstanceCoordinator`**（挂在 `CoreServices.instances`，焊死在 L0 底座、永不热卸载）：
+   * `InstanceWriteGuard` 写锁令牌的构造器改为 **`pub(crate)` 私有**（严禁对外暴露任何公开构造器），全进程只有 L0 `InstanceCoordinator` 在核对健康态与 `active_runs` 运行占用后能签发令牌，编译器直接杜绝任何业务插件伪造或拿错实例锁；
+   * 无论 `instance.core` 合并副本（`apply_clone`）、`core.snapshot` 回滚快照（`snapshot_rollback`）、`mod.manager` 批量更新/0 AI 补前置（`batch_mod_mutation`），还是 `workspace` / 配置编辑（`single_file_edit`），**三方均不再直接改正式实例文件**，一律构造声明式 `FileMutationPlan` 提交给 L0 `InstanceCoordinator::execute_mutation_plan(&guard, plan)` 统一走防断电 WAL 事务与 Phase 0 全量恢复预检！
+   * `mc.launch` 启动 JVM 前先向 L0 `InstanceCoordinator` 在 SQLite 第 11 张表 `active_runs` 登记 `STARTING`，启动后回填 `pid` 与进程启动时间戳；重启时由 L0 先核验脱管进程身份，彻底切断 `instance.core` ↔ `mc.launch` 依赖环（P0-3）。
+2. **同包扩展留在各自 Crate，全局 Trait 精简至 6 个（3 单实例 + 3 扩展点）**：
+   * `LoaderInstaller` 仅在 `dmc-plugins-mc` 内实现并消费，移至 `crates/dmc-plugins-mc/src/loader.rs` 私有定义；
+   * `JarMetaParser`（含 `ReadOnlyZipIndex` 与 3 层套娃防炸弹预算）仅在 `dmc-plugins-content` 内实现并消费，移至 `crates/dmc-plugins-content/src/inspector.rs` 私有定义；
+   * `dmc-kernel` 仅保留真正跨包共享的 **3 个单实例 Service + 3 个多实现 Extension**，大幅削减全工程 DTO 耦合！
 
-| 类别 | Trait 名称 | 提供 / 实现方（所属 Crate） | 主要消费方 | 核心错误码映射（`dmc_protocol::DmcError`） |
+| 层级 / 类别 | 名称 | 归属 / 提供方（所属 Crate） | 主要消费方 | 核心错误码映射（`dmc_protocol::DmcError`） |
 | :--- | :--- | :--- | :--- | :--- |
-| **单实例** | `NetClientService` | `core.net` (`infra`) | `download.core`, `auth.*`, `content.*`, `harness` | `NETWORK_ERROR`, `CANCELLED` |
-| **单实例** | `DownloadService` | `download.core` (`infra`) | `mc.installer`, `loader.*`, `java.installer`, `mod.manager` | `PAUSED_NO_MIRROR`, `CANCELLED`, `HASH_MISMATCH`, `DISK_FULL` |
-| **单实例** | `SnapshotTrashService` | `core.snapshot` (`infra`) | `instance.core`, `mod.manager`, `workspace`, `harness` | `ROLLBACK_MISSING_FILES`, `INSTANCE_RECOVERING`, `RECOVERY_FAILED`, `SANDBOX_VIOLATION` |
-| **单实例** | `InstanceDirectoryService` | `instance.core` (`mc`) | `mc.launch`, `workspace`, `jar.inspector`, `mod.manager`, `harness` | `INSTANCE_BUSY`, `INSTANCE_RECOVERING`, `RECOVERY_FAILED`, `SANDBOX_VIOLATION` |
-| **单实例** | `ProcessRegistryService` | `mc.launch` (`mc`) | `instance.core`, `log.stream`, `crash.analyzer`, `dmc-daemon` | `INSTANCE_BUSY`, `PROCESS_NOT_FOUND` |
-| **扩展点** | `DownloadMirror` | `download.mirror.mojang` / `bmclapi` (`infra`) | `download.core` | `NETWORK_ERROR`, `CANCELLED` |
-| **扩展点** | `AuthProvider` | `auth.offline` / `microsoft` / `yggdrasil` (`infra`) | `auth.core`, `mc.launch` | `AUTH_FAILED`, `CANCELLED` |
-| **扩展点** | `LoaderInstaller` | `loader.fabric` / `neoforge` / `forge` / `quilt` (`mc`) | `mc.installer` | `NETWORK_ERROR`, `PAUSED_NO_MIRROR`, `DEP_CONFLICT` |
-| **扩展点** | `JarMetaParser` | `jar.meta.fabric` / `quilt` / `neoforge` / `forge` (`content`) | `jar.inspector` | `INVALID_JAR_META`（交由体检器归类三分） |
-| **扩展点** | `ModSourceProvider` | `content.modrinth` / Phase 2 `curseforge` (`content`) | `content.hub`, `mod.manager` | `NETWORK_ERROR`, `CF_DISTRIBUTION_BLOCKED` |
+| **L0 固定地基** | `InstanceCoordinator` | `CoreServices.instances` (`dmc-kernel` 不可卸载) | 全部业务 Crate、`dmc-daemon` | `INSTANCE_BUSY`, `INSTANCE_RECOVERING`, `RECOVERY_FAILED`, `ROLLBACK_MISSING_FILES`, `SANDBOX_VIOLATION`, `CLONE_BASE_CONFLICT`, `DAEMON_BUSY_GAME_RUNNING` |
+| **L1 单实例** | `NetClientService` | `core.net` (`infra`, Resident) | `download.core`, `auth.*`, `content.*`, `harness` | `NETWORK_ERROR`, `CANCELLED` |
+| **L1 单实例** | `DownloadService` | `download.core` (`infra`, Resident) | `mc.installer`, `loader.*`, `java.installer`, `mod.manager` | `PAUSED_NO_MIRROR`, `CANCELLED`, `HASH_MISMATCH`, `DISK_FULL` |
+| **L1 单实例** | `SnapshotTrashService` | `core.snapshot` (`infra`, Resident) | `instance.core`, `mod.manager`, `workspace`, `harness` | `ROLLBACK_MISSING_FILES`, `INSTANCE_RECOVERING`, `RECOVERY_FAILED`, `SANDBOX_VIOLATION` |
+| **L1 扩展点** | `DownloadMirror` | `download.mirror.mojang` / `bmclapi` (`infra`, HotSwappable) | `download.core` | `NETWORK_ERROR`, `CANCELLED` |
+| **L1 扩展点** | `AuthProvider` | `auth.offline` / `microsoft` / `yggdrasil` (`infra`, Resident) | `auth.core`, `mc.launch` | `AUTH_FAILED`, `CANCELLED` |
+| **L1 扩展点** | `ModSourceProvider` | `content.modrinth` / Phase 2 `curseforge` (`content`, HotSwappable) | `content.hub`, `mod.manager` | `NETWORK_ERROR`, `CF_DISTRIBUTION_BLOCKED` |
+| *(领域内私有)* | `LoaderInstaller` | `crates/dmc-plugins-mc/src/loader.rs`（移出 `dmc-kernel`） | 仅 `mc.installer` (`mc`) | `NETWORK_ERROR`, `PAUSED_NO_MIRROR`, `DEP_CONFLICT` |
+| *(领域内私有)* | `JarMetaParser` | `crates/dmc-plugins-content/src/inspector.rs`（移出 `dmc-kernel`） | 仅 `jar.inspector` (`content`) | `INVALID_JAR_META`（交由体检器归类三分） |
 
 > **统一错误与 DTO 归属契约**：
-> * **统一错误类型**：全部跨包 Trait 的失败返回一律使用 **`dmc_protocol::DmcError`**（含 `code: ErrorCode`、`message`、`retryable`、`hint`、`details`，与 [PROTOCOL.md](./PROTOCOL.md) §4.2 全量错误码逐项对齐），严禁透传原始裸字符串或未脱敏凭据；全局脱敏占位符一律统一为 **`<REDACTED:...>`**（如 `<REDACTED:secret>`、`<REDACTED:token>`）。
+> * **统一错误类型**：L0 协调器与全部 6 个跨包 Trait 的失败返回一律使用 **`dmc_protocol::DmcError`**（含 `code: ErrorCode`、`message`、`retryable`、`hint`、`details`，与 [PROTOCOL.md](./PROTOCOL.md) §4.2 全量错误码逐项对齐），严禁透传原始裸字符串或未脱敏凭据；全局脱敏占位符一律统一为 **`<REDACTED:...>`**（如 `<REDACTED:secret>`、`<REDACTED:token>`）。
 > * **跨包 DTO 归属边界**：
 >   * **`dmc_protocol`**：跨进程 IPC 协议共享结构体与枚举（`DmcError`、`ErrorCode`、`InstanceConfig`、`InstanceConfigPatch`、`LoaderKind`、`EventEnvelope`、`UiSlotRegistration`、`CapabilitiesSnapshot`），均实现 `Serialize + Deserialize + Send + Sync + 'static`；
->   * **`dmc_kernel::types`**：进程内跨包 Trait 参数/返回值与能力令牌（含 `InstanceWriteGuard`、`RedactedSecret`、`TargetScope`、`HashAlgo`、`BoxByteStream` 及下文全部 DTO），所有值类型均强制满足 **`Send + Sync + 'static`**（流对象 `BoxByteStream` 满足 `Send + 'static`）。
+>   * **`dmc_kernel::types`**：进程内跨包 Trait 与 L0 `InstanceCoordinator` 共享 DTO 及不可伪造能力令牌（含 `InstanceWriteGuard`、`FileMutationPlan`、`ActiveRunRecord`、`RedactedSecret`、`TargetScope`、`HashAlgo`、`BoxByteStream` 及下文全部 DTO），所有值类型均强制满足 **`Send + Sync + 'static`**（流对象 `BoxByteStream` 满足 `Send + 'static`）。
 
-#### 0. 跨包共享 DTO 与能力令牌（`crates/dmc-kernel/src/types.rs`）
+#### A. 跨包共享 DTO 与不可伪造写锁令牌（`crates/dmc-kernel/src/types.rs`）
 
 ```rust
 // crates/dmc-kernel/src/types.rs
@@ -401,7 +428,7 @@ use dmc_protocol::{DmcError, InstanceConfig, LoaderKind};
 use futures_core::Stream;
 use tokio::sync::OwnedMutexGuard;
 
-// ── 通用作用域、哈希、脱敏包装与写锁能力令牌 ──────────────────────────────────
+// ── 通用作用域、哈希、脱敏包装与不可伪造写锁令牌 ────────────────────────────────
 
 /// 操作目标范围：区分正式实例与隔离测试副本（副本绝对不含 saves/，INV-06）
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -434,15 +461,16 @@ impl fmt::Display for RedactedSecret {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str("<REDACTED:secret>") }
 }
 
-/// 正式实例独占写锁能力令牌（定义于 `dmc-kernel::types`，彻底消除 `SnapshotTrashService` 反向依赖 `InstanceDirectoryService` 的环）
-/// 仅由 `InstanceDirectoryService::acquire_write_lock`（或测试夹具）持有对应实例互斥锁后构造。
+/// 正式实例独占写锁能力令牌（不可伪造！P1-1）：
+/// - 构造器严格 `pub(crate)` 私有（不提供任何公开构造器），全进程仅 L0 `InstanceCoordinator`
+///   能在校验健康态与持久化 `active_runs` 运行占用后签发，外部 Crate 编译期无法伪造或传错 `instance_id`。
 pub struct InstanceWriteGuard {
     instance_id: String,
     _permit: OwnedMutexGuard<()>,
 }
 
 impl InstanceWriteGuard {
-    pub fn from_permit(instance_id: String, permit: OwnedMutexGuard<()>) -> Self {
+    pub(crate) fn new(instance_id: String, permit: OwnedMutexGuard<()>) -> Self {
         Self { instance_id, _permit: permit }
     }
     pub fn instance_id(&self) -> &str { &self.instance_id }
@@ -453,8 +481,123 @@ pub enum InstanceHealthState {
     Ready,
     /// WAL 崩溃恢复期间锁死启动与写入，返回 `INSTANCE_RECOVERING`
     Recovering,
-    /// 持久化故障态：当 `tx_plan.json`/回收区 blob/快照物理损坏导致自动恢复失败时落盘并回报 `RECOVERY_FAILED`
+    /// 持久化故障态：当 `tx_plan.json`/回收区 blob/快照物理损坏或遇到磁盘未知内容保全现场时落盘并回报 `RECOVERY_FAILED`
     RecoveryFailed { tx_id: String, reason: String },
+}
+
+// ── 0. L0 InstanceCoordinator 统一文件事务与持久化运行占用 DTOs（P0-2 / P0-3）──
+
+/// 全渠道正式实例文件事务分类（与 SQLite `instance_transactions.kind` 一一对应）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MutationKind {
+    ApplyClone,
+    SnapshotRollback,
+    BatchModMutation,
+    SingleFileEdit,
+}
+
+/// 单条声明式文件变更项（提交给 L0 统一执行，旧文件先核验哈希并原子进回收区，绝不原地覆写 .jar）
+#[derive(Debug, Clone)]
+pub enum FileMutationOp {
+    /// 新增文件：目标相对路径当前不得存在未知文件；`staged_source` 为已落盘待移入的新文件
+    Add {
+        rel_path: String,
+        staged_source: PathBuf,
+        new_sha256: String,
+        set_readonly_after_apply: bool,
+    },
+    /// 替换旧文件：先核验原文件哈希吻合 `expected_old_sha256` 再移入回收区并原子替换
+    Replace {
+        rel_path: String,
+        staged_source: PathBuf,
+        expected_old_sha256: String,
+        new_sha256: String,
+        old_has_remote_source: bool,
+        set_readonly_after_apply: bool,
+    },
+    /// 删除旧文件：先核验原文件哈希吻合 `expected_old_sha256` 再同盘原子移入回收区
+    Delete {
+        rel_path: String,
+        expected_old_sha256: String,
+        old_has_remote_source: bool,
+    },
+}
+
+/// L0 WAL 事务私有执行令牌（不可伪造！P0-2）：
+/// 仅由 L0 `InstanceCoordinator` 在激活的防断电 WAL 事务临界区内构造并传递，
+/// 彻底封死业务插件持 `&InstanceWriteGuard` 绕过 WAL 直接调用底层回收区移动/还原正式文件的旁路。
+pub struct WalTxContext {
+    tx_id: String,
+    instance_id: String,
+}
+
+impl WalTxContext {
+    pub(crate) fn new(tx_id: String, instance_id: String) -> Self {
+        Self { tx_id, instance_id }
+    }
+    pub fn tx_id(&self) -> &str { &self.tx_id }
+    pub fn instance_id(&self) -> &str { &self.instance_id }
+}
+
+/// 全渠道统一文件变更计划（所有业务模块修改正式实例文件的唯一合法提交载体，P0-2）
+#[derive(Debug, Clone)]
+pub struct FileMutationPlan {
+    pub instance_id: String,
+    pub kind: MutationKind,
+    pub idempotency_key: Option<String>,
+    pub pre_snapshot_id: Option<String>,
+    /// 若为副本合并，关联 `clone_id`（事务完成后无论是 DONE 还是回退/故障均立即焚毁，守住 INV-06）
+    pub clone_id: Option<String>,
+    /// 可选乐观修订号断言（如一键撤回时必须在锁内复核 `current_rev == expected_rev`，守住 P0-1）
+    pub expected_rev: Option<i64>,
+    /// 可选待覆写可变文件指纹复核表 `rel_path -> Option<sha256>`（与 `HARNESS_SPEC.md` 100% 同构，守住 P0-1）：
+    /// - `None`：要求该路径在磁盘上必须仍不存在（防止玩家新建的同名文件被静默覆盖）；
+    /// - `Some(sha256)`：要求该路径必须存在且当前 SHA-256 与预期完全吻合。
+    pub expected_target_fingerprints: BTreeMap<String, Option<String>>,
+    pub ops: Vec<FileMutationOp>,
+}
+
+#[derive(Debug, Clone)]
+pub struct FileMutationReceipt {
+    pub tx_id: String,
+    pub instance_id: String,
+    pub previous_rev: i64,
+    pub after_mutation_rev: i64,
+    pub applied_ops: usize,
+    pub content_fingerprint: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct InstanceRecord {
+    pub instance_id: String,
+    pub root_dir: PathBuf,
+    pub config: InstanceConfig,
+    /// 单调递增变更版本号（与 SQLite INTEGER 及 HARNESS_SPEC.md i64 一致，值恒 >= 0，守住 INV-08）
+    pub mutation_rev: i64,
+    pub content_fingerprint: String,
+    pub health: InstanceHealthState,
+}
+
+/// 持久化运行占用状态（对应 SQLite 第 11 张表 `active_runs`，守住 P0-3）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveRunState {
+    Starting,
+    Running,
+    Exited,
+}
+
+#[derive(Debug, Clone)]
+pub struct ActiveRunRecord {
+    pub run_id: String,
+    pub instance_id: String,
+    pub is_clone: bool,
+    pub clone_id: Option<String>,
+    pub state: ActiveRunState,
+    pub pid: Option<u32>,
+    /// OS 进程创建时间戳（纳秒，防 PID 复用误判）
+    pub proc_start_time_ns: Option<i64>,
+    pub log_file_path: PathBuf,
+    pub started_at_unix_ms: i64,
 }
 
 // ── 1. NetClientService DTOs ─────────────────────────────────────────────────
@@ -602,6 +745,9 @@ pub struct RollbackRequest {
     pub snapshot_id: String,
     pub allow_skip_missing: bool,
     pub idempotency_key: Option<String>,
+    /// 可选：从一键撤回入口发起时传入期望修订号与待覆写文件指纹（`None` 要求路径仍不存在，`Some(sha256)` 要求哈希吻合），由 L0 在写锁内复核（P0-1）
+    pub expected_rev: Option<i64>,
+    pub expected_target_fingerprints: BTreeMap<String, Option<String>>,
 }
 
 #[derive(Debug, Clone)]
@@ -621,52 +767,9 @@ pub struct TrashGcReport {
     pub preserved_local_only: usize,
 }
 
-// ── 4. InstanceDirectoryService & ProcessRegistryService DTOs ────────────────
-
-#[derive(Debug, Clone)]
-pub struct InstanceRecord {
-    pub instance_id: String,
-    pub root_dir: PathBuf,
-    pub config: InstanceConfig,
-    /// 单调递增变更版本号：每次正式实例写入成功 +1，用于判定最新一轮「↩ 撤回」有效性（INV-08）
-    pub mutation_rev: i64,
-    pub health: InstanceHealthState,
-}
-
-#[derive(Debug, Clone)]
-pub struct InstanceMutationReceipt {
-    pub instance_id: String,
-    pub previous_rev: i64,
-    pub new_mutation_rev: i64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProcessLifecycleState {
-    Starting,
-    Running,
-    Exited { exit_code: i32 },
-    Crashed { exit_code: i32 },
-}
-
-#[derive(Debug, Clone)]
-pub struct RunningProcessInfo {
-    pub run_id: String,
-    pub instance_id: String,
-    pub clone_id: Option<String>,
-    pub pid: u32,
-    pub state: ProcessLifecycleState,
-    pub started_at_unix_ms: i64,
-    pub log_file_path: PathBuf,
-}
-
-#[derive(Debug, Clone)]
-pub struct ProcessStopResult {
-    pub run_id: String,
-    pub stopped: bool,
-    pub exit_code: Option<i32>,
-}
-
-// ── 5. AuthProvider / LoaderInstaller / JarMetaParser / ModSourceProvider DTOs
+// ── 4. AuthProvider & ModSourceProvider DTOs ─────────────────────────────────
+// 注：LoaderInstaller DTO 已私有化至 `crates/dmc-plugins-mc/src/loader.rs`；
+//     JarMetaParser DTO 已私有化至 `crates/dmc-plugins-content/src/inspector.rs`。
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthKind { Offline, Microsoft, Yggdrasil }
@@ -709,60 +812,6 @@ pub struct LaunchAuthPayload {
     pub access_token: RedactedSecret,
     pub user_type: String,
     pub extra_jvm_args: Vec<String>,
-}
-
-#[derive(Debug, Clone)]
-pub struct LoaderVersionInfo {
-    pub loader_version: String,
-    pub mc_version: String,
-    pub stable: bool,
-    pub released_at: Option<String>,
-}
-
-#[derive(Debug, Clone)]
-pub struct LoaderInstallRequest {
-    pub mc_version: String,
-    pub loader_version: String,
-    pub pool_dir: PathBuf,
-    pub java_path: Option<PathBuf>,
-}
-
-#[derive(Debug, Clone)]
-pub struct InstalledLoaderProfile {
-    pub loader: LoaderKind,
-    pub loader_version: String,
-    pub main_class: String,
-    pub libraries: Vec<PathBuf>,
-    pub extra_jvm_args: Vec<String>,
-    pub extra_game_args: Vec<String>,
-    pub recommended_companion_mods: Vec<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DepEdgeKind { Depends, Optional, Conflicts, OrderingBefore, OrderingAfter }
-
-#[derive(Debug, Clone)]
-pub struct ParsedDepEdge {
-    pub target_mod_id: String,
-    pub kind: DepEdgeKind,
-    pub version_range: String,
-}
-
-#[derive(Debug, Clone)]
-pub struct ParsedModEntry {
-    pub mod_id: String,
-    pub version: String,
-    pub display_name: Option<String>,
-    pub provides: Vec<String>,
-    pub edges: Vec<ParsedDepEdge>,
-}
-
-#[derive(Debug, Clone)]
-pub struct ParsedJarMeta {
-    pub loader: LoaderKind,
-    pub mods: Vec<ParsedModEntry>,
-    pub nested_jar_paths: Vec<String>,
-    pub top_level_packages: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -826,23 +875,123 @@ pub struct ContentVersionFile {
 }
 ```
 
-#### A. 5 个核心单实例 Service Trait（`crates/dmc-kernel/src/services.rs`）
+#### B. L0 固定地基总管家：`InstanceCoordinator`（`crates/dmc-kernel/src/coordinator.rs`，不可热卸载）
+
+```rust
+// crates/dmc-kernel/src/coordinator.rs
+// 挂在 L0 CoreServices.instances，由 dmc-kernel 唯一持有，全运行期永不热卸载。
+// 统一收口：1) 不可伪造写锁令牌签发；2) 持久化运行占用 active_runs；3) 全渠道统一 WAL 文件事务执行与崩溃恢复。
+use std::path::PathBuf;
+use dmc_protocol::{DmcError, InstanceConfigPatch};
+use tokio_util::sync::CancellationToken;
+use crate::types::{
+    ActiveRunRecord, FileMutationPlan, FileMutationReceipt, InstanceHealthState, InstanceRecord,
+    InstanceWriteGuard, TargetScope,
+};
+
+pub struct InstanceCoordinator { /* 内部持有 FsPaths、SqlitePool、每实例 AsyncMutex 表与恢复状态表 */ }
+
+impl InstanceCoordinator {
+    // ── 1. 实例只读真值与目标路径解析 ──
+    pub async fn get_instance(&self, instance_id: &str) -> Result<InstanceRecord, DmcError> { todo!() }
+    pub async fn resolve_target_root(&self, target: &TargetScope) -> Result<PathBuf, DmcError> { todo!() }
+    pub async fn get_mutation_rev(&self, instance_id: &str) -> Result<i64, DmcError> { todo!() }
+    pub async fn get_health_state(&self, instance_id: &str) -> Result<InstanceHealthState, DmcError> { todo!() }
+
+    // ── 2. 唯一合法的不可伪造写锁令牌签发入口（P1-1 & P0-3） ──
+    /// 获取目标正式实例独占异步写锁并构造 `InstanceWriteGuard`（私有构造 `InstanceWriteGuard::new` 唯一调用点）：
+    /// - 处于恢复期：返回 `INSTANCE_RECOVERING`；
+    /// - 处于持久恢复故障态：返回 `RECOVERY_FAILED`；
+    /// - SQLite `active_runs` 显示该正式实例存在任何活跃或重启后身份不明的进程：**一律无条件返回 `INSTANCE_BUSY`**
+    ///   （不提供旁路开关；CLI `--force` 多开游戏只走独立的 `register_run_starting` 启动登记，绝不需要正式文件写锁）。
+    pub async fn acquire_write_lock(
+        &self,
+        instance_id: &str,
+        cancel: CancellationToken,
+    ) -> Result<InstanceWriteGuard, DmcError> { todo!() }
+
+    // ── 3. 全渠道统一防断电文件事务执行器（P0-2） ──
+    /// 执行 `apply_clone` / `snapshot_rollback` / `batch_mod_mutation` / `single_file_edit` 四类正式实例变更：
+    /// 1. 只读预检（不留脏账本）：核验 `guard.instance_id() == plan.instance_id`、`expected_rev`、`expected_target_fingerprints`
+    ///    （`None` 须不存在，`Some(sha)` 须吻合，P0-1）及**目标分区剩余磁盘空间预检**（空间不足直接返回 `DISK_FULL`）；
+    /// 2. `PREPARING`（先登记后落盘，对齐 `STORAGE_SCHEMA.md` §4.3）：空间预检通过后**先插入 SQLite `instance_transactions(state = 'PREPARING')` 行**，
+    ///    再核对旧文件哈希、落盘并 `fsync` 全部暂存文件与 `tx_plan.json`（彻底杜绝暂存期崩溃留下账本查不到的孤立目录）；
+    /// 3. `APPLYING`：写 SQLite `APPLYING`（`synchronous = FULL`）→ 句柄锚定防 TOCTOU，在私有 `WalTxContext` 临界区内将旧文件同盘原子移入回收区并落盘新文件 + 父目录 `fsync`/`ReplaceFileW`；
+    /// 4. `DONE`：同一 SQLite 事务内原子提交 `DONE`、`command_executions`（含在删除 `tx_plan.json` 前持久化写入 `target_fingerprints_json`）、
+    ///    `instances.mutation_rev += 1` 与新 `content_fingerprint`；若带 `clone_id` 则立即焚毁测试副本（INV-06）。
+    pub async fn execute_mutation_plan(
+        &self,
+        guard: &InstanceWriteGuard,
+        plan: FileMutationPlan,
+        cancel: CancellationToken,
+    ) -> Result<FileMutationReceipt, DmcError> { todo!() }
+
+    /// 便捷封装：将 `instance.toml` 局部修补编译为 `MutationKind::SingleFileEdit` 的 `FileMutationPlan`
+    /// 并经由 `execute_mutation_plan` 统一落盘与递增 `mutation_rev`。
+    pub async fn update_config(
+        &self,
+        guard: &InstanceWriteGuard,
+        patch: InstanceConfigPatch,
+        idempotency_key: Option<String>,
+        cancel: CancellationToken,
+    ) -> Result<FileMutationReceipt, DmcError> { todo!() }
+
+    /// 塔台启动崩溃恢复（P0-2，与 `STORAGE_SCHEMA.md` §4.3 逐字对齐）：
+    /// - Phase 0 只读预检：先核验 `tx_plan.json` 与前置快照存在且完整，再逐条检查目标磁盘当前哈希：
+    ///   **对磁盘当前哈希 != `old_hash`（确实已被改动、需要还原）的条目，核验 `trash_blob` 或 `pre_snapshot` 备份中存在与 `old_hash` 吻合的恢复源即算通过**
+    ///   （若刚切 `APPLYING` 尚未移动首个旧文件就崩溃，原文件仍在位且匹配 `old_hash`，绝不误报缺备份）；
+    ///   若任一需还原条目无有效恢复源或磁盘内容为 `unknown_hash`，立即零改动保全现场并落盘 `RECOVERY_FAILED`；
+    /// - 逐文件三分恢复：`matches_old_hash`（已在位跳过）/ `matches_new_hash`（安全清理或从 `trash_blob`/`pre_snapshot` 还原）/ `unknown_hash`（严禁覆盖删除，保全现场转 `RECOVERY_FAILED`）。
+    pub async fn recover_pending_transactions_on_startup(&self) -> Result<(), DmcError> { todo!() }
+
+    // ── 4. 持久化运行占用协调（SQLite 第 11 张表 `active_runs`，守住 P0-3） ──
+    /// `mc.launch` 在 spawn JVM 前调用：先落盘 `state = 'STARTING'` 锁住正式实例写入，消除启动竞态窗口。
+    pub async fn register_run_starting(
+        &self,
+        run_id: &str,
+        target: &TargetScope,
+        log_file_path: PathBuf,
+    ) -> Result<ActiveRunRecord, DmcError> { todo!() }
+
+    /// JVM 拉起成功后立刻回填 OS `pid` 与进程启动时间戳 `proc_start_time_ns`（防 PID 复用）并切为 `RUNNING`。
+    pub async fn mark_run_running(
+        &self,
+        run_id: &str,
+        pid: u32,
+        proc_start_time_ns: i64,
+    ) -> Result<(), DmcError> { todo!() }
+
+    /// 游戏退出后更新为 `EXITED` 并释放对应实例的运行占用。
+    pub async fn mark_run_exited(&self, run_id: &str, exit_code: i32) -> Result<(), DmcError> { todo!() }
+
+    pub fn get_run(&self, run_id: &str) -> Option<ActiveRunRecord> { todo!() }
+    pub fn list_active_runs(&self, instance_id: &str) -> Vec<ActiveRunRecord> { todo!() }
+    pub fn has_active_run(&self, instance_id: &str) -> bool { todo!() }
+    /// 返回全局活跃游戏数（塔台 30s 空闲退场与 `DAEMON_BUSY_GAME_RUNNING` 守门依据）
+    pub fn active_run_count(&self) -> usize { todo!() }
+
+    /// 塔台启动对账：逐条核验 `active_runs` 中非 `EXITED` 行的 OS 进程存活与启动时间戳；
+    /// 确认仍存活或身份无法核清的条目继续维持阻塞态，严禁把空内存表误当空闲而覆写正在玩的实例！
+    pub async fn reconcile_active_runs_on_startup(&self) -> Result<(), DmcError> { todo!() }
+}
+```
+
+#### C. 精简后的 3 个跨包单实例 Service Trait（`crates/dmc-kernel/src/services.rs`）
 
 ```rust
 // crates/dmc-kernel/src/services.rs
 use std::path::{Path, PathBuf};
 use async_trait::async_trait;
-use dmc_protocol::{DmcError, InstanceConfigPatch};
+use dmc_protocol::DmcError;
 use tokio_util::sync::CancellationToken;
 use crate::types::{
     BoxByteStream, CreateSnapshotRequest, DownloadBatchReport, DownloadBatchRequest,
-    DownloadItem, HttpBytesResponse, HttpRequest, InstanceMutationReceipt, InstanceRecord,
-    InstanceWriteGuard, ProcessStopResult, RollbackPreflightReport, RollbackRequest,
-    RollbackResult, RunningProcessInfo, SanitizedProxyConfig, SnapshotSummary, TargetScope,
-    TrashEntryRef, TrashGcReport, TrashMoveRequest,
+    DownloadItem, FileMutationPlan, HttpBytesResponse, HttpRequest, InstanceWriteGuard,
+    RollbackPreflightReport, RollbackRequest, RollbackResult, SanitizedProxyConfig,
+    SnapshotSummary, TrashEntryRef, TrashGcReport, TrashMoveRequest, WalTxContext,
 };
 
-// ── 1. NetClientService (由 core.net 提供) ───────────────────────────────────
+// ── 1. NetClientService (由 core.net 提供, Resident) ─────────────────────────
 /// 统一 HTTP/HTTPS 出口：自动应用代理、限速、可选 DoH 与合规 User-Agent，
 /// 内部按需从 L0 SecurityGateway 读取加密代理账密，错误日志自动脱敏为 `<REDACTED:...>`（INV-05）。
 #[async_trait]
@@ -871,7 +1020,7 @@ pub trait NetClientService: Send + Sync + 'static {
     fn proxy_snapshot(&self) -> SanitizedProxyConfig;
 }
 
-// ── 2. DownloadService (由 download.core 提供) ───────────────────────────────
+// ── 2. DownloadService (由 download.core 提供, Resident) ─────────────────────
 /// 多源并发下载总控：100ms 聚合广播 task.progress_batch，强校验哈希，
 /// 404/5xx/哈希错秒回退官方源，热关单镜像自动换源，0 源时暂停为 PAUSED_NO_MIRROR（INV-12）。
 #[async_trait]
@@ -898,37 +1047,21 @@ pub trait DownloadService: Send + Sync + 'static {
     fn active_mirror_count(&self) -> usize;
 }
 
-// ── 3. SnapshotTrashService (由 core.snapshot 提供) ──────────────────────────
-/// 轻快照 + 同盘原子回收区总控：优先保本地绝版 Mod（has_remote_source = 0），
-/// 回滚前强制预检（缺文件一字节不动返回 ROLLBACK_MISSING_FILES），写盘走 WAL 事务（INV-07）。
-///
-/// 【零循环依赖铁律】写方法全部显式接收由调用方获取的 `&InstanceWriteGuard` 能力令牌，
-/// 并直接通过 L0 `CoreServices.db` 在 WAL `DONE` 事务内原子递增 `instances.mutation_rev`，
-/// 因此 `core.snapshot` **绝对不依赖** `InstanceDirectoryService`（严格保持 §4 单向依赖图）。
+// ── 3. SnapshotTrashService (由 core.snapshot 提供, Resident) ────────────────
+/// 轻快照 + 本地回收区管理（P0-2 彻底封死绕过 WAL 直写旁路）：
+/// - 对普通业务插件**只开放只读、规划、GC 与经 L0 WAL 委托的回滚入口**（`create_snapshot` / `preflight_rollback` /
+///   `build_rollback_plan` / `execute_rollback` / `run_trash_gc`）；
+/// - 底层直接动正式实例/回收区文件的 `move_to_trash_in_wal` 与 `restore_from_trash_in_wal`
+///   强制要求出示仅由 L0 `InstanceCoordinator` 在 WAL 事务临界区内构造的私有 `&WalTxContext` 令牌，
+///   编译期彻底封死任何业务插件持 `&InstanceWriteGuard` 绕过 WAL 直接挪动正式文件的漏洞！
 #[async_trait]
 pub trait SnapshotTrashService: Send + Sync + 'static {
+    /// 拍摄只读轻快照（manifest.json + configs.tar.zst），不改动正式实例工作区
     async fn create_snapshot(
         &self,
         req: CreateSnapshotRequest,
         cancel: CancellationToken,
     ) -> Result<SnapshotSummary, DmcError>;
-
-    /// 同盘原子 rename 移入 `<DataRoot>/trash/blobs/`（Windows 杀软短占自动指数退避重试）；
-    /// 必须出示目标正式实例的 `&InstanceWriteGuard` 并校验 `guard.instance_id() == req.original_instance_id`。
-    async fn move_to_trash(
-        &self,
-        guard: &InstanceWriteGuard,
-        req: TrashMoveRequest,
-    ) -> Result<TrashEntryRef, DmcError>;
-
-    /// 断网优先从本地回收区按 sha256 0ms 还原文件至目标正式实例（未命中返回 Ok(false)）；
-    /// 必须出示目标正式实例的 `&InstanceWriteGuard` 能力令牌。
-    async fn restore_from_trash(
-        &self,
-        guard: &InstanceWriteGuard,
-        sha256: &str,
-        dest_path: &Path,
-    ) -> Result<bool, DmcError>;
 
     /// 回滚前完整性预检（只读不改文件）：列明可回收区还原、需联网重下、及绝版缺失文件清单
     async fn preflight_rollback(
@@ -937,9 +1070,15 @@ pub trait SnapshotTrashService: Send + Sync + 'static {
         snapshot_id: &str,
     ) -> Result<RollbackPreflightReport, DmcError>;
 
-    /// 执行 WAL 事务回滚；必须出示目标实例 `&InstanceWriteGuard`；
-    /// 若缺绝版文件且 `req.allow_skip_missing == false`，立即返回 `ErrorCode::ROLLBACK_MISSING_FILES`（一字节不动）；
-    /// 成功提交 `DONE` 时在同一 SQLite 事务内原子使 `instances.mutation_rev += 1`。
+    /// 仅构建经完整预检的回滚 `FileMutationPlan`（若缺绝版文件且 `allow_skip_missing == false` 立即返回 `ROLLBACK_MISSING_FILES`），不直接动盘
+    async fn build_rollback_plan(
+        &self,
+        guard: &InstanceWriteGuard,
+        req: &RollbackRequest,
+        cancel: CancellationToken,
+    ) -> Result<FileMutationPlan, DmcError>;
+
+    /// 便捷入口：调用 `build_rollback_plan` 并全权委托 L0 `CoreServices.instances.execute_mutation_plan(guard, plan, cancel)` 统一走防断电 WAL 事务落盘
     async fn execute_rollback(
         &self,
         guard: &InstanceWriteGuard,
@@ -947,108 +1086,45 @@ pub trait SnapshotTrashService: Send + Sync + 'static {
         cancel: CancellationToken,
     ) -> Result<RollbackResult, DmcError>;
 
-    /// 按 2GB / 14天上限清理回收区，严格优先淘汰 `has_remote_source = 1` 条目
+    /// 按 2GB / 14天上限清理回收区：严格优先淘汰 `has_remote_source = 1` 条目，
+    /// 并永久豁免一切被 `instance_transactions.state IN ('PREPARING', 'APPLYING', 'RECOVERY_FAILED')` 引用的 `trash_blob`！
     async fn run_trash_gc(&self) -> Result<TrashGcReport, DmcError>;
-}
 
-// ── 4. InstanceDirectoryService (由 instance.core 提供) ──────────────────────
-/// 实例目录真值、配置原子读写、单调递增 `mutation_rev` 与每实例写锁总管。
-/// 通过类型系统强制要求调用方先持有 `&InstanceWriteGuard` 才能更新配置或递增版本号（守住 INV-08）。
-#[async_trait]
-pub trait InstanceDirectoryService: Send + Sync + 'static {
-    /// 读取实例真值（以 `instance.toml` 为准并带当前 SQLite `mutation_rev` 与健康状态）
-    async fn get_instance(&self, instance_id: &str) -> Result<InstanceRecord, DmcError>;
-
-    /// 解析正式实例或隔离副本的规范化根路径（供 workspace / jar.inspector / mod.manager 透明复用）
-    async fn resolve_target_root(&self, target: &TargetScope) -> Result<PathBuf, DmcError>;
-
-    /// 获取该正式实例的独占异步写锁（同实例写串行，不同实例可并发），返回 `InstanceWriteGuard` 能力令牌。
-    /// - 实例处于 WAL 恢复期：返回 `INSTANCE_RECOVERING`；
-    /// - 实例处于持久恢复故障态：返回 `RECOVERY_FAILED`；
-    /// - 正式实例正运行游戏且 `allow_while_running == false`：返回 `INSTANCE_BUSY`。
-    async fn acquire_write_lock(
+    // ── 以下两项为 WAL 内部原语：仅限 L0 `InstanceCoordinator` 持私有 `&WalTxContext` 在事务内调用 ──
+    /// 同盘原子 rename 移入 `<DataRoot>/trash/blobs/`（业务插件无法构造 `&WalTxContext`，严禁绕过 WAL 直调）
+    async fn move_to_trash_in_wal(
         &self,
-        instance_id: &str,
-        allow_while_running: bool,
-        cancel: CancellationToken,
-    ) -> Result<InstanceWriteGuard, DmcError>;
+        wal_ctx: &WalTxContext,
+        req: TrashMoveRequest,
+    ) -> Result<TrashEntryRef, DmcError>;
 
-    /// 严格按 `STORAGE_SCHEMA.md` §2.3 三步写前预递增协议原子更新 `instance.toml`：
-    /// 1. 写盘前先在 SQLite `BEGIN IMMEDIATE` 预递增 `instances.mutation_rev += 1`（闭合崩溃窗口，守住 INV-08）；
-    /// 2. 经 `fs_atomic` 原子落盘 `instance.toml`（临时文件 `sync_all` + 原子替换 + 父目录 `fsync`/`ReplaceFileW`）；
-    /// 3. 重算受管目录树轻量指纹 `content_fingerprint` 并同步刷新 SQLite `instances` 元数据列。
-    async fn update_config(
+    /// 断网优先从本地回收区按 sha256 还原文件（仅限 L0 WAL 事务或崩溃恢复持 `&WalTxContext` 调用）
+    async fn restore_from_trash_in_wal(
         &self,
-        guard: &InstanceWriteGuard,
-        patch: InstanceConfigPatch,
-    ) -> Result<InstanceMutationReceipt, DmcError>;
-
-    /// 常规正式实例写操作（`mod.manager` / `workspace` 等）**写盘前**必须先调用本方法：
-    /// 在 SQLite `BEGIN IMMEDIATE` 事务中原子预递增 `instances.mutation_rev = mutation_rev + 1` 并返回新版本号
-    /// （类型与 SQLite `INTEGER` 及 `HARNESS_SPEC.md` `instance_mutation_rev: i64` 统一，值恒 `>= 0`），
-    /// 确保即使在落盘瞬间断电，旧聊天撤回卡片也已立即失效（守住 INV-08，闭合单文件崩溃窗口）。
-    async fn pre_bump_mutation_rev(
-        &self,
-        guard: &InstanceWriteGuard,
-    ) -> Result<i64, DmcError>;
-
-    /// 常规正式实例文件通过 `fs_atomic` 落盘**完成后**调用：
-    /// 重算受管目录树（`instance.toml`、`mods/`、`config/` 等）轻量指纹 `content_fingerprint` 并提交入 SQLite `instances`，
-    /// 与 `STORAGE_SCHEMA.md` §2.3 启动对账巡检形成闭环。
-    async fn commit_content_fingerprint(
-        &self,
-        guard: &InstanceWriteGuard,
-    ) -> Result<(), DmcError>;
-
-    async fn get_mutation_rev(&self, instance_id: &str) -> Result<i64, DmcError>;
-    async fn get_health_state(&self, instance_id: &str) -> Result<InstanceHealthState, DmcError>;
-    async fn is_recovering(&self, instance_id: &str) -> Result<bool, DmcError>;
-}
-
-// ── 5. ProcessRegistryService (由 mc.launch 提供) ────────────────────────────
-/// 多开游戏进程注册表：以独立 `run_id` 追踪全部脱管 JVM 子进程，
-/// 供 `log.read`、`crash.analyzer`、`InstanceDirectoryService` 与塔台 30s 空闲自退/更新协调查询。
-#[async_trait]
-pub trait ProcessRegistryService: Send + Sync + 'static {
-    /// 按 `run_id` 查询进程存活状态、退出码与脱敏日志路径（`log.read` / `crash.analyzer` 核心依赖）
-    fn get_run(&self, run_id: &str) -> Option<RunningProcessInfo>;
-
-    /// 按 `instance_id` 列出该实例当前全部存活进程（多开支持与 `INSTANCE_BUSY` 判定依据）
-    fn list_by_instance(&self, instance_id: &str) -> Vec<RunningProcessInfo>;
-
-    /// 快速判定某正式实例是否有存活游戏进程
-    fn has_active_process(&self, instance_id: &str) -> bool;
-
-    /// 返回全局存活游戏进程总数（塔台 30s 空闲退场与 `kernel.shutdown_for_update` 守门依据）
-    fn active_run_count(&self) -> usize;
-
-    /// 优雅关闭或强制终止指定 `run_id` 的游戏进程
-    async fn stop_run(
-        &self,
-        run_id: &str,
-        force_kill: bool,
-        cancel: CancellationToken,
-    ) -> Result<ProcessStopResult, DmcError>;
+        wal_ctx: &WalTxContext,
+        sha256: &str,
+        dest_path: &Path,
+    ) -> Result<bool, DmcError>;
 }
 ```
 
-#### B. 5 个多实现 Extension Trait（`crates/dmc-kernel/src/extensions.rs`）
+#### D. 精简后的 3 个跨包多实现 Extension Trait（`crates/dmc-kernel/src/extensions.rs`）
+
+> **领域内私有扩展归属说明（P1-1）**：`LoaderInstaller`（由 `loader.fabric/neoforge/forge/quilt` 实现，仅 `mc.installer` 消费）固定在 **`crates/dmc-plugins-mc/src/loader.rs`** 内部定义；`JarMetaParser`（由 `jar.meta.fabric/quilt/neoforge/forge` 实现，仅 `jar.inspector` 消费，含 64 MiB / 4,096 条目防解压炸弹预算）固定在 **`crates/dmc-plugins-content/src/inspector.rs`** 内部定义，均不再进入 `dmc-kernel`。
 
 ```rust
 // crates/dmc-kernel/src/extensions.rs
 use std::collections::BTreeMap;
 use async_trait::async_trait;
-use dmc_protocol::{DmcError, LoaderKind};
+use dmc_protocol::DmcError;
 use tokio_util::sync::CancellationToken;
 use crate::types::{
     AccountRecord, AuthKind, AuthLoginFlow, ContentProjectDetail, ContentSearchPage,
-    ContentSearchQuery, ContentVersionFile, HashAlgo, InstalledLoaderProfile,
-    LaunchAuthPayload, LoaderInstallRequest, LoaderVersionInfo, MirrorLatency,
-    MirrorUrlRequest, ParsedJarMeta, RefreshedAccountSummary, RewrittenUrl,
-    VersionResolveQuery,
+    ContentSearchQuery, ContentVersionFile, HashAlgo, LaunchAuthPayload, MirrorLatency,
+    MirrorUrlRequest, RefreshedAccountSummary, RewrittenUrl, VersionResolveQuery,
 };
 
-// ── 1. DownloadMirror (由 download.mirror.mojang / bmclapi 等实现) ───────────
+// ── 1. DownloadMirror (由 download.mirror.mojang / bmclapi 实现, HotSwappable)
 /// 下载镜像路由扩展：把官方逻辑 URL 改写为对应镜像地址，并声明礼貌并发上限。
 #[async_trait]
 pub trait DownloadMirror: Send + Sync + 'static {
@@ -1091,47 +1167,7 @@ pub trait AuthProvider: Send + Sync + 'static {
     ) -> Result<LaunchAuthPayload, DmcError>;
 }
 
-// ── 3. LoaderInstaller (由 loader.fabric / neoforge / forge / quilt 实现) ────
-/// 模组加载器安装扩展：把各家差异完全关在各自插件里，向外输出统一的运行清单补丁。
-#[async_trait]
-pub trait LoaderInstaller: Send + Sync + 'static {
-    fn loader_kind(&self) -> LoaderKind;
-
-    async fn list_versions(
-        &self,
-        mc_version: &str,
-        cancel: CancellationToken,
-    ) -> Result<Vec<LoaderVersionInfo>, DmcError>;
-
-    /// 通过 `DownloadService` 把依赖库拉进 `<DataRoot>/pool/libraries/` 并执行必要处理器，
-    /// 返回启动参数补丁及推荐伴生前置提示（如 Fabric -> `fabric-api`，Quilt -> `qsl`）。
-    async fn install(
-        &self,
-        req: LoaderInstallRequest,
-        cancel: CancellationToken,
-    ) -> Result<InstalledLoaderProfile, DmcError>;
-}
-
-// ── 4. JarMetaParser (由 jar.meta.fabric / quilt / neoforge / forge 实现) ────
-/// 只读 ZIP 索引接口：严禁把几百 MB 的 .jar 解压到硬盘，仅按文件名读取几 KB 元数据（INV-11）。
-pub trait ReadOnlyZipIndex: Send + Sync {
-    fn contains_entry(&self, entry_path: &str) -> bool;
-    fn read_entry_bytes(&self, entry_path: &str, max_bytes: usize) -> Result<Vec<u8>, DmcError>;
-    /// 列举 .class 顶层包名，供 crash.analyzer 堆栈反查高度嫌疑 Mod
-    fn collect_top_level_packages(&self) -> Vec<String>;
-}
-
-/// 同步 CPU 解析扩展（由 `jar.inspector` 在并行线程池中调用）：
-/// 解析单层 .jar 元数据并返回内嵌套娃路径 `nested_jar_paths`，由总管递归展开最多 3 层并建图。
-pub trait JarMetaParser: Send + Sync + 'static {
-    fn loader_kind(&self) -> LoaderKind;
-    /// O(1) 快速嗅探（如是否存在 `fabric.mod.json`、`META-INF/neoforge.mods.toml` 等）
-    fn can_parse(&self, zip: &dyn ReadOnlyZipIndex) -> bool;
-    /// 解析出 Mod 条目（含 `provides` 别名与 `Depends/Optional/Conflicts/Ordering` 四类边）及内嵌子包路径
-    fn parse(&self, zip: &dyn ReadOnlyZipIndex) -> Result<ParsedJarMeta, DmcError>;
-}
-
-// ── 5. ModSourceProvider (由 content.modrinth / Phase 2 content.curseforge 实现)
+// ── 3. ModSourceProvider (由 content.modrinth / Phase 2 content.curseforge 实现, HotSwappable)
 /// 资源市场源扩展：搜索、看详情、按 (mc_version, loader) 解析精确文件，以及按文件哈希批量查更新。
 #[async_trait]
 pub trait ModSourceProvider: Send + Sync + 'static {
@@ -1184,8 +1220,8 @@ pub trait ModSourceProvider: Send + Sync + 'static {
    * **越沙盒口径全项目唯一统一**：
      * **实例内命令**（`workspace.*`、`mod.*`、`instance.*`、`saves.*` 等）：路径一律过 L0 `FsPaths::resolve_in_sandbox`，任何试图逃出目标实例/副本沙盒的路径**直接硬拒 `SANDBOX_VIOLATION`**（绝不升级成 L3 弹窗放行！）；命中正式 `saves/`（大小写不敏感）则强制进入 **Level 3**；
      * **专用宿主机系统路径命令**（如切换 `DataRoot`、从宿主机外部目录导入整合包）：显式标记 `RiskFlags::host_filesystem_operation = true`，走独立宿主机路径校验并强制触发 **Level 3** 真 GUI 60 秒审批。
-3. **保住 90%+ 前缀缓存（守住 INV-09）**：
-   * Rust 的 `HashMap` 遍历顺序随机，一旦转成 JSON 会把前缀缓存砸成 0%。`CommandRegistry` 内部**严禁使用 `HashMap`**，统一使用 **`BTreeMap`** 按指令 `id` 字典序注册；所有 `schemars` 导出的 JSON Schema 递归按 `BTreeMap` 键序规范化后再缓存冻结字节；
+3. **前缀字节 100% 确定性（守住 INV-09，支撑缓存命中率观测）**：
+   * Rust 的 `HashMap` 遍历顺序随机，一旦转成 JSON 会直接击碎服务端前缀缓存。`CommandRegistry` 内部**严禁使用 `HashMap`**，统一使用 **`BTreeMap`** 按指令 `id` 字典序注册；所有 `schemars` 导出的 JSON Schema 递归按 `BTreeMap` 键序规范化后再缓存冻结字节（前缀字节 100% 确定性为硬性单测门禁，云端缓存命中率为按模型/场景分别汇报的观测指标）；
    * 一旦某 AI 会话开始并按内容寻址落盘冻结了 `tools` 字节，中途哪怕玩家热关了某插件，会话里的 `tools` 数组也绝不删改——模型若误调已关闭插件的工具，直接由执行门禁返回标准错误 `PLUGIN_INACTIVE`。
 
 ```rust
@@ -1327,11 +1363,56 @@ impl CommandMeta {
     pub fn owner_plugin(&self) -> &'static str { self.owner_plugin }
 }
 
+/// 经内核传输层/认证层硬打标的调用方角色（严禁轻信客户端口头自报）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallerRole {
+    /// 通过 OS 对端同包可执行文件真身校验的唯一受信桌面 GUI
+    TrustedGui,
+    /// 同本机当前登录用户经 `0600` UDS / 当前用户 SID Named Pipe 接入的本地 CLI
+    LocalCli,
+    /// 塔台内置 AI Harness 调度器
+    Harness,
+    /// L2 外部插件子进程：由 Daemon 在拉起子进程绑定专属 `stdio`/独立通道时按传输通道硬打标，绝不接受客户端自报
+    ExternalPlugin,
+}
+
+/// 指令执行上下文（防伪设计：身份字段全部私有，仅 L0/Daemon 通过 `pub(crate)` 构造，业务插件只读严禁篡改）
 pub struct CommandExecContext {
     pub req_id: String,
-    pub caller: String, // "gui" | "cli" | "harness" | "external_plugin"
     pub idempotency_key: Option<String>,
+    caller_role: CallerRole,
+    conn_generation: Option<u64>,
+    /// 不可伪造的已认证会话 ID（P1-3）：
+    /// - Harness 内置 AI 调工具时由内核强制注入当前活跃 `session_id`，模型工具 Schema 不暴露/不信任传参 `session_id`；
+    /// - 经普通本机用户 IPC（`TrustedGui` / `LocalCli`）调 `artifact.read` 时按会话存在性与防路径穿越校验；
+    /// - `CallerRole::ExternalPlugin` 一律硬禁读取会话外置产物（返 `SANDBOX_VIOLATION`）。
+    authenticated_session_id: Option<String>,
     pub core: Arc<CoreServices>,
+}
+
+impl CommandExecContext {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        req_id: String,
+        idempotency_key: Option<String>,
+        caller_role: CallerRole,
+        conn_generation: Option<u64>,
+        authenticated_session_id: Option<String>,
+        core: Arc<CoreServices>,
+    ) -> Self {
+        Self {
+            req_id,
+            idempotency_key,
+            caller_role,
+            conn_generation,
+            authenticated_session_id,
+            core,
+        }
+    }
+
+    pub fn caller_role(&self) -> CallerRole { self.caller_role }
+    pub fn conn_generation(&self) -> Option<u64> { self.conn_generation }
+    pub fn authenticated_session_id(&self) -> Option<&str> { self.authenticated_session_id.as_deref() }
 }
 
 #[async_trait]
@@ -1361,80 +1442,151 @@ impl CommandRegistry {
 | 指令 `id` | `agent_exposure` | `side_effect` | `supports_idempotency` | `target_key_extractor` 示例 | `risk_extractor` 动态提取与 L0 判级示例 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `jar.inspect` | `CoreTool` | `ReadOnly` | `false` | `"instance:<id>"` 或 `"clone:<id>"` | 提取 `target_scope`，只读扫描 → **Level 1** |
-| `mod.install` | `CoreTool` | `Mutating` | `true` | `"instance:<id>"` 或 `"clone:<id>"` | 提取 `mods/` 路径：改副本或正式 `mods/` → **Level 1**（正式实例自动打快照） |
+| `artifact.read` | `CoreTool` | `ReadOnly` | `false` | `"global"` | AI 工具仅传 `{ artifact_id, offset_line, limit_lines }`，强绑 `ctx.authenticated_session_id()` 分页读 `<DataRoot>/cache/artifacts/<session_id>/<artifact_id>.txt`（`CallerRole::ExternalPlugin` 通道或越界直接硬拒 `SANDBOX_VIOLATION`）→ **Level 1** |
+| `mod.install` | `CoreTool` | `Mutating` | `true` | `"instance:<id>"` 或 `"clone:<id>"` | 提取 `mods/` 路径：改副本或正式 `mods/`（经 L0 `FileMutationPlan` 落盘）→ **Level 1** |
 | `workspace.edit_file` | `CoreTool` | `Mutating` | `true` | `"instance:<id>"` 或 `"clone:<id>"` | 改 `config/` → **Level 1**；改 `instance.toml [hooks]` → **Level 2**；改正式 `saves/` → **Level 3**；任何越出沙盒路径 → **直接硬拒 `SANDBOX_VIOLATION`** |
 | `saves.delete` | `Hidden` | `Mutating` | `true` | `"instance:<id>"` | 置 `modifies_or_deletes_saves = true` → 强制 **Level 3**（必须真 GUI 60s 红框审批） |
 | `kernel.set_data_root` | `Hidden` | `Mutating` | `true` | `"global"` | 置 `host_filesystem_operation = true` → 独立宿主机路径校验 + **Level 3** |
 | `mc.stop` | `CoreTool` | `TransientControl` | `false` | `"instance:<id>"` | 瞬态停机控制信号，不打快照、不进幂等重放表 → **Level 1** |
 | `ui.set_theme` | `Hidden` | `TransientControl` | `false` | `"global"` | 纯界面外观瞬态设置，绝不污染 AI 工具集 → **Level 1** |
 
----
+#### 8.3.1 L0 `SecurityGateway` 与 `EventBus`：L3 审批代次绑定与窄化原值帧（P0-4）
 
-### 8.4 热卸载与级联 `PENDING` 的并发锁顺序铁律（防死锁零残留）
-
-**大白话先懂**：写异步 Rust 最隐蔽的两颗死锁炸弹分别是——
-1. **攥着注册表写锁去 `.await` 等插件收尾**：只要正在收尾的子任务顺手读一下注册表，主协程攥写锁等子任务、子任务等读锁，瞬间死锁；
-2. **攥着生命周期大锁去同步执行插件的扩展监听回调或允许 `on_dispose` 重入开关插件**：回调里只要触发一次启停插件，就会立刻在 `lifecycle_op_lock` 上自我卡死！
-
-**根治铁律：拆锁 + 锁外异步通知 + 严禁 `on_dispose` 重入**，立下 5 条绝不违背的并发纪律：
-1. **绝对严禁跨任何 `.await` 持有 `registry`（插件注册表）的读锁或写锁**（强制使用同步短锁 `parking_lot::RwLock`，靠 Rust 编译器 `!Send` 在编译期拦死跨 `.await` 持锁！）；
-2. **Drain 前必须先 `close()` 任务追踪器，并独立保存 `Vec<AbortHandle>`**：`tokio_util::task::TaskTracker` 的 `wait()` 只有在调用 `close()` 关闭准入后才会返回，且它本身不提供 `abort_all()`——因此每个插件必须用 `PluginTaskGroup` 同时保存 `TaskTracker` 与 `Vec<AbortHandle>`，超时后遍历 `AbortHandle::abort()` 真正强杀卡死任务；
-3. **`watch_extensions` 变更回调严禁在 `registry` 或 `lifecycle_op_lock` 锁内同步执行**：撤销扩展时仅将 `(watchers, ExtensionChangeEvent::Removed)` 投递到内核专属的**独立异步通知通道（`ext_notify_tx`）**，由独立后台协程在**完全不持有 `registry` 与 `lifecycle_op_lock`** 的上下文中派发给订阅方（如 `download.core`）；
-4. **`on_dispose` 必须为轻量同步本地收尾（关文件句柄、关本地端口监听等），绝对禁止重入 `enable_plugin` / `disable_plugin` 或阻塞等待 `lifecycle_op_lock`**（内核在执行 `on_dispose` 前置线程/任务局部标志 `IN_ON_DISPOSE`，若发现非法重入直接报错拒绝防自锁）；
-5. **全局统一加锁顺序（Lock Hierarchy）**：
-   `① lifecycle_op_lock (tokio::sync::Mutex, 可跨 .await 串行化启停事务)` → `② registry (parking_lot::RwLock, 微秒级纯内存短锁)` → （放锁）→ `③ 业务级锁（如 InstanceWriteGuard / SQLite）`。严禁反向加锁。
-
-#### 禁用插件与级联 `PENDING` 的严格 5 阶段执行流
-
-```text
-[阶段 1 · 短写锁算逆拓扑 & close 准入] ──▶ [阶段 2 · 触发根 Cancel] ──▶ [阶段 3 · 无锁限时 Drain + AbortHandle]
-                                                                                          │
-[阶段 5 · 短写锁提交、放锁落盘广播] ◀──────────── [阶段 4 · 严格按登记逆序 LIFO 清理 EffectScope]
-```
-
-1. **阶段 1 · 获取串行事务锁 & 短持写锁计算逆拓扑清单并关闭任务准入（0 `.await`）**：
-   * `let op_guard = self.lifecycle_op_lock.lock().await;`（保证同一时刻只有一个启/停/重算事务在跑）；
-   * 短锁 `self.registry.write()`：
-     * 若目标插件 `critical == true`，立刻解锁并返回 `PluginError::CriticalPluginLocked`；
-     * 沿强依赖图 `requires` 算出**完整逆拓扑停用列表** `deactivate_order = [最下游子插件, ..., 中间依赖插件, 目标插件]`（保证永远先停下游、后停上游）；
-     * 将 `deactivate_order` 中所有活跃插件标记为内部过渡态 `Stopping`（指令网关与 `list_extensions` 立即可见，对新请求直接拒回 `PLUGIN_INACTIVE`），同时调用每个插件的 `tasks.close()` 阻止 Drain 期间再派生新后台任务；
-     * 从注册表取出各插件的根 `CancellationToken`、`PluginTaskGroup`（含 `TaskTracker` 与 `Vec<AbortHandle>`）和 `EffectScope` 清理栈；
-   * **立刻释放 `registry` 写锁！**
-2. **阶段 2 · 触发各插件根 `CancellationToken`（无注册表锁）**：
-   * 按 `deactivate_order` 逆拓扑顺序逐个调用 `root_token.cancel()`；
-   * 该插件注册的所有多实现扩展独立令牌 `ext_token` 作为 child token 自动同步取消（热关 `download.mirror.bmclapi` 时瞬间切断 BMCLAPI 在途连接，其余下载源不受任何影响）。
-3. **阶段 3 · 释放锁并限时等待在途任务收尾（Drain，可 `.await`）**：
-   * 在**完全不持有 `registry` 锁**的前提下，按 `deactivate_order` 对每个插件（其 `tasks.close()` 已在阶段 1 完成）执行 `tokio::time::timeout(DRAIN_TIMEOUT, unit.tasks.wait()).await`（默认 `3_000ms`）；
-   * 若超时仍未退出，记录脱敏告警日志并调用 `unit.tasks.abort_remaining()` 遍历全部已保存的 `AbortHandle` 强制终止，随后做短暂宽限等待确认收尾。
-4. **阶段 4 · 严格按实际登记顺序逆序（LIFO）执行 `EffectScope` 清理（守住 INV-03）**：
-   * 按 `deactivate_order`（最下游 → 目标插件）依次清理每个插件的 `EffectScope`；
-   * **唯一清理顺序准则**：单个插件内部**严格按照各资源在 `apply()` 中实际登记的逆序（LIFO）逐项弹栈撤销**（例如按常见登记习惯通常依次撤下后登记的 `on_dispose`、UI Slot、事件监听、Command、Extension、Singleton 服务，但该列举仅作示意，内核不按资源类别硬编码重排，严格忠于登记压栈逆序！）；
-   * 撤销 Extension 时，短锁从扩展列表摘除该条目并收集待发事件，推入 `pending_ext_notifications`（供独立异步通道在 `lifecycle_op_lock` 之外派发，绝不在锁内同步调用订阅者）；
-   * 每条清理回调在 `IN_ON_DISPOSE` 重入防护与 `std::panic::catch_unwind` 包裹下执行，即便某个插件的 `on_dispose` 异常 panic 也绝不中断剩余 LIFO 清理，保证零残留。
-5. **阶段 5 · 原子更新最终状态、释放锁、投递异步扩展通知并广播 `kernel.capabilities`**：
-   * 短锁 `self.registry.write()`：将目标插件置为 `PluginState::Disabled`，将其所有被级联停用的强依赖下游置为 `PluginState::Pending`，并生成按字典序稳定的 `CapabilitiesSnapshot`（`active_plugins` 字典序、`ui_slots` 按 `(slot, order, plugin_id)` 排序）→ **释放 `registry` 写锁**；
-   * 原子写入 `plugins.toml`（临时文件 `fsync` + 父目录 `fsync` / `ReplaceFileW`）；
-   * 释放 `op_guard`（`lifecycle_op_lock`），紧接着将 `pending_ext_notifications` 送入独立异步扩展通知通道（唤醒 `download.core` 等订阅者在完全无生命周期锁的环境中切源或转 `PAUSED_NO_MIRROR`），并通过 L0 `EventBus` 广播最新 `kernel.capabilities`。
+**大白话先懂**：旧版规格有一个隐蔽矛盾——一边规定所有出站 `response/event` 全量脱敏，一边又要求把原始 `approval_nonce` 发给桌面端弹窗；同时如果受信 GUI 断线重连，旧窗口没点完的删档弹窗不能还留着有效。我们用 L0 强类型分流与非秘密审批号 `approval_id` 彻底堵死这些口子：
+1. **双入口合流核验同包真身**：无论是 GUI 拉起塔台（通道 A，私密匿名管道传 `gui_session_secret`）还是 CLI 先拉起塔台后 GUI 接入（通道 B），都**必须执行 OS 对端可执行文件真身核验**（确认是同安装包桌面本体，Linux Release 下遇 `/proc/<pid>/exe` 带 ` (deleted)` 直接按 `GUI_AUTH_FAILED` 拒绝）；私密管道仅用于会话绑定，绝不替代真身核验。
+2. **连接代次绑定（`conn_generation: u64`）与非秘密 `approval_id`（ULID）**：每次唯一受信 GUI 通过核验接入，塔台分配单调递增的 `conn_generation`。每条 L3 待决审批同时分配公开审计用的非秘密编号 **`approval_id`（ULID）** 与一次性秘密口令 **`approval_nonce`**，在 L0 `SecurityGateway` 内严格绑定 **`(conn_generation, req_id, target_paths, expires_at_unix_ms)`**——只要受信 GUI 断连或重连进入新代次，旧 `conn_generation` 下全部待决审批即刻作废，绝不跨连接误批。
+3. **结构化出站分流（唯一窄化原值控制帧）**：L0 `EventBus` 与网络发送器通过枚举强区分——**全系统只有发往唯一受信 GUI 连接的 `security.approval_request` 类型化控制帧允许携带未脱敏的原始 `approval_nonce`**（同帧附带 `approval_id`）；完结通知 **`security.approval_resolved` 彻底不再携带 `approval_nonce`**，改用非秘密 `{ approval_id, req_id, resolution }` 走普通脱敏投影；其余所有普通事件、日志、`tool_result`、Session JSONL、LLM 请求与错误导出包一律只接收经 `SecurityGateway::redact` 清洗的脱敏投影（5 出口 0 泄露，与 [PROTOCOL.md](./PROTOCOL.md) §2.5 及 [STORAGE_SCHEMA.md](./STORAGE_SCHEMA.md) §6.5 100% 统一）。
 
 ```rust
-// crates/dmc-kernel/src/lifecycle.rs（Wave 0 并发锁与 Drain 精确骨架）
+// crates/dmc-kernel/src/security_outbound.rs（P0-4 窄化出站分流契约）
+use std::path::PathBuf;
+
+/// L0 SecurityGateway 管理的待决 L3 审批记录：严格绑定唯一受信 GUI 连接代次
+#[derive(Debug, Clone)]
+pub struct PendingL3Approval {
+    pub approval_id: String,             // 非秘密公开 ULID（用于 `security.approval_resolved` 与审计日志）
+    pub approval_nonce: String,          // 一次性秘密口令：仅在 `TrustedGuiApprovalControl` 下发，绝不落日志/JSONL/resolved
+    pub conn_generation: u64,            // 受信 GUI 断连重连后旧代次全部立刻失效
+    pub req_id: String,
+    pub command_id: String,
+    pub target_paths: Vec<PathBuf>,
+    pub expires_at_unix_ms: i64,
+}
+
+/// L0 EventBus / IPC 发送器强类型出站分流：消除“全局脱敏”与“GUI 须收原值 nonce”的自相矛盾
+pub enum OutboundFrame {
+    /// 全系统唯一允许携带未脱敏 `approval_nonce` 的窄化控制帧（仅限 `security.approval_request`，不含 `resolved`）：
+    /// 路由器强校验目标连接 `conn.gui_trusted && conn.generation == target_conn_generation` 才放行。
+    TrustedGuiApprovalControl {
+        target_conn_generation: u64,
+        raw_approval_request_json: String,
+    },
+    /// 其余全部出站帧（含 `security.approval_resolved`、response、普通 event、日志、tool_result、JSONL、LLM、错误导出）一律只接脱敏投影
+    RedactedProjection(String),
+}
+```
+
+---
+
+### 8.4 分层热插拔、原子任务准入与防死锁热卸载协议（守住 INV-03 & P1-2）
+
+**大白话先懂**：
+* **务实分层（不为不卸载的模块背债）**：Phase 1 只有标记 **`PluginLifecycleMode::HotSwappable`** 的插件（如 `download.mirror.*`、`content.*`、`harness.core`、可选 UI 插槽插件）支持在线热开关并走本节完整逆序卸载流程；核心写/运行服务（`critical: true` / `PluginLifecycleMode::Resident`）在运行期常驻（尝试在线卸载直接返回 `PluginError::ResidentPluginLocked`），配置改动重启生效，彻底避免核心服务被热拔后引发在途 `Arc` 悬挂与状态撕裂。
+* **为什么 Tokio 的 `TaskTracker::close()` 不能防新任务混入？（重要避坑）**：在 `tokio_util` 中，`TaskTracker::close()` **只控制“任务数归 0 时 `wait()` 是否返回”，绝不会阻止其他协程在关闭后继续调 `spawn` 塞入新任务！** 因此我们把准入开关 `accepting: bool`、`tracker.track_future(...)` 和 `abort_handles: Vec<AbortHandle>` 锁在**同一把互斥锁**里做原子判定——一旦 `close_admission()` 执行，任何并发 `try_spawn` 都会 100% 原子失败（`PluginError::PluginStopping`），绝不漏进半个新任务。
+* **超时强杀后绝不“装作卸载干净”**：如果个别任务连 `AbortHandle::abort()` 都没能在宽限期退出（比如卡在同步阻塞 I/O），内核绝不静默丢弃 `wait()` 结果然后谎称 `DISABLED`，而是把该插件标记为诚实可观测的异常态 **`PluginState::DrainTimedOut { remaining_tasks }`**（禁止立即重开防止双份幽灵任务，从活跃路由摘除，递增 `capabilities_rev` 广播版本化快照让订阅方按最新高版本收敛）。
+
+#### 5 条并发与锁顺序铁律
+1. **绝对严禁跨任何 `.await` 持有 `registry`（插件注册表）的读锁或写锁**（强制使用同步短锁 `parking_lot::RwLock`，靠 Rust 编译器 `!Send` 在编译期拦死跨 `.await` 持锁！）；
+2. **准入关闸与任务登记必须原子化**：`PluginTaskGroup::try_spawn` 与 `close_admission` 共用同一 `Mutex<TaskGroupInner>`，同时保存 `Vec<AbortHandle>` 供 Drain 超时后真正调用 `handle.abort()`；
+3. **超时未清空必须诚实转 `DrainTimedOut`**：`abort_remaining()` 后的宽限等待必须检查 `unit.tasks.is_empty()`，绝不丢弃等待结果谎称干净卸载；
+4. **`watch_extensions` 变更回调在双锁之外异步派发 + 版本化快照收敛**：撤销扩展仅将带单调 `ext_rev` 的事件推入独立异步通知通道 `ext_notify_tx`，在释放 `registry` 与 `lifecycle_op_lock` 后派发；前端与订阅方一律按最新高版本号（`capabilities_rev` / `ext_rev`）收敛状态；
+5. **`on_dispose` 仅做轻量同步本地收尾，严禁重入 `enable_plugin` / `disable_plugin`**：内核设置 `IN_ON_DISPOSE` 重入防护标志；全局加锁顺序固定为 `① lifecycle_op_lock (tokio::sync::Mutex)` → `② registry (parking_lot::RwLock, 微秒短锁)` → （放锁）→ `③ 业务/L0 锁（InstanceWriteGuard / SQLite）`。
+
+#### 在线热卸载 `HotSwappable` 插件的严格 5 阶段执行流
+
+```text
+[阶段 1 · 验 HotSwappable · 算逆拓扑 · 原子 close_admission] ──▶ [阶段 2 · 触发根 Cancel] ──▶ [阶段 3 · 无锁限时 Drain + AbortHandle + 校验 is_empty]
+                                                                                                                  │
+[阶段 5 · 提交 Disabled/DrainTimedOut/Pending · 递增 capabilities_rev 放锁广播] ◀── [阶段 4 · 严格按登记逆序 LIFO 清理 EffectScope]
+```
+
+1. **阶段 1 · 获取串行事务锁 & 短持写锁校验分层并原子关闭任务准入（0 `.await`）**：
+   * `let op_guard = self.lifecycle_op_lock.lock().await;`；
+   * 短锁 `self.registry.write()`：
+     * 若目标插件 `lifecycle == PluginLifecycleMode::Resident` 或 `critical == true`，立刻解锁返回 `PluginError::ResidentPluginLocked`；
+     * 沿强依赖图 `requires` 算出**完整逆拓扑停用列表** `deactivate_order = [最下游 HotSwappable 子插件, ..., 目标插件]`（若下游存在意外的 `Resident` 插件直接报错拒绝）；
+     * 将清单内插件标为内部过渡态 `Stopping`（路由与 `list_extensions` 立即拒新请求返 `PLUGIN_INACTIVE`），并逐个调用 **`unit.tasks.close_admission()`**（原子置 `accepting = false` 并调 `tracker.close()`）；
+     * 取出各插件的根 `CancellationToken`、`PluginTaskGroup` 与 `EffectScope` 清理栈 → **立刻释放 `registry` 写锁！**
+2. **阶段 2 · 触发各插件根 `CancellationToken`（无注册表锁）**：
+   * 按 `deactivate_order` 逆拓扑逐个调用 `root_token.cancel()`（同步级联取消其扩展子令牌 `ext_token`，热关 `download.mirror.bmclapi` 时瞬间切断 BMCLAPI 在途连接）。
+3. **阶段 3 · 无锁限时 Drain + `AbortHandle` 强杀 + 诚实校验是否清空（可 `.await`）**：
+   * 在**完全不持有 `registry` 锁**前提下执行 `timeout(DRAIN_TIMEOUT, unit.tasks.wait()).await`（默认 `3_000ms`）；
+   * 若超时，记脱敏告警日志并调用 `unit.tasks.abort_remaining()`，再等待 `timeout(ABORT_GRACE, unit.tasks.wait()).await`；
+   * **强校验终态**：检查 `let remaining = unit.tasks.remaining_count();`——`remaining == 0` 记为 `DrainOutcome::Clean`，否则记为 `DrainOutcome::TimedOut { remaining_tasks: remaining }`（**绝不静默忽略**）。
+4. **阶段 4 · 严格按实际登记顺序逆序（LIFO）执行 `EffectScope` 清理（守住 INV-03）**：
+   * 按 `deactivate_order`（最下游 → 目标插件）清理每个插件的 `EffectScope`，单插件内**严格按登记压栈的逆序（LIFO）弹栈撤销**（分类顺序仅作常见示意，内核绝不按类别硬编码重排）；
+   * 撤销 Extension 时递增 `ext_rev` 并将 `ExtensionChangeEvent::Removed` 收集到 `pending_ext_notifications`；`on_dispose` 在 `IN_ON_DISPOSE` 重入防护与 `catch_unwind` 包裹下执行。
+5. **阶段 5 · 原子提交最终状态（区分 `Disabled` vs `DrainTimedOut`）、递增 `capabilities_rev` 并放锁广播**：
+   * 短锁 `self.registry.write()`：
+     * 对于 `DrainOutcome::Clean` 的单元：目标插件置为 `PluginState::Disabled`，级联下游置为 `PluginState::Pending`；
+     * 对于 `DrainOutcome::TimedOut { remaining_tasks }` 的单元：置为 **`PluginState::DrainTimedOut { remaining_tasks }`**（维持从路由与扩展表摘除、禁止立即重启用，并持续在诊断接口暴露）；
+     * 递增单调版本号 `capabilities_rev += 1` 生成确定性 `CapabilitiesSnapshot` → **释放 `registry` 写锁**；
+   * 原子写入 `plugins.toml`，释放 `op_guard`（`lifecycle_op_lock`），随后通过独立异步通道 `ext_notify_tx` 派发版本化扩展通知并通过 `EventBus` 广播最新 `kernel.capabilities`（若存在 `DrainTimedOut` 单元则向调用方返回明确的告警/错误结果）。
+
+```rust
+// crates/dmc-kernel/src/lifecycle.rs（Wave 0 原子准入与诚实 Drain 精确骨架，P1-2）
+use std::future::Future;
 use std::time::Duration;
 use parking_lot::Mutex;
 use tokio::task::AbortHandle;
 use tokio_util::task::TaskTracker;
+use crate::PluginError;
 
 const DRAIN_TIMEOUT: Duration = Duration::from_millis(3_000);
 const ABORT_GRACE: Duration = Duration::from_millis(500);
 
-/// 插件受管后台任务组：同时维护 `TaskTracker` 与显式 `Vec<AbortHandle>`，
-/// 确保 `close()` 先于 `wait()` 且超时后能真正强杀卡死任务。
+struct TaskGroupInner {
+    accepting: bool,
+    abort_handles: Vec<AbortHandle>,
+}
+
+/// 插件受管后台任务组（修复 Tokio `TaskTracker::close()` 不拦截新 spawn 的语义陷阱）：
+/// 准入开关 `accepting` 与 `tracker.track_future`、`abort_handles` 登记在同一互斥锁内原子绑定。
 pub struct PluginTaskGroup {
     tracker: TaskTracker,
-    abort_handles: Mutex<Vec<AbortHandle>>,
+    inner: Mutex<TaskGroupInner>,
 }
 
 impl PluginTaskGroup {
-    pub fn close(&self) {
+    pub fn new() -> Self {
+        Self {
+            tracker: TaskTracker::new(),
+            inner: Mutex::new(TaskGroupInner {
+                accepting: true,
+                abort_handles: Vec::new(),
+            }),
+        }
+    }
+
+    /// 原子准入派发：一旦进入停用期（`accepting == false`），100% 同步拒绝新任务。
+    pub fn try_spawn<Fut>(&self, fut: Fut) -> Result<(), PluginError>
+    where
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let mut guard = self.inner.lock();
+        if !guard.accepting {
+            return Err(PluginError::PluginStopping);
+        }
+        // 在持锁期间同步通过 tracker.track_future 创建受管任务，保证 close_admission 后绝无新任务逃逸
+        let handle = tokio::spawn(self.tracker.track_future(fut));
+        guard.abort_handles.push(handle.abort_handle());
+        Ok(())
+    }
+
+    /// 原子关闸：同时禁止后续 `try_spawn` 并调用 `tracker.close()` 使 `wait()` 可在归零时返回。
+    pub fn close_admission(&self) {
+        let mut guard = self.inner.lock();
+        guard.accepting = false;
         self.tracker.close();
     }
 
@@ -1443,24 +1595,39 @@ impl PluginTaskGroup {
     }
 
     pub fn abort_remaining(&self) {
-        for handle in self.abort_handles.lock().drain(..) {
+        let mut guard = self.inner.lock();
+        for handle in guard.abort_handles.drain(..) {
             handle.abort();
         }
     }
+
+    pub fn remaining_count(&self) -> usize {
+        self.tracker.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tracker.is_empty()
+    }
 }
 
-pub async fn disable_plugin(&self, target_id: &str) -> Result<(), PluginError> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrainOutcome {
+    Clean,
+    TimedOut { remaining_tasks: usize },
+}
+
+pub async fn disable_plugin(&self, target_id: &str) -> Result<DrainOutcome, PluginError> {
     // ① 串行化全部生命周期操作（唯一允许跨 .await 的生命周期锁）
     let op_guard = self.lifecycle_op_lock.lock().await;
 
-    // ── 阶段 1：微秒级短写锁，算逆拓扑清单、关路由闸门并 close 任务准入 ──
+    // ── 阶段 1：微秒级短写锁，校验 HotSwappable、算逆拓扑并原子关闸 ──
     let plan: Vec<DeactivateUnit> = {
         let mut reg = self.registry.write();
-        reg.ensure_mutable_non_critical(target_id)?;
-        let reverse_topo_ids = reg.compute_reverse_topo_dependents(target_id);
+        reg.ensure_hot_swappable(target_id)?; // Resident / critical 直接返 ResidentPluginLocked
+        let reverse_topo_ids = reg.compute_reverse_topo_hot_swappable_dependents(target_id)?;
         let units = reg.mark_stopping_and_take_handles(&reverse_topo_ids);
         for unit in &units {
-            unit.tasks.close(); // 必须在 wait() 之前关闭准入！
+            unit.tasks.close_admission(); // 原子禁新 spawn + tracker.close()
         }
         units
     }; // ◀── registry 写锁在此处严格释放，绝不跨越任何 .await！
@@ -1470,18 +1637,29 @@ pub async fn disable_plugin(&self, target_id: &str) -> Result<(), PluginError> {
         unit.root_token.cancel();
     }
 
-    // ── 阶段 3：完全无 registry 锁，限时等待在途任务收尾，超时走 AbortHandle 强杀 ──
+    // ── 阶段 3：完全无 registry 锁，限时 Drain + AbortHandle 强杀 + 诚实核验残留数 ──
+    let mut outcomes: Vec<(&'static str, DrainOutcome)> = Vec::with_capacity(plan.len());
     for unit in &plan {
         if tokio::time::timeout(DRAIN_TIMEOUT, unit.tasks.wait()).await.is_err() {
             tracing::warn!(plugin_id = unit.plugin_id, "plugin drain timeout; aborting remaining tasks");
             unit.tasks.abort_remaining();
             let _ = tokio::time::timeout(ABORT_GRACE, unit.tasks.wait()).await;
         }
+        let remaining = unit.tasks.remaining_count();
+        let outcome = if remaining == 0 {
+            DrainOutcome::Clean
+        } else {
+            tracing::error!(
+                plugin_id = unit.plugin_id,
+                remaining_tasks = remaining,
+                "plugin entered DrainTimedOut; re-enable blocked until tasks exit or daemon restarts"
+            );
+            DrainOutcome::TimedOut { remaining_tasks: remaining }
+        };
+        outcomes.push((unit.plugin_id, outcome));
     }
 
     // ── 阶段 4：逆拓扑 + 单插件内严格按登记逆序（LIFO）清理 EffectScope ──
-    // 注意：on_dispose 在重入防护 + catch_unwind 下仅做本地同步清理；
-    // 扩展移除事件先收集到 pending_ext_notifications，严禁在锁内同步回调！
     let mut pending_ext_notifications = Vec::new();
     for mut unit in plan {
         while let Some(effect) = unit.effect_scope.pop_lifo() {
@@ -1491,21 +1669,22 @@ pub async fn disable_plugin(&self, target_id: &str) -> Result<(), PluginError> {
         }
     }
 
-    // ── 阶段 5：原子提交最终状态（目标 DISABLED，下游 PENDING）并落盘 ──
-    let capabilities = {
+    // ── 阶段 5：原子提交最终状态（Clean -> Disabled/Pending; TimedOut -> DrainTimedOut）并递增版本快照 ──
+    let (capabilities, overall_outcome) = {
         let mut reg = self.registry.write();
-        reg.commit_disabled_and_cascade_pending(target_id);
-        reg.build_capabilities_snapshot()
+        let summary = reg.commit_disable_outcomes(target_id, &outcomes);
+        let snap = reg.build_versioned_capabilities_snapshot(); // 递增 capabilities_rev
+        (snap, summary)
     }; // ◀── 释放 registry 写锁后再做磁盘持久化
 
     self.core.config.persist_plugin_enabled(target_id, false).await?;
 
-    // 释放 lifecycle_op_lock 后，再通过独立异步通道派发扩展变更通知并广播能力快照，彻底杜绝自锁
+    // 释放 lifecycle_op_lock 后再异步派发带 ext_rev 的扩展通知并广播版本化能力快照，彻底杜绝自锁
     drop(op_guard);
     for notify in pending_ext_notifications {
         let _ = self.ext_notify_tx.send(notify);
     }
     self.core.events.publish("kernel.capabilities", capabilities);
-    Ok(())
+    Ok(overall_outcome)
 }
 ```
