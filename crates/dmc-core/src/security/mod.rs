@@ -1,4 +1,10 @@
-//! Encrypted credential vault (`credentials.enc`), 5-exit secret redactor,
-//! path sandbox validation (`resolve_in_sandbox`), and dynamic 3-tier risk gate.
-//!
-//! Owned by the M1/M2 security track (`crates/dmc-core/src/security/`).
+//! Credential storage, shared output redaction, path validation and command risk classification.
+pub mod redactor;
+pub mod risk;
+pub mod sandbox;
+pub mod vault;
+
+pub use redactor::{redact_line, RedactionExit, Redactor};
+pub use risk::{evaluate_risk, RiskTarget};
+pub use sandbox::resolve_in_sandbox;
+pub use vault::CredentialVault;

@@ -1,4 +1,12 @@
-//! Dual-root directory layout, `config.toml`, single-source-of-truth `instance.toml`,
-//! 4-table + FTS5 SQLite store, lightweight snapshots, trash, and `pending_op.json` recovery.
-//!
-//! Owned by the M1/M2 storage track (`crates/dmc-core/src/storage/`).
+//! Dual-root filesystem layout, configuration, durable run registry and instance coordination.
+pub mod config;
+pub mod db;
+pub mod instances;
+pub mod locks;
+pub mod paths;
+
+pub use config::ConfigStore;
+pub use db::AppDb;
+pub use instances::InstanceStore;
+pub use locks::{AppLock, InstanceLockManager};
+pub use paths::FsPaths;
