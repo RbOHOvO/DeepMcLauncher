@@ -1,6 +1,6 @@
 ---
 doc_id: readme
-title: 设计文档总导航与名词词典
+title: 设计文档总导航与名词词典（v1.0 精简版）
 phase: [1, 2, 3]
 audience: [human, agent]
 applies_to_crates: [all]
@@ -11,38 +11,33 @@ status: locked
 # DeepMinecraft 设计文档总导航（README）
 
 > 欢迎来到 **DeepMinecraft** 的设计蓝图中心！这里共有 **11 份分工清晰的规格文档**，全部采用**「高中生一眼读懂的大白话 + 程序员直接照着写的精确参数」**风格。
-> 🤖 **如果你是参与开发的 AI Agent**：请先阅读仓库根目录的 **[AGENTS.md](../AGENTS.md)**（12 条跨模块红线 + 按战线最小必读清单），再按需加载本目录对应文档。
+> 🤖 **如果你是参与开发的 AI Agent**：请先阅读根目录的 **[AGENTS.md](../AGENTS.md)**（8 条硬红线 + 4-Crate 模块路由表），再按需加载本目录对应文档。
 
 ---
 
 ## 1. 用 3 句话看懂 DeepMinecraft
 
-1. **没有 AI 时，它本身就是一款跨平台、100% 达到 PCL2 完整度的高颜值启动器**：支持 Windows / macOS / Linux，覆盖全部主流加载器、三类登录、0 延迟中文搜 Mod、不用 AI 就能看懂的离线崩溃分析、不用 AI 就能一键补齐缺失前置，以及壁纸、自由拼装首页。
-2. **接入 AI 后，它变身深度对齐 DeepSeek Harness (`dsh`) 的 MC 创作与排错工作台**：AI 不只在聊天框嘴上说说，而是能先克隆一个**隔离测试副本**自己修、自己试启动看日志，验通后再把干净的对比卡片摆在你面前点「应用」或「丢弃」，绝不弄坏你的正式存档。
-3. **底层像乐高积木，又像机场塔台**：一切功能拆成可开关的插件；电脑里永远只有 1 个轻量后台塔台（单内核 Daemon）统一伺候桌面窗口、内置 AI 和外部命令行（`dmc CLI`），并把 DeepSeek 缓存命中率优化到 **90%–97%+**（省下近 10 倍 API 费用）。
+1. **没有 AI 时，它本身就是一款跨平台、100% 达到 PCL2 完整度的高颜值启动器**：支持 Windows / macOS / Linux，覆盖 5 大加载器、三类登录、0 延迟中文搜 Mod、不用 AI 就能看懂的离线崩溃分析、不用 AI 就能一键补齐缺失前置，以及壁纸、自由拼装首页（`dmc-core` 零 AI 依赖）。
+2. **接入 AI 后，它变身深度对齐 DeepSeek Harness (`dsh`) 的 MC 创作与排错工作台**：AI 不只嘴上说说，而是先建一个**物理隔离测试副本**自己修、自己试启动看日志，验通后甩出干净的对比卡片让你点「应用」或「丢弃」，绝不弄坏你的正式存档。
+3. **底层极简稳健，4 个代码包打天下**：桌面端直接内嵌 Rust 核心（无需额外后台 Daemon），顺手开一个本机加密 Token 的轻量 HTTP 接口给 `dmc` 命令行用；实例配置单源存 `instance.toml`，SQLite 只留 4 张核心表，好写、好测、极难出 Bug。
 
 ---
 
 ## 2. 按你的目的，挑这几篇读最快
 
-### 🎮 如果你想快速看懂产品长啥样、好不好用
-1. 先读 **[DESIGN.md](./DESIGN.md)**（总纲与三期规划，5 分钟看清全局）
-2. 再看 **[GUI_SPEC.md](./GUI_SPEC.md)**（页面草图、按钮位置与各种卡片长啥样）
-3. 顺手看 **[WORKFLOWS.md](./WORKFLOWS.md)**（修崩溃、做整合包、推荐 Mod 的真实一步步体验）
+### 🎮 如果你想快速看清产品与体验
+1. 先读 **[DESIGN.md](./DESIGN.md)**（总纲与 M1–M3 规划，5 分钟看清全局）
+2. 再看 **[GUI_SPEC.md](./GUI_SPEC.md)**（新构成主义单屏页面、推拉 AI 抽屉与 4 类卡片）
+3. 顺手看 **[WORKFLOWS.md](./WORKFLOWS.md)**（副本修崩溃、做整合包、日常推荐一步步流程）
 
-### 🤖 如果你最关心 AI 怎么干活、怎么省钱变聪明
-1. **[HARNESS_SPEC.md](./HARNESS_SPEC.md)**（对齐 `dsh` 的日记本、DeepSeek 思考链铁律、90%+ 缓存优化、防失忆压缩与 60 轮熔断）
-2. **[INSPECTOR_CRASH_SPEC.md](./INSPECTOR_CRASH_SPEC.md)**（套娃 Mod 体检算法、15 条 PCL2 级离线崩溃规则与给 AI 看的紧凑视图）
-
-### 🛠️ 如果你是准备动工的开发者 / 多 Agent 战线成员
-先读 **[ROADMAP_PHASE1.md](./ROADMAP_PHASE1.md)** 认领你的波次和代码领地，然后只看你对应的那两份规格：
-* **Wave 0（底座与协议）**：[PLUGIN_KERNEL.md](./PLUGIN_KERNEL.md) + [PROTOCOL.md](./PROTOCOL.md) + [STORAGE_SCHEMA.md](./STORAGE_SCHEMA.md)
-* **战线 A（网络/下载/登录/回收区）**：[ECOSYSTEM.md](./ECOSYSTEM.md) + [STORAGE_SCHEMA.md](./STORAGE_SCHEMA.md)
-* **战线 B（Java 25/五大核心/副本与防断电事务）**：[ECOSYSTEM.md](./ECOSYSTEM.md) + [STORAGE_SCHEMA.md](./STORAGE_SCHEMA.md)
-* **战线 C（套娃体检/中文搜索/离线崩报）**：[INSPECTOR_CRASH_SPEC.md](./INSPECTOR_CRASH_SPEC.md) + [ECOSYSTEM.md](./ECOSYSTEM.md)
-* **战线 D（内置 AI 大脑）**：[HARNESS_SPEC.md](./HARNESS_SPEC.md) + [WORKFLOWS.md](./WORKFLOWS.md) + [PROTOCOL.md](./PROTOCOL.md)
-* **战线 E（桌面界面 GUI）**：[GUI_SPEC.md](./GUI_SPEC.md) + [PROTOCOL.md](./PROTOCOL.md) + [PLUGIN_KERNEL.md](./PLUGIN_KERNEL.md)
-* **Phase 2 服务器同步生态**：[SERVER_SYNC_SPEC.md](./SERVER_SYNC_SPEC.md)
+### 🛠️ 如果你是准备动工的开发者 / Agent
+先读 **[ROADMAP_PHASE1.md](./ROADMAP_PHASE1.md)** 认领 M1 / M2 / M3 模块，再只看你负责那两篇：
+* **核心存储与安全（`dmc-core/{storage,security}`）**：[PLUGIN_KERNEL.md](./PLUGIN_KERNEL.md) + [STORAGE_SCHEMA.md](./STORAGE_SCHEMA.md)
+* **下载/登录/Java/启动（`dmc-core/{net,auth,java,mc}`）**：[ECOSYSTEM.md](./ECOSYSTEM.md) + [STORAGE_SCHEMA.md](./STORAGE_SCHEMA.md)
+* **体检/中文搜/崩报（`dmc-core/content`）**：[INSPECTOR_CRASH_SPEC.md](./INSPECTOR_CRASH_SPEC.md) + [ECOSYSTEM.md](./ECOSYSTEM.md)
+* **轻量命令行（`dmc-cli`）**：[PROTOCOL.md](./PROTOCOL.md) + [STORAGE_SCHEMA.md](./STORAGE_SCHEMA.md)
+* **内置 AI（`dmc-ai`）**：[HARNESS_SPEC.md](./HARNESS_SPEC.md) + [WORKFLOWS.md](./WORKFLOWS.md)
+* **桌面界面（`apps/desktop`）**：[GUI_SPEC.md](./GUI_SPEC.md) + [PROTOCOL.md](./PROTOCOL.md)
 
 ---
 
@@ -50,37 +45,34 @@ status: locked
 
 | 序号 | 文档 | 一句话说清它讲什么 | 阶段 |
 | :--- | :--- | :--- | :--- |
-| 01 | **[DESIGN.md](./DESIGN.md)** | 全项目总纲：定位、架构、安全红线、全功能清单与三期验收标准 | 全局 |
-| 02 | **[GUI_SPEC.md](./GUI_SPEC.md)** | 软件界面：PCL2 顶栏首页、Modrinth 实例页、AI 抽屉/全屏与 4 类卡片 | P1 / P2 |
+| 01 | **[DESIGN.md](./DESIGN.md)** | 全项目总纲：定位、4-Crate 极简架构、安全红线、功能清单与 M1–M3 验收 | 全局 |
+| 02 | **[GUI_SPEC.md](./GUI_SPEC.md)** | 软件界面：新构成主义单屏布局、推拉 AI 抽屉、4 类卡片与 60s 高危弹窗 | P1 / P2 |
 | 03 | **[WORKFLOWS.md](./WORKFLOWS.md)** | 三条核心 AI 工作流：副本修崩溃、从零做整合包、日常推荐与小改 | P1 / P2 |
-| 04 | **[PLUGIN_KERNEL.md](./PLUGIN_KERNEL.md)** | 插件与代码结构：9 个 Rust 包分工、5 状态机、倒序清理与前端插槽 | P1 |
-| 05 | **[PROTOCOL.md](./PROTOCOL.md)** | 三端通信协议：本地通道、真假 GUI 防冒充、错误码与 `dmc` 命令行 | P1 |
-| 06 | **[STORAGE_SCHEMA.md](./STORAGE_SCHEMA.md)** | 硬盘与数据库：两套目录、回收区、零拷贝副本、防断电事务与 10 张表 | P1 |
-| 07 | **[HARNESS_SPEC.md](./HARNESS_SPEC.md)** | 内置 AI 大脑：日记本、幂等防重跑、DeepSeek 思考链与 90%+ 缓存优化 | P1 / P2 |
-| 08 | **[INSPECTOR_CRASH_SPEC.md](./INSPECTOR_CRASH_SPEC.md)** | 体检与崩报算法：套娃 Jar-in-Jar、虚拟环境节点、15 条离线崩溃规则 | P1 |
-| 09 | **[ECOSYSTEM.md](./ECOSYSTEM.md)** | 国内与跨平台避坑：微软/外置登录、Java 25/Rosetta、BMCLAPI、三程序同步更新 | P1 |
+| 04 | **[PLUGIN_KERNEL.md](./PLUGIN_KERNEL.md)** | 代码结构与模块边界：4 个 Rust 包、4 个多实现 Trait、配置开关与 UI 插槽 | P1 |
+| 05 | **[PROTOCOL.md](./PROTOCOL.md)** | 通信与命令行：Tauri 直通、本机 `127.0.0.1` HTTP API、不可伪造 L3 与 `dmc` CLI | P1 |
+| 06 | **[STORAGE_SCHEMA.md](./STORAGE_SCHEMA.md)** | 存储与安全：双根目录、单源 `instance.toml`、4 表 SQLite、物理副本与 5 出口脱敏 | P1 |
+| 07 | **[HARNESS_SPEC.md](./HARNESS_SPEC.md)** | 内置 AI（`dmc-ai`）：JSONL 日记、思考链回放、确定性前缀、`artifact.read` 与连续撤回 | P1 / P2 |
+| 08 | **[INSPECTOR_CRASH_SPEC.md](./INSPECTOR_CRASH_SPEC.md)** | 体检与崩报算法：3 层防炸弹套娃解析、0 AI 补前置、15 条离线崩溃规则与脱敏 ZIP | P1 |
+| 09 | **[ECOSYSTEM.md](./ECOSYSTEM.md)** | 国内与跨平台避坑：微软/外置登录、Java 25/Rosetta、BMCLAPI、双程序同包更新 | P1 |
 | 10 | **[SERVER_SYNC_SPEC.md](./SERVER_SYNC_SPEC.md)** | 服务器整合包自动同步协议 + 配套服务端同步工具 `DeepMcServerSync` | P2 |
-| 11 | **[ROADMAP_PHASE1.md](./ROADMAP_PHASE1.md)** | Phase 1 开发施工图：Wave 0–3 多 Agent 并行分工与验收门禁 | P1 |
+| 11 | **[ROADMAP_PHASE1.md](./ROADMAP_PHASE1.md)** | Phase 1 施工图：M1 / M2 / M3 三个真机渐进里程碑与多 Agent 模块分工 | P1 |
 
 ---
 
 ## 4. 高中生秒懂：文档里的「技术黑话小词典」
 
-遇到不熟的英文词，来这里扫一眼就懂：
-
 | 黑话 / 英文 | 大白话翻译 | 生活类比 |
 | :--- | :--- | :--- |
-| **实例（`instance`）↔ 版本** | 前后端命名边界：前端中文界面统一展示为「版本」，后端协议/数据结构/SQLite/磁盘目录统一保持 `instance` 语义不变 | 像同一家店门口挂的**中文招牌（「版本」）**与后厨系统的**标准编号（`instance_id`）**：玩家看得顺口，前后端接口绝不混名 |
-| **Daemon（单内核塔台）** | 在后台统一干活的单个核心程序 | 像**机场塔台**：全场只要 1 座塔台，但能同时指挥很多架 MC 飞机起降，没飞机时自动下班不占内存 |
-| **L0 / L1 / L2 插件** | 把软件按稳定程度拆成的三层积木 | **L0** 是水电地基（焊死不能拆）；**L1** 是普通家具积木（随时开关）；**L2** 是外接小电器（崩了也不拖累房子） |
-| **UI Slot（前端插槽）** | 界面上提前留好的空位 | 像游戏里的**装备栏**：后端开了 AI 助手插件（`harness.core`）或自定义首页壁纸插件（`ui.wallpaper`），界面对应位置就长出抽屉入口或壁纸层；关了插件就立刻消失 |
-| **Local Socket / NDJSON** | 电脑内部程序间传话的私密管道 + 一行一条 JSON | 像写字楼里的**内部电话线**，每次只说一句格式规整的话，外部程序和脚本一听就懂 |
-| **CoW（写时复制）** | 瞬间克隆文件但先不占双倍硬盘，改的时候再分开 | 像**共享草稿纸**：没涂改前共用同一张纸，真要写字那秒才悄悄给你换一张新纸 |
-| **WAL 崩溃恢复事务** | 改多个文件前先把账本记进数据库，断电重启照账本还原 | 像**搬家先列清单再搬箱子**：搬到一半停电了，来电后照清单把东西摆回原位，绝不丢东西 |
-| **幂等键（Idempotency Key）** | 给每次写操作贴一张唯一编号小纸条 | 像**快递单号**：哪怕网断了重发一次请求，仓库一看单号已经发过货，绝不会重复发两件 |
-| **Prefix Cache（前缀缓存）** | 大模型记住对话前面一模一样的几万字，直接打 1 折复用 | 像**背课文接龙**：只要前五段一字不改，老师就不用你从头背，直接接着第六段往下背，又快又省钱 |
-| **Compaction（记忆压缩）** | 对话太长快塞满脑容量时，把旧聊天浓缩成一张记忆卡 | 像**考前整理错题本**：把厚厚一叠卷子浓缩成一页核心要点，原卷子依然锁在柜子里没扔 |
-| **Jar-in-Jar（套娃 Mod）** | 一个 Mod 的 `.jar` 肚子里还打包了其他小前置 `.jar` | 像**俄罗斯套娃**：比如 `fabric-api.jar` 肚子里藏着 50 多个小模块，体检时必须把肚子剖开看才不误报 |
-| **DoH（加密查号台）** | 走加密 HTTPS 通道查网址 IP，防止运营商查号台指错路 | 像**绕开老旧路牌直接用加密导航**，直连微软、Modrinth 和 GitHub 更稳更快 |
-| **SQLite FTS5** | 本地数据库自带的超快文字搜索引擎 | 像书本最后自带的**拼音索引表**，搜“机械动力”不到 2 毫秒就能翻出英文原名 |
-| **Sidecar（三程序同包）** | 把桌面端、塔台、命令行打进同一个安装包一起更新 | 像**三件套礼盒**：每次换新版本一起换，绝不会出现新遥控器配旧电视机的情况 |
+| **实例（`instance`）↔ 版本** | 前后端命名边界：前端中文界面统一展示为「版本」，后端代码/协议/目录统一保持 `instance` 语义不变 | 像店门口的**中文招牌（「版本」）**与后厨系统的**标准编号（`instance_id`）**：玩家看得顺口，接口绝不混名 |
+| **4-Crate 模块划分** | 把代码分成核心引擎、AI、命令行、桌面界面 4 个独立包 | 像手机的**主板 / 摄像头 / 遥控器 / 外壳**，核心主板完全不含 AI，互不拖累、编译飞快 |
+| **Tauri 直通 + 本机 HTTP API** | 界面直接调用内嵌 Rust 函数；命令行通过本机加密 Token 网页接口连桌面端 | 桌面窗口是**屋里直接说话**，命令行是**凭门禁卡按门铃**（且门铃绝不能遥控批准删档） |
+| **UI Slot（前端插槽）** | 界面上按配置开关显隐的功能空位 | 像游戏里的**装备栏**：在设置里打开 AI 助手或自定义壁纸就长出对应界面，关了就立刻消失 |
+| **CoW / 独立拷贝副本** | Mac 借系统秒级写时复制、Win 直接拷贝出不含存档的物理测试副本 | 像**复印一份草稿卷子**随便涂改试错，考完（应用/丢弃）直接把草稿纸撕掉，原卷毫发无损 |
+| **`pending_op.json` 防半残** | 改正式实例前先打轻快照并挂个「施工中」牌子，断电重开见牌子就自动恢复原状 | 像**装修前先拍复原照并在门口挂牌**：停电中断了，来电一看牌子还在就照照片恢复干净 |
+| **Prefix Cache（前缀缓存）** | 固定开头的系统指令和工具列表一字不改，让大模型复用算过的开头省钱提速 | 像**背课文接龙**：前五段一字不改，老师就不用你从头背，直接接着第六段往下背 |
+| **Compaction（记忆压缩）** | 对话快满脑容量时，在工具全部交差后把旧聊天浓缩成一张 6 项记忆卡 | 像**考前整理错题本**：把厚厚一叠卷子浓缩成一页要点，原卷子依然锁在日记本里没扔 |
+| **Jar-in-Jar（套娃 Mod）** | 一个 Mod 的 `.jar` 肚子里还打包了其他小前置 `.jar` | 像**俄罗斯套娃**：比如 `fabric-api.jar` 肚子里藏着 50 多个小模块，体检必须剖开看才不误报 |
+| **DoH（加密查号台）** | 走加密 HTTPS 通道查网址 IP，防止网络劫持或连不上 | 像**绕开老旧路牌直接用加密导航**，直连微软、Modrinth 和 GitHub 更稳更快 |
+| **SQLite FTS5 `trigram`** | 本地数据库自带的三字切分全文搜索引擎 | 像书末的**中文片段索引表**，搜“动力”不到 2 毫秒就能翻出“机械动力（Create）” |
+| **`artifact.read` 外置产物** | 把超 8–12 KB 的长日志存进独立文件，只给 AI 摘要和翻页钥匙 | 像**附件文件夹**：聊天里只递一页目录，AI 需要查第 500 行报错时自己按页翻看，不撑爆记忆 |
+| **双程序同包更新** | 把桌面端与 `dmc` CLI 打包在一起同步升级 | 像**两件套礼盒**：每次换新版本一起换，有游戏在玩时先静默下好，等退出本局再无缝切换 |

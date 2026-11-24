@@ -3,7 +3,7 @@ doc_id: workflows
 title: 核心 AI 工作流规格
 phase: [1, 2]
 audience: [human, agent]
-applies_to_crates: [dmc-harness, dmc-plugins-mc, dmc-plugins-content, desktop]
+applies_to_crates: [dmc-ai, dmc-core, desktop]
 depends_on: [design, harness-spec, storage-schema]
 status: locked
 ---
@@ -51,7 +51,7 @@ status: locked
     │
     ▼
 第 2 步：克隆一个「隔离测试副本」（1 级安全，直接放行）
-  └─ instance.clone(实例)        ──▶ 几毫秒建好独立测试副本（复用只读资源，彻底剥离你的正式存档 saves/）
+  └─ instance.clone(实例)        ──▶ 建好物理隔离测试副本（Mac CoW / Win 独立拷贝，默认禁 [hooks]，彻底剥离正式存档 saves/）
     │
     ▼
 第 3 步：在副本里放手修 + 试启动验货（最多 60 轮软熔断保护）
@@ -71,11 +71,11 @@ status: locked
      • 如果你取消勾选了任何一项：顶部绿条立刻变黄，提示「当前部分选择未经试启动验证」
        （若破坏了依赖会额外标红），提供「在副本重验一次」或「不管了直接应用」两个按钮
        ├─ 点「应用到正式实例」：
-       │    ├─ 走防断电事务（先检查没在玩游戏、没外部冲突 -> 暂存新文件 -> 打快照 -> 旧 Mod 移进回收区 -> 替换）
+       │    ├─ 走前置快照 + pending_op.json 防半残（检查没在玩游戏、没外部冲突 -> 拍快照写标记 -> 旧 Mod 移进回收区 -> 原子替换并递增 mutation_rev -> 删标记）
        │    ├─ 立刻删除临时副本（用完即焚）
-       │    └─ 回复底部挂出「↩ 撤回本次修改」按钮（在后续没新改动前有效）
+       │    └─ 回复底部挂出「↩ 撤回本次修改」按钮（连续修订段有效，中途遇手动修改自动停用变灰）
        └─ 点「丢弃副本」：
-            └─ 立刻删掉副本，你的正式实例原封不动（大 Mod 受只读保护/零拷贝，绝不写穿）
+            └─ 立刻删掉副本，你的正式实例原封不动（物理隔离副本，默认禁 [hooks]，绝不写穿正式实例）
 ```
 
 ### 遇到意外怎么兜底？
