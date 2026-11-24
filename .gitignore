@@ -1,0 +1,42 @@
+# macOS / OS metadata
+.DS_Store
+._*
+Thumbs.db
+Desktop.ini
+
+# Rust / Cargo build outputs
+/target/
+**/target/
+**/*.rs.bk
+
+# Node / Frontend build outputs
+node_modules/
+dist/
+build/
+.vite/
+.turbo/
+
+# Tauri / Packaging artifacts
+apps/desktop/src-tauri/target/
+apps/desktop/src-tauri/gen/
+
+# Secrets, local env, runtime state & databases (NEVER commit)
+.env
+.env.*
+!.env.example
+credentials.enc
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+daemon.sock
+daemon.lock
+
+# Editor / IDE local settings
+.vscode/*
+!.vscode/extensions.json
+.idea/
+*.swp
+*.swo
