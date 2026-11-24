@@ -13,7 +13,7 @@ status: locked
 > 🧭 导航：[返回总目录与名词词典](./README.md) · 上一篇：[桌面直通与 CLI 协议](./PROTOCOL.md) · 下一篇：[内置 AI 工作台](./HARNESS_SPEC.md)
 >
 > **⚡ 30 秒看懂本篇（v1.0 实用极简版）**：
-> * **双目录不爆 C 盘 + 单源真值不打架**：小配置跟系统走，大游戏放自选大硬盘；实例配置唯一认 `instance.toml`（自带 `mutation_rev`），SQLite 精简至 **4 张核心表**，彻底消灭双源同步 Bug。
+> * **双目录不爆 C 盘 + 单源真值不打架**：小配置跟系统走，大游戏放自选大硬盘；实例配置唯一认 `instance.toml`（自带 `mutation_rev`），SQLite 精简至 **4 张业务表 + 1 张 FTS5 虚表（`zh_mod_fts`）**，彻底消灭双源同步 Bug。
 > * **真物理隔离副本 + 轻快照防半残**：Mac/Linux 用系统 CoW 秒建，Windows 直接普通拷贝（SSD 拷 500MB 不到 1 秒，100% 物理隔离零写穿！）；改正式实例前自动拍快照并写 `.dmc/pending_op.json`，断电重启自动复原。
 > * **零弹窗凭据箱 + 铁桶沙盒与 5 出口脱敏**：Win DPAPI / Unix `0600` 保护随机主密钥 + `XChaCha20-Poly1305`；严禁 `..` 与越界软链、`Saves/` 大小写通杀进 L3；日志/AI/导出 ZIP 全文件流式脱敏。
 
@@ -32,7 +32,7 @@ status: locked
 ├── credentials.enc            # 本地加密凭据箱（存正版/外置令牌、API Key、代理密码，HKDF + XChaCha20-Poly1305）
 ├── credentials.key            # [仅 macOS/Linux] 32 字节随机主密钥（强制 0600，权限放宽即拒载）
 ├── credentials.key.dpapi      # [仅 Windows] DPAPI 绑定当前登录用户加密的主密钥（唯一本人 DACL，零弹窗）
-├── app.db                     # 极简 SQLite 数据库（仅 4 张表：中文词典、回收区、运行中进程、通用键值缓存）
+├── app.db                     # 极简 SQLite 数据库（4 张业务表 + 1 张 FTS5 虚表，M1 启动迁移一次建齐 DDL）
 ├── global_sessions/           # 全局主会话 AI 聊天日记（<session_id>.jsonl，已脱敏）
 ├── run/
 │   ├── app.lock               # 核心写排他锁（桌面端未开时供 dmc CLI 防并发冲突）
@@ -119,7 +119,7 @@ play_time_sec = 3600
 last_played_at = "2026-11-24T18:00:00Z"
 ```
 
-* **连续修订段「↩ 撤回」防误删规则**：每次正式实例发生文件或配置写入（含快照回滚），`mutation_rev` 单调 `+1`（写 `instance.toml.tmp` + `fsync` + 原子 `rename`）。AI 每轮连续修改记下 `{ snapshot_id, base_rev, last_rev }`；若中途玩家手动改了文件或用 CLI 插队写入导致修订段不连续，立刻停用该轮一键撤回按钮并变灰提示「检测到中途手动修改，为防误删已停用快捷撤回，可前往快照历史恢复」。
+* **连续修订段 + 文件指纹双复核「↩ 撤回」规则**：每次正式实例发生文件或配置写入（含快照回滚），`mutation_rev` 单调 `+1`（写 `instance.toml.tmp` + `fsync` + 原子替换 + 父目录刷盘）。AI 每轮连续修改记下 `{ snapshot_id, base_rev, last_rev }` 与涉及路径写后指纹；若中途遇其他写者导致修订段不连续，或执行撤回时在实例锁内复核发现玩家用记事本外部手改了目标文件（指纹/存否状态不符），立刻停用一键撤回按钮并提示前往快照历史恢复。
 
 ---
 
@@ -138,20 +138,21 @@ last_played_at = "2026-11-24T18:00:00Z"
 * **智能淘汰（2 GB / 14 天上限）**：空间满时按 `ORDER BY has_remote_source DESC, created_at ASC` 清理——**优先淘汰 Modrinth 上随时能重下的旧包（`1`），把玩家手工拖入、网上无源的本地绝版 Mod（`0`）死保到最后**（且豁免存在 `pending_op.json` 实例所引用的备份）。
 * **回滚先验齐（Pre-flight Check）**：回滚快照前先核对所有目标 Mod 指纹在回收区或远端是否可找齐；一旦发现绝版本地 Mod 已被淘汰，**一字节不动**直接报 `ROLLBACK_MISSING_FILES` 供玩家选择放弃或跳过缺项。
 
-### 3.3 `.dmc/pending_op.json` 极简防半残机制（替代重型多表 WAL）
-所有正式实例修改（合并副本、回滚快照、批量装删更新 Mod、单文件编辑）统一在 `dmc-core` 单实例异步互斥锁内按 5 步执行：
-1. **查活锁**：核验 `active_runs` 确认该实例无正在运行的 MC 进程（有则拒写报 `INSTANCE_BUSY`）；
-2. **拍快照**：自动生成轻量前置快照 `pre_snapshot_id`（`manifest.json` + `configs.tar.zst`）；
-3. **挂施工牌**：写入 `.dmc/pending_op.json`（含 `pre_snapshot_id`、`op_kind`、本次拟新增的相对路径列表 `added_paths`）并 `fsync`；
-4. **换文件**：旧 Mod 移入 `trash/blobs/`，新文件统一先写 `.tmp` 临时文件、`fsync` 后原子替换目标，最后将 `instance.toml` 的 `mutation_rev + 1` 原子落盘；
-5. **摘施工牌**：删除 `.dmc/pending_op.json`（若是合并副本同步删掉临时副本）。
-* **断电/闪退自愈**：下次启动扫描实例时若发现残留 `.dmc/pending_op.json`，立即锁定该实例启动按钮，先核验 `pre_snapshot_id` 与对应 `trash/blobs/` 完好无损后，清理 `added_paths` 半途新文件并从前置快照完整还原旧实例（若备份缺失或发现未知外部手改文件冲突，则保留现场不盲删，弹窗交由玩家确认解锁）。
+### 3.3 统一单实例锁与 `.dmc/pending_op.json` 防半残机制（M1 起必保）
+* **启动、恢复与改写共用同一实例锁**：每个正式实例拥有唯一一把进程内单实例异步互斥锁，**启动游戏、崩溃恢复与所有正式实例写入共用该锁**：
+  * **启动游戏锁内两步登记（M1 必保）**：获取实例锁后，先向 `active_runs` 持久化写入 `state = 'STARTING'`，再拉起 JVM 子进程并立即回填 `(pid, proc_start_time_ns)` 更新为 `'RUNNING'`（拉起失败立即标 `'EXITED'`）；软件重启扫描 `active_runs` 时，凡进程仍存活（PID 与启动时间吻合）或**遇到身份尚未核实的残留 `'STARTING'` 记录，一律保持拒写（返回 `INSTANCE_BUSY`）**，直到核实无关联进程或玩家确认游戏已退出！
+* **正式实例修改 5 步持久化铁律**：所有正式实例修改（合并副本、回滚快照、批量装删更新 Mod、单文件编辑）在持有该实例锁并确认 `active_runs` 无占用后按序执行：
+  1. **拍快照与备底牌**：自动生成轻量前置快照 `pre_snapshot_id`（`manifest.json` + `configs.tar.zst`），将被替换/删除的旧文件移入或备妥于 `trash/blobs/` 并确保落盘；
+  2. **先挂逐项施工牌**：在动手覆盖目标前，先写入 `.dmc/pending_op.json`——包含 `pre_snapshot_id`、`op_kind` 以及本次修改每个目标文件的精确恢复依据 **`items: [{ rel_path, existed_before, old_backup_ref, old_sha256, expected_new_sha256 }]`**，执行文件与 `.dmc/` 父目录 `fsync` 刷盘；
+  3. **换文件并刷盘**：新文件统一先写 `.tmp` 临时文件、`fsync` 后原子替换目标，再将 `instance.toml` 的 `mutation_rev + 1` 原子替换落盘，并对变动父目录执行刷盘；
+  4. **后摘施工牌**：所有替换持久化完成后，**最后才删除 `.dmc/pending_op.json`**（并刷新父目录；若是合并副本同步删掉临时副本）。
+* **断电/闪退安全自愈（未知文件保全现场）**：下次启动若发现残留 `.dmc/pending_op.json`，立即在实例锁内锁死该实例启动按钮（所有 `rel_path` 同样强制经 `resolve_in_sandbox` 校验）：先全量预检每项 `old_backup_ref`（`trash/blobs/` 或 `configs.tar.zst`）存在且匹配 `old_sha256`；逐项比对当前磁盘文件——已匹配旧态（`old_sha256` 或 `existed_before = false` 且不存在）跳过，匹配 `expected_new_sha256` 则安全删除新增项或从备份原子还原旧文件；**一旦发现某文件既不匹配旧指纹也不匹配 `expected_new_sha256`（外部手改未知文件）或备份缺损，立即停止改动保全完整现场绝不乱删，弹窗交由玩家确认处理！**
 
 ---
 
-## 4. 极简 SQLite 数据库（`app.db` 仅保留 4 张核心表）
+## 4. 极简 SQLite 数据库（`app.db`：4 张业务表 + 1 张 FTS5 虚表）
 
-`dmc-core` 强制启用 `rusqlite` 的 **`bundled` 静态编译**（内置最新 SQLite 与 FTS5 `trigram`，避开 macOS 系统库无 `fts5` 的坑），每次建连接必设 `PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;`，通过 `PRAGMA user_version` 执行嵌入式向前迁移脚本（事务内严禁夹带网络或大文件 I/O）：
+`dmc-core` 强制启用 `rusqlite` 的 **`bundled` 静态编译**（内置最新 SQLite 与 FTS5 `trigram`，避开 macOS 系统库无 `fts5` 的坑），每次建连接必设 `PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;`；**M1 首次启动即通过 `PRAGMA user_version` 嵌入式迁移一次性建齐下方 4 张业务表 + 1 张 FTS5 虚表（`zh_mod_fts`）全部 DDL**（M1 率先启用 `active_runs` 与 `cache_kv`，M2 启用 `zh_mod_index`/`zh_mod_fts` 中文词典检索与 `trash_entries` 回收区；事务内严禁夹带网络或大文件 I/O）：
 
 ```sql
 -- 1. 开源中文 Mod 译名词典 + Trigram 全文索引（0 毫秒中文搜 Mod 核心表）
@@ -233,11 +234,13 @@ CREATE INDEX idx_cache_kv_exp ON cache_kv(expires_at);
 * **macOS / Linux**：32 字节随机主密钥存为 `credentials.key`（强制 `0600`），每次读取前用 `symlink_metadata` 校验非软链、属主匹配且 **`(mode & 0o077) == 0`**（权限被放宽立即拒载提示 `chmod 600` 修复）。
 * **载荷加密与边界**：通过 `HKDF-SHA256(info = b"deepminecraft.credentials.v1")` 派生子密钥 + **`XChaCha20-Poly1305`**（45B 文件头 `b"DMCC" || 0x01 || 16B Salt || 24B Nonce` 作 AAD）+ `.tmp` `fsync` 原子 `rename` 落盘。诚实边界：防明文扫描、防其他系统用户、防误分享配置且零弹窗；不防同账号已感染木马，换电脑后重新点一次登录即可。
 
-### 5.2 实例路径沙盒规范化（`resolve_in_sandbox`）
-所有实例/副本内的文件读写命令统一经标准路径沙盒校验（不碰复杂的跨平台底层 `openat` 句柄体操，简洁可靠）：
+### 5.2 实例路径沙盒与受保护元数据边界（`resolve_in_sandbox`）
+所有实例/副本内的文件读写命令及 `pending_op.json` 恢复路径统一经沙盒边界校验，敏感文件读写删绑定**已验证父目录句柄**（如 `cap-std::fs::Dir` 安全目录句柄）执行以消除先验后用 TOCTOU 调包竞态：
 1. **前置拦截**：拒绝空字节 `\0`、任意 `..` 组件、Windows UNC 网络路径（`\\server\share` / `\\?\UNC\`）、设备名（`CON`/`NUL`）与冒号数据流 `:`；统一剥离 Windows `\\?\` 磁盘前缀作为比对基准（超 248 字符 I/O 时自动补回 `\\?\`）；
-2. **支持待建新文件的祖先物理校验**：向上回溯时用不跟随软链接的 `symlink_metadata` 识别**悬空软链接**（直接拒为 `SANDBOX_VIOLATION` 防 `O_CREAT` 写穿），对最近已存在祖先目录执行 `std::fs::canonicalize` 并按 `Path::components()` 断言 `starts_with(&canon_root)`，拦截一切指向沙盒外的 Symlink / Junction，再拼回干净相对尾段；
-3. **大小写不敏感死守 `saves/`**：正式实例下首段路径转小写等于 `"saves"`（通杀 `Saves/`、`SAVES/` 及指向 `saves` 的内部软链）时，普通 `workspace.*` 写删直接拒绝，专用删档指令 100% 强制进入桌面端真人类点击的 **Level 3 红框 60s 倒计时弹窗**！（注：切换 `DataRoot` 等专用宿主机路径设置走独立 L3 确认。）
+2. **支持待建新文件的祖先物理校验**：向上回溯时用不跟随软链接的 `symlink_metadata` 识别**悬空软链接**（直接拒为 `SANDBOX_VIOLATION` 防 `O_CREAT` 写穿），对最近已存在祖先目录执行 `std::fs::canonicalize` 并按 `Path::components()` 断言 `starts_with(&canon_root)`，拦截一切指向沙盒外的 Symlink / Junction，再在已验证父目录句柄上操作干净尾段；
+3. **大小写不敏感死守 `saves/` 与核心元数据保护**：
+   * 正式实例下首段路径转小写等于 `"saves"`（通杀 `Saves/`、`SAVES/` 及指向 `saves` 的内部软链）时，普通 `workspace.*` 写删直接拒绝，专用删档指令 100% 强制进入桌面端真人类点击的 **Level 3 红框 60s 倒计时弹窗**！（注：切换 `DataRoot` 等专用宿主机路径设置走独立 L3 确认）；
+   * **`workspace.*` 防绕过内部账本与真值配置**：通用 `workspace.*` 编辑仅开放玩家内容目录（如 `mods/`、`config/`、`defaultconfigs/`、`kubejs/`、`datapacks/`、`.dmc/PROJECT.md`），**严禁修改或删除 `instance.toml`（含 `mutation_rev` 与 `[hooks]`，只能走核心专用实例配置服务）、`.dmc/pending_op.json`、`.dmc/snapshots/` 与 `.dmc/sessions/`**，彻底堵死绕过修订号递增或篡改恢复账本的后门！
 
 ### 5.3 五出口全局脱敏管线与必测向量（`dmc_core::security::redact_line`）
 流经 **① 游戏日志 ② Tool Result（含 `cache/artifacts/`） ③ Session JSONL ④ 发往 LLM 请求 ⑤ 崩溃导出 `.zip` 内全部文件（含 JVM 直接落盘的 `hs_err_pid*.log`、`crash-reports/*.txt`、`logs/latest.log`，按行流式清洗）** 的文本，严格按三步顺序替换并统一输出 `<REDACTED:...>`：

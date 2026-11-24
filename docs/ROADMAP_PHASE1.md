@@ -52,7 +52,7 @@ deep-mc-launcher/
 [M2 完整无 AI + CLI] ──▶ 5 大核心 + 0ms 中文搜 + 0 AI 补前置 + 离线崩报 + 回收区 + dmc CLI
      │
      ▼
-[M3 AI 副本自愈 + 打包] ──▶ 物理隔离副本 + dmc-ai + 5 大反例验收 + Mac/Win 双端正式打包
+[M3 AI 副本自愈 + 打包] ──▶ 物理隔离副本 + dmc-ai + 6 大反例验收 + Mac/Win 双端正式打包
 ```
 
 ---
@@ -63,12 +63,12 @@ deep-mc-launcher/
 **目标**：用最短路径打通“打开桌面软件 → 登录 → 自动装 Java → 下载并启动 MC 进游戏 → 实时看脱敏日志”的真实全链路。
 
 * **模块清单**：
-  1. **Workspace + 基础存储与安全（`dmc-core/{storage,security}`）**：建立 4-Crate Cargo Workspace；实现双根目录引导、`config.toml`、单源真值 `instance.toml`（含 `mutation_rev`）、`credentials.enc`（Unix `0600` / Win DPAPI + 当前用户 DACL + `XChaCha20-Poly1305`）、基础 5 出口脱敏器（含 `<REDACTED:...>` 与含 `@` 代理口令遮蔽）、SQLite 建表（`active_runs` + `cache_kv` 先就绪）；
+  1. **Workspace + 基础存储与安全（`dmc-core/{storage,security}`）**：建立 4-Crate Cargo Workspace；实现双根目录引导、`config.toml`、单源真值 `instance.toml`（含 `mutation_rev`）、`credentials.enc`（Unix `0600` / Win DPAPI + 当前用户 DACL + `XChaCha20-Poly1305`）、基础 5 出口脱敏器（含 `<REDACTED:...>` 与含 `@` 代理口令遮蔽）、SQLite **4 张业务表 + 1 张 FTS5 虚表**一次建好 DDL（M1 先用 `active_runs`/`cache_kv`，M2 启用词典检索与回收区）；
   2. **双源下载（`dmc-core/net`）**：HTTP/代理/可选 DoH、`DownloadMirror`（Mojang 官方 + BMCLAPI）、SHA1/SHA256 校验、100ms 进度聚合，**设置页关掉 BMCLAPI 立即取消该源连接切回官方源**；
-  3. **三类登录（`dmc-core/auth`）**：离线（自定义 UUID/皮肤）、微软正版（Auth Code 回调 + 8 位 Device Code 双模式，开发期 Mock + `DMC_MS_CLIENT_ID` 测试 ID）、外置登录（常见皮肤站一键预设 + `authlib-injector` 自动下载）；
-  4. **Java 与主力核心启动（`dmc-core/{java,mc}`）**：按版本清单自动装 Java（覆盖 **MC 26.1 / Java 25** 与 Apple Silicon ≥1.19 ARM64 / ≤1.18.2 Rosetta 2）；实现 **Vanilla + Fabric（顺带勾装 Fabric API）+ NeoForge** 安装与启动、启动前缺损点名补齐、`-XstartOnFirstThread`、`active_runs` 登记防撞车、50ms 脱敏日志批推送；
-  5. **Tauri 基础桌面联调（`apps/desktop`）**：新构成主义首页/版本页初版、首次 2 步极简引导（选大硬盘 + 登录/跳过）、Tauri `invoke`/`emit` 实时进度条与日志流。
-* **✅ M1 真机交付验收**：在当前 **macOS Apple Silicon** 真机跑通 3 类登录、自动装好 Java 25、成功启动 **Vanilla 26.1 / Fabric / NeoForge** 进入游戏并重启复启，关 BMCLAPI 不断流，日志零明文令牌！
+  3. **三类登录（`dmc-core/auth`）**：离线（自定义 UUID/皮肤）、微软正版（Auth Code 本地回调〔含 PKCE S256 + `state` 校验〕+ 8 位 Device Code 双模式，开发期 Mock + `DMC_MS_CLIENT_ID` 测试 ID）、外置登录（常见皮肤站一键预设 + `authlib-injector` 自动下载）；
+  4. **Java 与主力核心启动（`dmc-core/{java,mc}`）**：按版本清单自动装 Java（覆盖 **MC 26.1 / Java 25** 与 Apple Silicon ≥1.19 ARM64 / ≤1.18.2 Rosetta 2）；实现 **Vanilla + Fabric（顺带勾装 Fabric API）+ NeoForge** 安装与启动、启动前缺损点名补齐、`-XstartOnFirstThread`、启动与改写共用单实例锁（锁内先登记 `active_runs.state = 'STARTING'` 再回填 `pid` 切 `RUNNING`）、50ms 脱敏日志批推送；
+  5. **Tauri 基础桌面联调（`apps/desktop`）**：新构成主义首页/版本页初版、首次 2 步极简引导（选大硬盘 + 登录/跳过）、Tauri `invoke`/`emit`（`"dmc:event"`）实时进度条与日志流。
+* **✅ M1 真机交付验收**：在当前 **macOS Apple Silicon** 真机跑通 3 类登录、自动装好 Java 25、成功启动 **Vanilla 26.1 / Fabric / NeoForge** 进入游戏并重启复启，关 BMCLAPI 不断流，日志零明文令牌；**额外反例**：模拟在 `active_runs` 写完 `STARTING` 窗口内强杀重启，验证身份未核实前依然拒写该实例！
 
 ---
 
@@ -102,12 +102,13 @@ deep-mc-launcher/
   3. **AI 交互界面（`apps/desktop`）**：推拉式去 AI 味右侧抽屉 & 全屏工作台（顶栏实时水位与缓存命中观测）、4 类交互卡片（含**副本 Diff 取消勾选立刻降级黄色「未经试启动验证」警示**、连续撤回变灰提示）。
 * **✅ M3 双端总验收（macOS Apple Silicon + Windows x64 正式双程序打包：桌面端 + `dmc` CLI）**：
   * **核心指标**：以**真实修崩溃成功率、单次成功修复成本、无进展轮数**为主验收（缓存命中率按模型与场景分别报告观测值）；微软公开发版前换官方获批 Client ID；
-  * **5 项必测反例（全过才准发版）**：
+  * **6 项必测反例（全过才准发版）**：
     1. **交错三次写保护**：`AI (10→11)` → `CLI/手动 (11→12)` → `AI (12→13)`，验证一键撤回自动停用变灰且玩家第 12 次修改 100% 完好；
-    2. **部分提交后取消**：同批 1 项已落盘 + 1 项待审批时点取消，验证已落盘项保留 `OK` 与撤回锚点，待审批项闭合为 `CANCELLED`；
-    3. **强杀应用留活 JVM**：游戏运行中强杀启动器保留活 JVM，再由 `dmc` CLI 尝试改写/回滚该实例，验证 `active_runs` 拦截写入；
-    4. **双模型跨轮续聊**：DeepSeek（Thinking Mode 配工具）与 OpenAI 各实测一次「双 User Turn + 并行工具 + 重启续聊」，零 HTTP 400；
-    5. **全链路脱敏与无审批后门**：含 `@` 代理口令（`http://user:p@ss@proxy:8080`）与真实崩溃导出 `.zip` 全文件（含 JVM `hs_err_pid*.log`）0 泄露；Windows `credentials.enc` 重开不自锁；`api.json` `0600` + 拒 `Origin` + 无 HTTP 审批接口实测全绿。
+    2. **外部记事本手改指纹拦截**：AI 改完配置文件后，玩家绕过启动器用外部编辑器直接改写该配置（`mutation_rev` 保持不变），点「↩ 撤回」时在实例锁内触发目标文件指纹不符，立刻停用一键撤回、一字节不动并提示去快照历史恢复；
+    3. **部分提交后取消**：同批 1 项已落盘 + 1 项待审批时点取消，验证已落盘项保留 `OK` 与撤回锚点，待审批项闭合为 `CANCELLED`；
+    4. **强杀应用留活 JVM（含 `STARTING` 窗口）**：游戏运行中（以及刚落盘 `STARTING` 的登记窗口内）强杀启动器，再由 `dmc` CLI 尝试改写/回滚该实例，验证 `active_runs` 拦截写入；
+    5. **双模型跨轮续聊**：DeepSeek（Thinking Mode 配工具）与 OpenAI 各实测一次「双 User Turn + 并行工具 + 重启续聊」，零 HTTP 400；
+    6. **全链路脱敏与无审批后门**：含 `@` 代理口令（`http://user:p@ss@proxy:8080`）与真实崩溃导出 `.zip` 全文件（含 JVM `hs_err_pid*.log`）0 泄露；Windows `credentials.enc` 重开不自锁；`api.json` `0600` + 拒 `Origin` + 无 HTTP 审批接口实测全绿。
 
 ---
 
@@ -117,4 +118,4 @@ deep-mc-launcher/
 | :--- | :--- | :--- | :--- |
 | **M1** | Mac 本机真正进游戏玩上 MC | `cargo test -p dmc-core` + `clippy` + Tauri dev 启动 | 3 类登录、Java 25/Rosetta、3 大核心进游戏、关 BMCLAPI 切源 |
 | **M2** | 不填 Key 当主力启动器 + 用上 `dmc` | `cargo test --workspace` + SQLite `trigram`/回收区/崩报单测 | 0ms 中文搜、0 AI 补前置、回收区断网滚回、`dmc` 双模式与 L3 退码 4 |
-| **M3** | AI 在隔离副本修通崩溃并可安全撤回 | 全仓单测 + 前缀字节确定性测试 + Mac/Win 双端 Release 打包 | 副本禁钩子、取消勾选黄条、5 大必测反例、真实修崩溃成功率与成本 |
+| **M3** | AI 在隔离副本修通崩溃并可安全撤回 | 全仓单测 + 前缀字节确定性测试 + Mac/Win 双端 Release 打包 | 副本禁钩子、取消勾选黄条、6 大必测反例、真实修崩溃成功率与成本 |

@@ -43,8 +43,8 @@ status: locked
 | `tool_result` | 工具返回结果 | `call_id`、`status`（`OK`/`ERROR`/`INTERRUPTED`/`APPROVAL_DENIED`/`APPROVAL_TIMEOUT`/`CANCELLED`）、已脱敏摘要或外置引用 |
 | `compaction` | 记忆压缩检查点 | 6 项工作记忆卡片（旧行保留，恢复时从此行往后读） |
 | `feedback_requested` | 弹给玩家的卡片 | 审批卡、蓝图确认卡、副本 Diff 对比卡 |
-| `feedback_resolved` | 玩家操作决定 | `decision`（`approved`/`denied`/`timeout`/`cancelled`）与勾选项 |
-| `turn_snapshot_ref` | 本轮快捷撤回锚点 | `{ snapshot_id, instance_id, base_rev, last_rev, interrupted_by_external_write }` |
+| `feedback_resolved` | 玩家操作决定 | `decision`（`approved`/`denied`/`timeout`/`cancelled`/`interrupted`）与勾选项 |
+| `turn_snapshot_ref` | 本轮快捷撤回锚点 | `{ snapshot_id, instance_id, base_rev, last_rev, interrupted_by_external_write, target_fingerprints }` |
 
 ### 极简安全续跑（Resume）与历史分叉（Fork）
 OpenAI / DeepSeek 接口有一条铁律：一条 `assistant` 消息发出的每一个 `tool_call_id`，紧随其后必须有且仅有一条对应的 `role: "tool"` 结果，漏掉 1 个就会报 **HTTP 400** 导致整条对话卡死。我们用最简单、零漏洞的规则守住它：
@@ -154,7 +154,7 @@ OpenAI / DeepSeek 接口有一条铁律：一条 `assistant` 消息发出的每�
 | `APPROVAL_DENIED` / `APPROVAL_TIMEOUT` | `true` | 玩家拒绝 L2/L3 审批，或 L3 60 秒红框弹窗超时撤回 |
 | `CANCELLED` | `true` | 用户点「取消生成」且该项尚未开始执行，或被前序失败级联中止 |
 
-### 6.3 连续修订段「↩ 撤回本次修改」（对照 `instance.toml` 的 `mutation_rev`）
+### 6.3 连续修订段「↩ 撤回本次修改」（对照 `instance.toml` 的 `mutation_rev` + 锁内指纹核对）
 ```json
 {
   "type": "turn_snapshot_ref",
@@ -163,11 +163,16 @@ OpenAI / DeepSeek 接口有一条铁律：一条 `assistant` 消息发出的每�
   "instance_id": "inst_01JXYZ...",
   "base_rev": 10,
   "last_rev": 11,
-  "interrupted_by_external_write": false
+  "interrupted_by_external_write": false,
+  "target_fingerprints": {
+    "mods/create-1.21.1.jar": "sha256:9f86d081...",
+    "config/create-client.toml": "sha256:4e074085...",
+    "mods/old-conflict.jar": null
+  }
 }
 ```
-* **连续归并 + 遇外人立刻断锚**：每个正式实例的唯一真值 `instance.toml` 维护单调递增 `mutation_rev`（每次成功改写 `+1`）。本轮 AI 首次改写正式实例（如 `10 → 11`）时记录 `base_rev = 10, last_rev = 11` 与前置 `snapshot_id`；若本轮 AI 再次改写该实例，**必须先校验 `before_rev == turn_ref.last_rev`**——连续则扩展 `last_rev`，**一旦中途检测到任何外部写者插队**（例如 `AI 10→11`、`玩家或 CLI 11→12`、`AI 12→13`），立刻置 **`interrupted_by_external_write = true`** 永久切断本轮一键撤回！
-* **后端权威判定**：
+* **连续归并 + 遇外人立刻断锚**：每个正式实例的唯一真值 `instance.toml` 维护单调递增 `mutation_rev`（每次成功改写 `+1`）。本轮 AI 首次改写正式实例（如 `10 → 11`）时记录 `base_rev = 10, last_rev = 11`、前置 `snapshot_id` 与本轮变动目标路径的写后指纹 `target_fingerprints`（`Some(sha256)` 校验文件存在且内容吻合，`None`/`null` 校验已删除路径仍不存在）；若本轮 AI 再次改写该实例，**必须先校验 `before_rev == turn_ref.last_rev`**——连续则扩展 `last_rev` 并合并指纹，**一旦中途检测到任何外部写者插队**（例如 `AI 10→11`、`玩家或 CLI 11→12`、`AI 12→13`），立刻置 **`interrupted_by_external_write = true`** 永久切断本轮一键撤回！
+* **后端权威判定 + 锁内目标指纹复核**：
   ```rust
   pub fn can_undo_turn(
       turn_ref: &TurnSnapshotRef,
@@ -181,7 +186,7 @@ OpenAI / DeepSeek 接口有一条铁律：一条 `assistant` 消息发出的每�
           && !has_pending_op
   }
   ```
-  一旦失效，前端按钮立刻变灰并提示：**「中途检测到你的手动修改，为防误删已停用一键撤回，可去快照历史恢复」**；点击撤回时在实例写锁内再次复核 `current_rev == last_rev`，通过后走轻快照回滚（带回收区缺失预检 `ROLLBACK_MISSING_FILES`）。
+  一旦失效，前端按钮立刻变灰并提示：**「中途检测到你的手动修改，为防误删已停用一键撤回，可去快照历史恢复」**；**真正点击撤回时，必须在单实例写锁内先复核 `current_rev == last_rev`，并复用副本指纹比对逐一核对将被覆盖/删除的全部目标路径的文件指纹与新增/删除状态**——若玩家绕过启动器用记事本在外部手改了配置文件（哪怕 `mutation_rev` 没变）导致指纹不符，立刻停用一键撤回、一字节不动并提示去快照历史恢复；全部复核通过后才走轻快照回滚（带回收区缺失预检 `ROLLBACK_MISSING_FILES`）。
 
 ---
 
