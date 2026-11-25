@@ -1,35 +1,37 @@
 //! 本地模组清单和实例写事务，统一保留前置快照及中断恢复依据。
 
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Read;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::path::Path;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha512};
-use tokio_util::sync::CancellationToken;
-use ulid::Ulid;
 
-use super::inspector::InspectInstanceRequest;
-use super::search::{
-    check_cancel,
-    modrinth::{download_items, file_hash as hash},
-    ModrinthFile, ModrinthVersion,
-};
 use super::{
-    checked_path, copy_synced, existing_sha, is_link, Change, Mutation, Replacement, Stage,
+    bind_mutation_root, checked_path, existing_sha, is_link, Change, Mutation, Replacement,
 };
 use crate::error::{DmcError, DmcResult};
-use crate::net::MultiSourceDownloader;
-use crate::storage::{
-    compute_toml_fingerprint, sha256_file_sync, AppDb, InstanceLockManager, SnapshotManager,
-    TrashStore,
-};
-use crate::types::InstanceConfig;
+use crate::storage::{sha256_file_sync, AppDb, SnapshotManager, TrashStore};
 
+#[path = "mods_apply.rs"]
+mod apply;
+/// 批量下载与锁内应用。
+pub(super) use apply::apply_staged;
+/// 批量应用使用的实例环境与服务。
+pub use apply::ModApplyTarget;
+
+#[path = "mods_batch.rs"]
+mod batch;
+
+/// 模组确定性补前置与更新入口。
 pub use super::{mods_resolver::*, search::plan_batch_mod_updates_zero_ai};
+/// 批量更新计划、条目和执行入口。
+pub use batch::{
+    apply_batch_mod_updates_zero_ai, compute_batch_update_plan, BatchUpdatePlan, ModUpdateItem,
+};
 
 /// 模组文件状态及用于远端识别和本地恢复的流式指纹。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -61,6 +63,9 @@ pub struct ModMutationResult {
     pub pre_snapshot_id: Option<String>,
     /// 发生变更的玩家文件路径。
     pub changed_paths: Vec<String>,
+    /// 实例写锁内核验的变更前指纹，空值表示原文件不存在。
+    #[serde(default)]
+    pub before_fingerprints: BTreeMap<String, Option<String>>,
 }
 
 /// 按文件名列出启用与禁用的普通 JAR，跳过链接及非模组文件。
@@ -204,37 +209,71 @@ pub fn install_verified_mod_file(
     trash: &TrashStore,
     db: &AppDb,
 ) -> DmcResult<ModMutationResult> {
-    let rel = mod_rel(target_file_name)?;
-    let context = Mutation {
-        root,
+    let bound = bind_mutation_root(root)?;
+    install_verified_mod_file_bound(
+        &bound,
         id,
+        None,
+        target_file_name,
+        source_temp_file,
+        expected_sha256,
+        remote_url,
         snapshots,
         trash,
         db,
-    };
-    context.check()?;
-    let stage = Stage::new(root)?;
-    let prepared = stage.0.join("verified");
-    copy_synced(source_temp_file, &prepared)?;
-    if !sha256_file_sync(&prepared)?.eq_ignore_ascii_case(expected_sha256) {
+    )
+}
+
+/// 使用锁内已绑定的目标目录及配置指纹安装模组。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn install_verified_mod_file_bound(
+    bound: &crate::storage::dir_handle::BoundDir,
+    id: &str,
+    expected_instance_fingerprint: Option<&str>,
+    target_file_name: &str,
+    source_temp_file: &Path,
+    expected_sha256: &str,
+    remote_url: Option<&str>,
+    snapshots: &SnapshotManager,
+    trash: &TrashStore,
+    db: &AppDb,
+) -> DmcResult<ModMutationResult> {
+    let rel = mod_rel(target_file_name)?;
+    bound.verify()?;
+    if !sha256_file_sync(source_temp_file)?.eq_ignore_ascii_case(expected_sha256) {
         return Err(DmcError::hash_mismatch("Staged Mod SHA-256 mismatch"));
     }
-    let old = existing_sha(root, &rel)?;
+    let old = match bound.target(Path::new(&rel), false) {
+        Ok(target) => target.sha()?,
+        Err(err) if err.code == crate::ErrorCode::NotFound => None,
+        Err(err) => return Err(err),
+    };
     let sha = expected_sha256.to_ascii_lowercase();
     if let Some(url) = remote_url.filter(|url| super::search::public_mod_url(url)) {
         db.set_with_ttl(&format!("mod_source:{sha}"), url, None)?;
     }
-    context.commit(
+    Mutation {
+        root: bound.path(),
+        id,
+        snapshots,
+        trash,
+        db,
+    }
+    .commit_bound(
+        bound,
+        expected_instance_fingerprint,
         "install_mod",
         vec![Change {
             rel,
             old,
-            new: Some(Replacement::File(prepared, sha)),
+            new: Some(Replacement::File(source_temp_file.to_owned(), sha)),
             remote: None,
         }],
+        BTreeMap::new(),
     )
 }
 
+/// 验证模组文件名并取得实例内相对路径。
 pub(crate) fn mod_rel(name: &str) -> DmcResult<String> {
     let lower = name.to_ascii_lowercase();
     if name.contains(['/', '\\', ':', '<', '>', '"', '|', '?', '*'])
@@ -253,143 +292,6 @@ fn required_sha(root: &Path, rel: &str) -> DmcResult<String> {
     existing_sha(root, rel)?.ok_or_else(|| DmcError::not_found("Mod file does not exist"))
 }
 
-type StagedFiles = [(PathBuf, String)];
-
-pub(super) async fn apply_staged(
-    target: ModApplyTarget,
-    files: Vec<ModrinthFile>,
-    kind: &'static str,
-    remote_hints: std::collections::BTreeMap<String, Option<String>>,
-    cancel: CancellationToken,
-    changes: impl FnOnce(&ModApplyTarget, &StagedFiles) -> DmcResult<Vec<Change>> + Send + 'static,
-) -> DmcResult<ModMutationResult> {
-    check_cancel(&cancel)?;
-    let guard = target
-        .locks
-        .acquire_for_write(&target.instance_id, &target.db)
-        .await?;
-    let mut base = String::new();
-    File::open(checked_path(&target.root, "instance.toml")?)?
-        .take(4 * 1024 * 1024 + 1)
-        .read_to_string(&mut base)?;
-    if compute_toml_fingerprint(base.as_bytes()) != target.toml_sha256 {
-        return Err(DmcError::instance_busy(
-            "Instance changed after Mod planning",
-        ));
-    }
-    if checked_path(&target.root, ".dmc/pending_op.json")?.try_exists()? {
-        return Err(DmcError::instance_busy(
-            "Instance has an unfinished operation",
-        ));
-    }
-    let config: InstanceConfig = toml::from_str(&base)
-        .map_err(|_| DmcError::invalid_params("Invalid instance configuration"))?;
-    if config.id != target.instance_id
-        || config.game.loader != target.inspection.loader
-        || config.game.mc_version != target.inspection.mc_version
-    {
-        return Err(DmcError::invalid_params(
-            "Mod plan instance environment differs",
-        ));
-    }
-    check_cancel(&cancel)?;
-    let stage = Stage::new(&target.root)?;
-    let downloads = download_items(&files, &stage.0)?;
-    if !downloads.is_empty() {
-        target
-            .downloader
-            .download_batch(
-                Ulid::new().to_string(),
-                kind,
-                downloads.clone(),
-                cancel.clone(),
-            )
-            .await?;
-    }
-    tokio::task::spawn_blocking(move || {
-        let (_guard, _stage) = (guard, stage);
-        let mut staged = Vec::new();
-        for (file, download) in files.iter().zip(downloads) {
-            check_cancel(&cancel)?;
-            let mut sha = sha2::Sha512::new();
-            std::io::copy(&mut fs::File::open(&download.dest_path)?, &mut sha)?;
-            if !hash(file, "sha512", 128)
-                .unwrap_or_default()
-                .eq_ignore_ascii_case(&hex::encode(sha.finalize()))
-            {
-                return Err(DmcError::hash_mismatch("Modrinth file SHA-512 mismatch"));
-            }
-            let fingerprint = sha256_file_sync(&download.dest_path)?;
-            staged.push((download.dest_path, fingerprint));
-        }
-        let changes = changes(&target, &staged)?;
-        check_cancel(&cancel)?;
-        for (file, (_, fingerprint)) in files.iter().zip(&staged) {
-            if super::search::public_mod_url(&file.url) {
-                target
-                    .db
-                    .set_with_ttl(&format!("mod_source:{fingerprint}"), &file.url, None)?;
-            }
-        }
-        Mutation {
-            root: &target.root,
-            id: &target.instance_id,
-            snapshots: &target.snapshots,
-            trash: &target.trash,
-            db: &target.db,
-        }
-        .commit_with_hints(kind, changes, remote_hints)
-    })
-    .await
-    .map_err(|err| DmcError::internal(format!("Mod apply task failed: {err}")))?
-}
-
-/// 一个已按远端指纹识别的模组更新。
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct ModUpdateItem {
-    /// 当前安装的本地文件和指纹。
-    pub installed: InstalledModEntry,
-    /// 当前文件对应的发布。
-    pub current: ModrinthVersion,
-    /// 目标发布及其兼容性证据。
-    pub latest: ModrinthVersion,
-    /// 新版本主文件。
-    pub file: ModrinthFile,
-}
-
-/// 更新计划、已是最新的项目及无法识别的本地文件。
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct BatchUpdatePlan {
-    /// 可以安全更新的文件。
-    pub updatable: Vec<ModUpdateItem>,
-    /// 没有更新的兼容版本的文件名。
-    pub up_to_date: Vec<String>,
-    /// 当前文件指纹未获远端匹配的文件名。
-    pub unmatched_local: Vec<String>,
-}
-
-/// 批量应用共用的实例环境、来源指纹与持久化服务。
-#[derive(Clone)]
-pub struct ModApplyTarget {
-    /// 已校验的正式实例根目录。
-    pub root: PathBuf,
-    /// 实例 ID。
-    pub instance_id: String,
-    /// 规划时的原始 TOML 指纹。
-    pub toml_sha256: String,
-    /// 规划与 JAR 复核共用的环境。
-    pub inspection: InspectInstanceRequest,
-    /// 实例锁管理器。
-    pub locks: InstanceLockManager,
-    /// 活跃进程和回收区共用数据库。
-    pub db: Arc<AppDb>,
-    /// 当前数据根的回收区。
-    pub trash: TrashStore,
-    /// 快照管理器。
-    pub snapshots: SnapshotManager,
-    /// 已配置的下载器。
-    pub downloader: MultiSourceDownloader,
-}
 #[cfg(test)]
 #[path = "mods_tests.rs"]
 mod tests;

@@ -18,7 +18,7 @@ use crate::desktop_schema::*;
 use crate::diary::{DiaryEvent, SessionScope};
 use crate::diary_resume::read_session;
 use crate::runtime::RunTurnRequest;
-use crate::undo::{can_undo_turn, TurnSnapshotRefRecord};
+use crate::undo::evaluate_can_undo;
 
 struct ActiveTurnGuard {
     map: Arc<StdMutex<BTreeMap<String, CancellationToken>>>,
@@ -53,6 +53,7 @@ fn scope_sessions_dir(bridge: &DesktopBridge, scope: &SessionScope) -> DmcResult
     Ok(physical)
 }
 
+/// 按作用域列出会话摘要。
 pub(super) async fn session_list(
     bridge: &DesktopBridge,
     p: AiSessionListParams,
@@ -123,23 +124,7 @@ pub(super) async fn session_list(
     Ok(json!({ "sessions": items }))
 }
 
-fn evaluate_can_undo(bridge: &DesktopBridge, anchor: &TurnSnapshotRefRecord) -> bool {
-    let Ok(cfg) = bridge.core.load_instance(&anchor.instance_id) else {
-        return false;
-    };
-    let Ok(db) = bridge.core.db() else {
-        return false;
-    };
-    let Ok(active) = db.list_active_for_instance(&anchor.instance_id) else {
-        return false;
-    };
-    let Ok(dir) = bridge.core.instance_dir(&anchor.instance_id) else {
-        return false;
-    };
-    let pending = dir.join(".dmc/pending_op.json").exists();
-    can_undo_turn(anchor, cfg.mutation_rev, !active.is_empty(), pending)
-}
-
+/// 打开会话并返回最新撤回状态。
 pub(super) async fn session_open(
     bridge: &DesktopBridge,
     p: AiSessionOpenParams,
@@ -156,27 +141,47 @@ pub(super) async fn session_open(
         }
         None => format!("ses_{}", Ulid::new()),
     };
-    let resumed = bridge
+    let mut resumed = bridge
         .workbench
         .open_with_host(&p.scope, &id, p.host_summary.as_ref())?;
-    let latest_ref = resumed.events.iter().rev().find_map(|ev| match ev {
-        DiaryEvent::TurnSnapshotRef(r) => Some(r.clone()),
-        _ => None,
-    });
-    let can_undo = latest_ref
-        .as_ref()
-        .is_some_and(|anchor| evaluate_can_undo(bridge, anchor));
-    let events = resumed.events.clone();
-    drop(resumed);
+    let latest = resumed
+        .events
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(seq, event)| match event {
+            DiaryEvent::TurnSnapshotRef(anchor) => Some((seq, anchor.clone())),
+            _ => None,
+        });
+    let mut can_undo = false;
+    let mut latest_ref = None;
+    if let Some((seq, mut anchor)) = latest {
+        if !anchor.interrupted_by_external_write && is_local_turn(&resumed.events, seq) {
+            match evaluate_can_undo(&bridge.core, &anchor).await {
+                Ok(true) => can_undo = true,
+                Ok(false) => {
+                    anchor.interrupted_by_external_write = true;
+                    resumed
+                        .diary
+                        .append(&DiaryEvent::TurnSnapshotRef(anchor.clone()))?;
+                    resumed.diary.sync_data()?;
+                    resumed.events = read_session(resumed.diary.path())?;
+                }
+                Err(_) => {}
+            }
+        }
+        latest_ref = Some(anchor);
+    }
     Ok(json!({
         "session_id": id,
         "scope": p.scope,
-        "events": events,
+        "events": resumed.events,
         "latest_turn_snapshot_ref": latest_ref,
         "can_undo": can_undo,
     }))
 }
 
+/// 从已保存的历史节点创建分支。
 pub(super) async fn session_fork(
     bridge: &DesktopBridge,
     p: AiSessionForkParams,
@@ -194,10 +199,10 @@ pub(super) async fn session_fork(
         }
         None => format!("ses_{}", Ulid::new()),
     };
-    let forked =
-        bridge
-            .workbench
-            .fork_session(&p.scope, &p.source_session_id, p.from_seq, &new_id)?;
+    let forked = bridge
+        .workbench
+        .fork_session(&p.scope, &p.source_session_id, p.from_seq, &new_id)
+        .await?;
     let events = forked.events.clone();
     drop(forked);
     Ok(json!({
@@ -209,6 +214,7 @@ pub(super) async fn session_fork(
     }))
 }
 
+/// 登记工作台轮次并等待其结账。
 pub(super) async fn send_message(
     bridge: &DesktopBridge,
     p: AiSendMessageParams,
@@ -229,27 +235,46 @@ pub(super) async fn send_message(
         }
         active.insert(p.session_id.clone(), turn_cancel.clone());
     }
-    let _guard = ActiveTurnGuard {
+    let active = ActiveTurnGuard {
         map: Arc::clone(&bridge.active_turns),
         session_id: p.session_id.clone(),
     };
-    let outcome = bridge
-        .workbench
-        .run_user_turn(
-            RunTurnRequest {
-                session_id: p.session_id,
-                scope: p.scope,
-                text: p.text,
-                attached_run_id: p.attached_run_id,
-                profile_id: p.profile_id,
-                host_summary: p.host_summary,
-            },
-            turn_cancel,
-        )
-        .await?;
+    let req = RunTurnRequest {
+        session_id: p.session_id,
+        scope: p.scope,
+        text: p.text,
+        attached_run_id: p.attached_run_id,
+        profile_id: p.profile_id,
+        host_summary: p.host_summary,
+    };
+    let workbench = Arc::clone(&bridge.workbench);
+    let outcome = await_turn(active, turn_cancel.clone(), async move {
+        workbench.run_turn(req, turn_cancel).await
+    })
+    .await?;
     Ok(serde_json::to_value(outcome)?)
 }
 
+async fn await_turn<T: Send + 'static>(
+    active: ActiveTurnGuard,
+    cancel: CancellationToken,
+    turn: impl std::future::Future<Output = DmcResult<T>> + Send + 'static,
+) -> DmcResult<T> {
+    let waiter = cancel.drop_guard();
+    let result = tokio::spawn(async move {
+        let _active = active;
+        turn.await
+    })
+    .await;
+    waiter.disarm();
+    result.map_err(|_| DmcError::internal("工作台任务异常结束"))?
+}
+
+#[cfg(test)]
+#[path = "../tests/active_turn.rs"]
+mod tests;
+
+/// 取消该会话正在执行的轮次。
 pub(super) async fn cancel_session(bridge: &DesktopBridge, p: AiCancelParams) -> DmcResult<Value> {
     validate_id(&p.session_id)?;
     let cancelled = if let Some(token) = bridge
@@ -266,14 +291,57 @@ pub(super) async fn cancel_session(bridge: &DesktopBridge, p: AiCancelParams) ->
     Ok(json!({ "session_id": p.session_id, "cancelled": cancelled }))
 }
 
-pub(super) async fn undo_turn(bridge: &DesktopBridge, mut p: AiUndoTurnParams) -> DmcResult<Value> {
-    let outcome = bridge.workbench.undo_turn(&mut p.turn_snapshot_ref).await?;
-    Ok(json!({
-        "outcome": outcome,
-        "turn_snapshot_ref": p.turn_snapshot_ref,
-    }))
+/// 从锁定的日记查找权威锚点并执行撤回。
+pub(super) async fn undo_turn(bridge: &DesktopBridge, p: AiUndoTurnParams) -> DmcResult<Value> {
+    validate_id(&p.turn_id)?;
+    validate_id(&p.instance_id)?;
+    let workbench = Arc::clone(&bridge.workbench);
+    tokio::spawn(async move {
+        let mut session = workbench.open_session(&p.scope, &p.session_id)?;
+        let (seq, mut anchor) = session
+            .events
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(seq, event)| match event {
+                DiaryEvent::TurnSnapshotRef(anchor)
+                    if anchor.turn_id == p.turn_id && anchor.instance_id == p.instance_id =>
+                {
+                    Some((seq, anchor.clone()))
+                }
+                _ => None,
+            })
+            .ok_or_else(|| DmcError::not_found("该会话中没有匹配的撤回记录。"))?;
+        if !is_local_turn(&session.events, seq) {
+            return Err(DmcError::conflict(
+                "分叉继承的历史记录须在原会话或快照历史中恢复。",
+            ));
+        }
+        let was_interrupted = anchor.interrupted_by_external_write;
+        let outcome = workbench.undo_turn(&mut anchor).await;
+        if anchor.interrupted_by_external_write && !was_interrupted {
+            session
+                .diary
+                .append(&DiaryEvent::TurnSnapshotRef(anchor.clone()))?;
+            session.diary.sync_data()?;
+        }
+        let outcome = outcome?;
+        workbench.publish_undo_anchor(&p.session_id, &anchor, false);
+        Ok(json!({
+            "outcome": outcome,
+            "turn_snapshot_ref": anchor,
+        }))
+    })
+    .await
+    .map_err(|_| DmcError::internal("会话撤回任务异常结束"))?
 }
 
+fn is_local_turn(events: &[DiaryEvent], seq: usize) -> bool {
+    !matches!(events.first(), Some(DiaryEvent::SessionMeta { forked_from: Some(fork), .. })
+        if seq as u64 <= fork.from_seq)
+}
+
+/// 重新评估副本差异的勾选状态。
 pub(super) async fn evaluate_diff(
     bridge: &DesktopBridge,
     p: AiEvaluateCloneDiffParams,

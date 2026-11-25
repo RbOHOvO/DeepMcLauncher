@@ -59,16 +59,27 @@ impl fmt::Debug for LaunchCommandSpec {
 
 /// 拼装完整 Minecraft JVM 启动命令行所需的全部上下文输入。
 pub struct LaunchBuildInput<'a> {
+    /// 启动目标的配置。
     pub instance: &'a InstanceConfig,
+    /// 游戏工作目录。
     pub game_dir: &'a Path,
+    /// 是否为隔离副本。
     pub is_clone: bool,
+    /// 待启动 Java 可执行路径。
     pub java_path: PathBuf,
+    /// 游戏资源共享池。
     pub pool: &'a SharedPool,
+    /// Minecraft 版本详情。
     pub version: &'a VersionJson,
+    /// 可选的加载器启动补丁。
     pub loader_patch: Option<&'a LoaderProfilePatch>,
+    /// 游戏启动所需账号凭据。
     pub auth: &'a LaunchAuthTokens,
+    /// 目标系统及架构。
     pub host: HostPlatform,
+    /// 用于自动内存分配的宿主机总内存。
     pub system_total_memory_mb: Option<u64>,
+    /// 覆盖版本设置的快速加入服务器。
     pub quick_play_override: Option<&'a str>,
 }
 
@@ -130,12 +141,7 @@ pub fn build_launch_command(input: &LaunchBuildInput<'_>) -> DmcResult<LaunchCom
 
     if let Some(patch) = input.loader_patch {
         for lib in &patch.libraries {
-            let resolved = if lib.path.is_absolute() {
-                lib.path.clone()
-            } else {
-                input.pool.libraries_dir().join(&lib.path)
-            };
-            push_cp(resolved);
+            push_cp(input.pool.loader_library_path(&lib.path)?);
         }
     }
     for lib in input.version.active_libraries(&rule_ctx) {
@@ -155,10 +161,10 @@ pub fn build_launch_command(input: &LaunchBuildInput<'_>) -> DmcResult<LaunchCom
             None => Some(maven_coord_to_rel_path(&lib.name)?),
         };
         if let Some(rel) = rel_opt {
-            push_cp(input.pool.library_path(&rel));
+            push_cp(input.pool.library_path(&rel)?);
         }
     }
-    push_cp(input.pool.client_jar_path(&input.version.id));
+    push_cp(input.pool.client_jar_path(&input.version.id)?);
     let classpath = cp_entries.join(cp_sep);
 
     // 2. 构建标准 Mojang `${...}` 模板变量表。

@@ -7,14 +7,17 @@ use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
 use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
-use sysinfo::{Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System};
+
+use crate::mc::launcher::process_identity::{observe_process, ProcessIdentity};
 
 use crate::error::{DmcError, DmcResult};
 use crate::types::{ActiveRunRecord, RunState};
 
 mod m2_tables;
+mod runs;
 mod schema;
 
+/// 回收区和中文索引的数据库记录。
 pub use m2_tables::*;
 
 /// 嵌入式 SQLite 状态库句柄（内部以互斥锁串行化单连接访问，启动时自动执行迁移与崩溃进程对账）。
@@ -89,7 +92,7 @@ impl AppDb {
             .optional()?)
     }
 
-    /// 记录子进程 `pid` 与内核出生时间（Unix 纳秒，`sysinfo` 秒级时间需先乘 `1_000_000_000`）并转入 `RUNNING`。
+    /// 记录子进程 `pid` 与内核出生时间（Unix 纳秒，保留系统亚秒精度）并转入 `RUNNING`。
     pub fn mark_run_running(
         &self,
         run_id: &str,
@@ -200,26 +203,9 @@ impl AppDb {
         self.reconcile(self.list_non_exited_runs()?)
     }
 
+    /// 批量采样指定运行记录并提交进程状态对账。
     pub(super) fn reconcile(&self, runs: Vec<ActiveRunRecord>) -> DmcResult<()> {
-        let pids: Vec<_> = runs
-            .iter()
-            .filter_map(|run| run.pid.map(Pid::from_u32))
-            .collect();
-        if pids.is_empty() {
-            return Ok(());
-        }
-        let mut system = System::new();
-        system.refresh_processes_specifics(
-            ProcessesToUpdate::Some(&pids),
-            true,
-            ProcessRefreshKind::new(),
-        );
-        self.reconcile_observations(runs, |pid| match system.process(Pid::from_u32(pid)) {
-            Some(p) if p.status() == ProcessStatus::Zombie => ProcessIdentity::Gone,
-            Some(p) if p.start_time() != 0 => ProcessIdentity::Started(p.start_time()),
-            None if confirmed_absent(pid) => ProcessIdentity::Gone,
-            _ => ProcessIdentity::Unknown,
-        })
+        self.reconcile_observations(runs, observe_process)
     }
 
     fn reconcile_observations(
@@ -236,7 +222,13 @@ impl AppDb {
             }
             let new_state = match observe(pid) {
                 ProcessIdentity::Gone => "EXITED",
-                ProcessIdentity::Started(sec) if sec != start_ns as u64 / 1_000_000_000 => "EXITED",
+                // 旧版只写入整秒。无法确认同一秒内是否复用 PID，继续保留实例锁。
+                ProcessIdentity::Started(ns) if ProcessIdentity::ambiguous_start(ns, start_ns) => {
+                    continue
+                }
+                ProcessIdentity::Started(ns) if !ProcessIdentity::matches_start(ns, start_ns) => {
+                    "EXITED"
+                }
                 ProcessIdentity::Started(_) if run.state == RunState::Starting => "RUNNING",
                 _ => continue,
             };
@@ -325,48 +317,6 @@ fn read_run(row: &Row<'_>) -> rusqlite::Result<ActiveRunRecord> {
         exit_code: row.get(9)?,
         stopped_by_user: row.get(10)?,
     })
-}
-
-enum ProcessIdentity {
-    Started(u64),
-    Gone,
-    Unknown,
-}
-
-#[cfg(unix)]
-fn confirmed_absent(pid: u32) -> bool {
-    const ESRCH: i32 = 3; // Linux and Darwin
-                          // sysinfo can omit an inaccessible process. Signal 0 checks existence
-                          // without sending a signal. Only ESRCH proves that the PID is gone.
-    let Ok(pid) = i32::try_from(pid) else {
-        return true;
-    };
-    unsafe extern "C" {
-        fn kill(pid: i32, sig: i32) -> i32;
-    }
-    // SAFETY: pid is positive, signal zero only probes the kernel PID table.
-    unsafe { kill(pid, 0) == -1 && std::io::Error::last_os_error().raw_os_error() == Some(ESRCH) }
-}
-
-#[cfg(windows)]
-fn confirmed_absent(pid: u32) -> bool {
-    use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, ERROR_INVALID_PARAMETER, HANDLE,
-    };
-    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> HANDLE;
-    }
-    // SAFETY: read-only access, no inherited handle. Close our handle exactly once.
-    unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if handle.is_null() {
-            return GetLastError() == ERROR_INVALID_PARAMETER;
-        }
-        CloseHandle(handle);
-    }
-    false
 }
 
 #[cfg(test)]

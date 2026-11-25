@@ -9,7 +9,7 @@ use crate::compaction::{
     build_compaction_plan, is_closed_tool_boundary, should_compact, LoopGuard, LoopStopReason,
     ToolFailure, KEEP_RECENT_USER_TURNS,
 };
-use crate::diary::DiaryEvent;
+use crate::diary::{DiaryEvent, ToolResultStatus};
 use crate::llm::{build_chat_request, ChatTurn};
 use crate::prompt::{resolve_reasoning_policy, HostSummary, Prompt, ResolvedReasoningPolicy};
 use crate::tools::{decode_tool_name, encode_tool_name, FrozenTools};
@@ -160,14 +160,13 @@ fn reasoning_policies_preserve_cross_turn_current_turn_or_no_reasoning() {
         assert_eq!(reasons(&messages.messages), expected);
         let n = messages.messages.len();
         assert_eq!(
-            messages.messages[n - 3]["tool_calls"][0]["function"]["name"],
+            messages.messages[n - 4]["tool_calls"][0]["function"]["name"],
             "instance__list"
         );
-        assert_eq!(messages.messages[n - 2]["tool_call_id"], "b");
-        assert_eq!(messages.messages[n - 1]["tool_call_id"], "c");
-        let last_tool: Value =
-            serde_json::from_str(messages.messages[n - 1]["content"].as_str().unwrap()).unwrap();
-        assert_eq!(last_tool["current_goal_progress"], "当前目标进度\n9/10");
+        assert_eq!(messages.messages[n - 3]["tool_call_id"], "b");
+        assert_eq!(messages.messages[n - 2]["tool_call_id"], "c");
+        assert_eq!(messages.messages[n - 1]["role"], "user");
+        assert_eq!(messages.messages[n - 1]["content"], "当前目标进度\n9/10");
         assert!(messages.messages[2..]
             .iter()
             .all(|msg| msg["role"] != "system"));
@@ -369,7 +368,6 @@ fn loop_guard_soft_stops_at_sixty_extends_thirty_and_stops_on_four_equal_failure
 
 #[test]
 fn reused_call_id_echoed_placeholders_no_double_user_and_mixed_batch_early_stop() {
-    use crate::diary::ToolResultStatus;
     use crate::llm_sse::StreamToolCall;
     use crate::runtime::{batch_failure, goal_progress};
 
@@ -440,7 +438,7 @@ fn reused_call_id_echoed_placeholders_no_double_user_and_mixed_batch_early_stop(
     assert_eq!(reasons(msgs).len(), 2);
     assert!(msgs[2..].iter().all(|m| m["role"] != "system"));
 
-    // R2-02 (Part 2): Redacted terminal reply followed by new UserInput MUST NOT emit consecutive user roles.
+    // 脱敏复位后只回放一次实际玩家输入，并独立追加当前目标。
     let reset_then_user = [
         user("t1", "第一轮问题"),
         reasoning("t1", "泄露 sk-real-secret-999", false),
@@ -456,15 +454,19 @@ fn reused_call_id_echoed_placeholders_no_double_user_and_mixed_batch_early_stop(
         )
         .unwrap();
     assert!(after_reset.reasoning_context_reset);
-    assert!(after_reset
-        .messages
-        .windows(2)
-        .all(|pair| !(pair[0]["role"] == "user" && pair[1]["role"] == "user")));
+    assert_eq!(
+        after_reset
+            .messages
+            .iter()
+            .filter(|m| m["content"] == "第二轮跟进")
+            .count(),
+        1
+    );
     assert_eq!(after_reset.messages.last().unwrap()["role"], "user");
-    assert!(after_reset.messages.last().unwrap()["content"]
-        .as_str()
-        .unwrap()
-        .contains("第二轮跟进\n\n当前目标进度\n进行中"));
+    assert_eq!(
+        after_reset.messages.last().unwrap()["content"],
+        "当前目标进度\n进行中"
+    );
 
     // B2-01: Mixed batch [goal.update(Ok), mod.install(Error)] still triggers 4-turn early stop.
     let mixed_calls = [
@@ -503,5 +505,158 @@ fn reused_call_id_echoed_placeholders_no_double_user_and_mixed_batch_early_stop(
             stop,
             (step == 4).then_some(LoopStopReason::NoProgressEarlyStop)
         );
+    }
+}
+
+#[test]
+fn goal_and_array_results_remain_an_exact_prefix_in_later_steps() {
+    let redactor = Redactor::with_home("");
+    let prompt = make_prompt(&redactor);
+    let mut goal_call = call("turn", "goal", 0);
+    if let DiaryEvent::ToolCall { tool_name, .. } = &mut goal_call {
+        *tool_name = "goal.update".into();
+    }
+    let mut goal_result = result("turn", "goal", 0);
+    let progress = json!({"goal": "检查模组", "progress": "1/2"});
+    if let DiaryEvent::ToolResult { content, .. } = &mut goal_result {
+        *content = progress.clone();
+    }
+    let mut events = vec![
+        user("turn", "检查模组"),
+        reply("turn", ""),
+        goal_call,
+        goal_result,
+    ];
+    let build = |events: &[DiaryEvent]| {
+        prompt
+            .messages(
+                events,
+                ResolvedReasoningPolicy::Omit,
+                Some(&progress.to_string()),
+                &redactor,
+            )
+            .unwrap()
+            .messages
+    };
+    let first = build(&events);
+    let mut list_call = call("turn", "list", 0);
+    if let DiaryEvent::ToolCall { tool_name, .. } = &mut list_call {
+        *tool_name = "mod.list".into();
+    }
+    let mut list_result = result("turn", "list", 0);
+    if let DiaryEvent::ToolResult { content, .. } = &mut list_result {
+        *content = json!([{"name":"demo"}]);
+    }
+    events.extend([reply("turn", ""), list_call, list_result]);
+    let second = build(&events);
+    assert_eq!(
+        serde_json::to_vec(&first).unwrap(),
+        serde_json::to_vec(&second[..first.len()]).unwrap()
+    );
+    assert_eq!(second.last().unwrap()["content"], r#"[{"name":"demo"}]"#);
+    events.extend([
+        reply("turn", ""),
+        call("turn", "other", 0),
+        result("turn", "other", 0),
+    ]);
+    let third = build(&events);
+    assert_eq!(
+        serde_json::to_vec(&second).unwrap(),
+        serde_json::to_vec(&third[..second.len()]).unwrap()
+    );
+}
+
+#[test]
+fn strict_reasoning_replay_summarizes_incompatible_tool_batches() {
+    let redactor = Redactor::with_home("");
+    let secret = "sensitive-replay-token";
+    redactor.register("test", secret);
+    let prompt = make_prompt(&redactor);
+    let mut old_result = result("old", "old_call", 0);
+    if let DiaryEvent::ToolResult { content, .. } = &mut old_result {
+        *content = json!({"found": format!("旧步骤发现 {secret}")});
+    }
+    let events = [
+        user("old", "旧问题"),
+        reply("old", "旧回答"),
+        call("old", "old_call", 0),
+        old_result,
+        user("current", "新问题"),
+        reasoning("current", "新模型思考", false),
+        reply("current", ""),
+        call("current", "current_call", 0),
+        result("current", "current_call", 0),
+    ];
+    let strict = prompt
+        .messages(
+            &events,
+            ResolvedReasoningPolicy::PreserveAcrossTurnsWithTools,
+            None,
+            &redactor,
+        )
+        .unwrap();
+    assert!(strict.reasoning_context_reset);
+    let tool_batches: Vec<_> = strict
+        .messages
+        .iter()
+        .filter(|m| m["tool_calls"].is_array())
+        .collect();
+    assert_eq!(tool_batches.len(), 1);
+    assert_eq!(tool_batches[0]["reasoning_content"], "新模型思考");
+    assert!(strict
+        .messages
+        .iter()
+        .any(|m| m["content"].as_str().is_some_and(|s| {
+            s.contains("此前工具批次摘要") && s.contains("旧步骤发现") && s.contains("<REDACTED:")
+        })));
+    assert!(!serde_json::to_string(&strict.messages)
+        .unwrap()
+        .contains(secret));
+}
+
+#[test]
+fn repeated_failure_with_noop_mod_toggle_hits_early_stop() {
+    use crate::compaction::{LoopGuard, LoopStopReason};
+    use crate::llm_sse::StreamToolCall;
+    use crate::runtime::batch_failure;
+
+    let calls = [
+        StreamToolCall {
+            index: 0,
+            id: "failed".into(),
+            name: "mod__install".into(),
+            arguments: json!({"project_id":"bad"}),
+        },
+        StreamToolCall {
+            index: 1,
+            id: "noop".into(),
+            name: "mod__toggle".into(),
+            arguments: json!({"rel_path":"mods/demo.jar","enabled":true}),
+        },
+    ];
+    let mut failed = result("turn", "failed", 0);
+    if let DiaryEvent::ToolResult {
+        status, content, ..
+    } = &mut failed
+    {
+        *status = ToolResultStatus::Error;
+        *content = json!({"error":{"code":"NOT_FOUND"}});
+    }
+    for noop_content in [
+        json!({"changed":false}),
+        json!({"mutation_rev":8,"changed_paths":[]}),
+    ] {
+        let mut noop = result("turn", "noop", 1);
+        if let DiaryEvent::ToolResult { content, .. } = &mut noop {
+            *content = noop_content;
+        }
+        let results = [failed.clone(), noop];
+        let mut guard = LoopGuard::default();
+        for i in 1..=4 {
+            assert_eq!(
+                guard.record_tool_turn(batch_failure(&calls, &results).unwrap()),
+                (i == 4).then_some(LoopStopReason::NoProgressEarlyStop)
+            );
+        }
     }
 }

@@ -14,6 +14,7 @@ use crate::diary::{
     now, redact_value, DiaryEvent, FeedbackDecision, SessionDiary, ToolResultStatus,
 };
 
+/// 记录并等待经脱敏的反馈请求，再追加实际决议。
 pub(crate) async fn request(
     core: &AppCore,
     diary: &Mutex<&mut SessionDiary>,
@@ -55,6 +56,7 @@ pub(crate) async fn request(
     }
 }
 
+/// 追加卡片的真实结账事件。
 pub(crate) fn resolved(
     diary: &mut SessionDiary,
     request: &FeedbackRequest,
@@ -70,6 +72,7 @@ pub(crate) fn resolved(
     Ok(())
 }
 
+/// 生成会话与轮次专属的卡片请求。
 pub(crate) fn make_request(session_id: &str, turn_id: &str, card: AiCard) -> FeedbackRequest {
     FeedbackRequest {
         request_id: format!("feedback_{}", Ulid::new()),
@@ -79,6 +82,7 @@ pub(crate) fn make_request(session_id: &str, turn_id: &str, card: AiCard) -> Fee
     }
 }
 
+/// 提取应暂停批次的交互错误决议。
 pub(crate) fn decision_for_error(code: ErrorCode) -> Option<FeedbackDecision> {
     match code {
         ErrorCode::Cancelled => Some(FeedbackDecision::Cancelled),
@@ -88,6 +92,7 @@ pub(crate) fn decision_for_error(code: ErrorCode) -> Option<FeedbackDecision> {
     }
 }
 
+/// 记录没有单独卡片的批次停止决定。
 pub(crate) fn record_batch_stop(
     diary: &mut SessionDiary,
     turn_id: &str,
@@ -111,6 +116,7 @@ pub(crate) fn record_batch_stop(
     Ok(())
 }
 
+/// 广播保留兼容的日记事件。
 pub(super) fn push_result(core: &AppCore, session_id: &str, event: &DiaryEvent) {
     push_event(
         core,
@@ -119,6 +125,57 @@ pub(super) fn push_result(core: &AppCore, session_id: &str, event: &DiaryEvent) 
     );
 }
 
+/// 向统一频道发布已登记的工具调用或结果。
+pub(super) fn push_stream_event(
+    core: &AppCore,
+    session_id: &str,
+    event: &DiaryEvent,
+    tool_name: &str,
+) {
+    use crate::{AiStreamDelta, AiStreamDeltaEvent};
+
+    // 供应商生成的调用标识可以包含任意文本。
+    let safe_call_id = |id: &str| {
+        core.redactor()
+            .redact_for_exit(RedactionExit::ToolResult, id)
+    };
+    let (turn_id, delta) = match event {
+        DiaryEvent::ToolCall {
+            turn_id,
+            call_id,
+            call_index,
+            ..
+        } => (
+            turn_id,
+            AiStreamDelta::ToolCall {
+                call_id: safe_call_id(call_id),
+                call_index: *call_index,
+                tool_name: tool_name.to_owned(),
+            },
+        ),
+        DiaryEvent::ToolResult {
+            turn_id,
+            call_id,
+            call_index,
+            status,
+            artifact_id,
+            ..
+        } => (
+            turn_id,
+            AiStreamDelta::ToolResult {
+                tool_name: tool_name.to_owned(),
+                call_id: safe_call_id(call_id),
+                call_index: *call_index,
+                status: *status,
+                artifact_id: artifact_id.clone(),
+            },
+        ),
+        _ => return,
+    };
+    AiStreamDeltaEvent::new(session_id, turn_id, delta).publish(core);
+}
+
+/// 通知订阅者一个工具任务已结束。
 pub(super) fn push_settled(core: &AppCore, session_id: &str, turn_id: &str, call_index: usize) {
     push_event(
         core,
@@ -135,6 +192,7 @@ fn push_event(core: &AppCore, topic: &str, mut payload: Value) {
     }
 }
 
+/// 将未批准的反馈转换为终止执行的错误。
 pub(super) fn require_approval(decision: FeedbackDecision) -> DmcResult<()> {
     if decision == FeedbackDecision::Approved {
         Ok(())
@@ -143,6 +201,7 @@ pub(super) fn require_approval(decision: FeedbackDecision) -> DmcResult<()> {
     }
 }
 
+/// 生成写入尚未执行时的结构化停止错误。
 pub(super) fn stopped_error(decision: FeedbackDecision) -> DmcError {
     match decision {
         FeedbackDecision::Denied => DmcError::approval_denied("玩家拒绝本批次操作"),
@@ -153,6 +212,7 @@ pub(super) fn stopped_error(decision: FeedbackDecision) -> DmcError {
     }
 }
 
+/// 将核心错误码映射为日记结账状态。
 pub(super) fn error_status(code: ErrorCode) -> ToolResultStatus {
     match code {
         ErrorCode::Cancelled => ToolResultStatus::Cancelled,

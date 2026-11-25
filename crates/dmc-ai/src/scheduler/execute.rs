@@ -5,7 +5,7 @@ use std::path::Path;
 
 use dmc_core::mc::clones::CloneApplyRequest;
 use dmc_core::security::{resolve_in_sandbox, RedactionExit};
-use dmc_core::{CallRequest, DmcError, DmcResult, SandboxAccessMode};
+use dmc_core::{CallRequest, DmcError, DmcResult, ErrorCode, SandboxAccessMode};
 use serde::Serialize;
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
@@ -15,15 +15,17 @@ use super::{
     params::Target,
     BatchContext, ToolBatchScheduler,
 };
-use crate::undo::actual_fingerprint;
 
 /// 工具成功结果及其可选正式实例提交凭据。
 pub(crate) struct Executed {
+    /// 可作为结账内容的序列化输出。
     pub(super) value: Value,
+    /// 此次已提交的正式实例写入。
     pub(crate) mutation: Option<Receipt>,
 }
 
 impl Executed {
+    /// 将工具的返回值转换为结构化结账结果。
     pub(super) fn new(value: impl Serialize, mutation: Option<Receipt>) -> DmcResult<Self> {
         Ok(Self {
             value: serde_json::to_value(value)?,
@@ -40,7 +42,7 @@ impl ToolBatchScheduler {
         name: &str,
         args: &Value,
         target: Target,
-        selection: Option<Vec<String>>,
+        apply_request: Option<CloneApplyRequest>,
     ) -> DmcResult<Executed> {
         let core = &self.core;
         let instance = target.instance.as_deref().unwrap_or_default();
@@ -55,18 +57,28 @@ impl ToolBatchScheduler {
                     "base_mutation_rev": meta.base_mutation_rev})
             }
             "instance.apply_clone" => {
-                let root = core.instance_dir(instance)?;
-                let mut before = BTreeMap::new();
-                for path in selection.iter().flatten() {
-                    before.insert(path.clone(), actual_fingerprint(&root, path)?);
+                let request =
+                    apply_request.ok_or_else(|| DmcError::internal("缺少已确认的副本差异"))?;
+                if request.expected_source_instance_id.as_deref() != Some(instance)
+                    || request.expected_all_diff_paths.is_none()
+                {
+                    return Err(DmcError::conflict("副本来源或差异范围与已确认的卡片不符。"));
                 }
-                let change = core
-                    .apply_instance_clone(CloneApplyRequest {
-                        clone_id: clone.unwrap_or_default().to_owned(),
-                        selected_paths: selection,
-                        force_overwrite_conflicts: false,
-                    })
-                    .await?;
+                let mut before: BTreeMap<_, _> = request
+                    .expected_entries
+                    .iter()
+                    .flatten()
+                    .map(|(path, entry)| (path.clone(), entry.formal_sha256.clone()))
+                    .collect();
+                let change = core.apply_instance_clone(request).await.map_err(|error| {
+                    if error.code == ErrorCode::Conflict {
+                        DmcError::conflict(
+                            "副本差异或试跑验证状态已变更，请重新确认更新后的差异卡。",
+                        )
+                    } else {
+                        error
+                    }
+                })?;
                 before.retain(|path, _| change.target_fingerprints.contains_key(path));
                 let receipt = Receipt::from_apply(instance, &change).with_before(before);
                 return Executed::new(&change, Some(receipt));
@@ -222,27 +234,28 @@ impl ToolBatchScheduler {
             };
             return Executed::new(result, None);
         }
-        let root = self.core.instance_dir(instance)?;
-        let source = actual_fingerprint(&root, rel)?;
-        let mut before = BTreeMap::from([(rel.to_owned(), source.clone())]);
-        let mut expected = BTreeMap::from([(rel.to_owned(), None)]);
         let result = if toggle {
-            let dest = if enable && rel.to_ascii_lowercase().ends_with(".disabled") {
-                rel[..rel.len() - ".disabled".len()].to_owned()
-            } else {
-                format!("{rel}.disabled")
-            };
-            before.insert(dest.clone(), actual_fingerprint(&root, &dest)?);
-            expected.insert(dest, source.clone());
             self.core
                 .toggle_instance_mod(instance, file, enable)
                 .await?
         } else {
             self.core.remove_instance_mod(instance, file, false).await?
         };
+        let source = result.before_fingerprints.get(rel).cloned().flatten();
+        let expected = result
+            .changed_paths
+            .iter()
+            .map(|path| {
+                (
+                    path.clone(),
+                    if path == rel { None } else { source.clone() },
+                )
+            })
+            .collect();
+        let unverifiable =
+            source.is_none() || result.before_fingerprints.len() != result.changed_paths.len();
         let receipt = Receipt::from_mod(instance, &result, expected).map(|receipt| {
-            let receipt = receipt.with_before(before);
-            if toggle && source.is_none() {
+            if unverifiable {
                 receipt.interrupted()
             } else {
                 receipt
@@ -252,10 +265,12 @@ impl ToolBatchScheduler {
     }
 }
 
+/// 读取可选的字符串参数。
 pub(super) fn text<'a>(args: &'a Value, key: &str) -> &'a str {
     args[key].as_str().unwrap_or_default()
 }
 
+/// 读取可选的无符号数值参数。
 pub(super) fn number(args: &Value, key: &str, default: usize) -> usize {
     args[key]
         .as_u64()
@@ -263,6 +278,7 @@ pub(super) fn number(args: &Value, key: &str, default: usize) -> usize {
         .unwrap_or(default)
 }
 
+/// 对风险摘要执行工具出口脱敏。
 pub(super) fn safe_target(core: &dmc_core::AppCore, target: &str) -> String {
     core.redactor()
         .redact_for_exit(RedactionExit::ToolResult, target)

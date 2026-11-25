@@ -4,6 +4,7 @@
 //! - `VaultAuthCredentialStore`：在单次文件锁与单次 AEAD 加解密事务中批量读写整组账号令牌；
 //! - `DbRunLifecycleHook`：通过 Tokio 阻塞池将游戏进程状态同步落库 `active_runs`。
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -13,13 +14,12 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 use uuid::Uuid;
 
-use super::AppCore;
 use crate::auth::{normalize_cred_key, AuthCredentialStore, AuthCredentials};
 use crate::error::{DmcError, DmcResult};
 use crate::mc::{clones, query_proc_start_time_ns, RunLifecycleHook};
 use crate::security::{CredentialVault, Redactor, VaultOp};
 use crate::storage::AppDb;
-use crate::types::{ActiveRunRecord, AppConfig, RedactedSecret};
+use crate::types::{ActiveRunRecord, RedactedSecret};
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -69,36 +69,46 @@ impl VaultAuthCredentialStore {
         Ok(())
     }
 
-    /// 在单次原子批次中彻底移除 `key` 关联的全部元数据与令牌条目。
-    pub async fn remove(&self, key: &str) -> DmcResult<()> {
+    fn keys(key: &str) -> [String; 4] {
+        ["meta", "access_token", "refresh_token", "client_token"]
+            .map(|suffix| Self::subkey(key, suffix))
+    }
+
+    /// 在账号锁内备份实际保存的条目，保留旧版或不完整凭据的原始值。
+    pub(super) async fn snapshot(&self, key: &str) -> DmcResult<BTreeMap<String, RedactedSecret>> {
         Self::validate_lookup_key(key)?;
-        let ops: Vec<VaultOp> = ["meta", "access_token", "refresh_token", "client_token"]
+        self.vault.get_many_async(Self::keys(key).to_vec()).await
+    }
+
+    /// 在同一批次还原备份条目，并清除事务新增的子键。
+    pub(super) async fn restore(
+        &self,
+        key: &str,
+        mut previous: BTreeMap<String, RedactedSecret>,
+    ) -> DmcResult<()> {
+        Self::validate_lookup_key(key)?;
+        let ops = Self::keys(key)
             .into_iter()
-            .map(|suffix| VaultOp::remove(Self::subkey(key, suffix)))
+            .map(|id| match previous.remove(&id) {
+                Some(secret) => VaultOp::set(id, secret),
+                None => VaultOp::remove(id),
+            })
             .collect();
         self.vault.update_batch_async(ops).await?;
         Ok(())
+    }
+
+    /// 在单次原子批次中彻底移除 `key` 关联的全部元数据与令牌条目。
+    pub async fn remove(&self, key: &str) -> DmcResult<()> {
+        self.restore(key, BTreeMap::new()).await
     }
 }
 
 #[async_trait]
 impl AuthCredentialStore for VaultAuthCredentialStore {
     async fn load(&self, key: &str) -> DmcResult<Option<AuthCredentials>> {
-        Self::validate_lookup_key(key)?;
-        let meta_key = Self::subkey(key, "meta");
-        let access_key = Self::subkey(key, "access_token");
-        let refresh_key = Self::subkey(key, "refresh_token");
-        let client_key = Self::subkey(key, "client_token");
-
-        let mut bundle = self
-            .vault
-            .get_many_async(vec![
-                meta_key.clone(),
-                access_key.clone(),
-                refresh_key.clone(),
-                client_key.clone(),
-            ])
-            .await?;
+        let [meta_key, access_key, refresh_key, client_key] = Self::keys(key);
+        let mut bundle = self.snapshot(key).await?;
 
         let Some(meta_raw) = bundle.remove(&meta_key) else {
             return Ok(None);
@@ -320,12 +330,11 @@ impl RunLifecycleHook for DbRunLifecycleHook {
 
         // 仅托管 M3 隔离副本在正常退出（exit_code == 0）或受控停机（mc.stop）时自动触发验真。
         if let (Some(data_root), Some(run)) = (&self.data_root, exited_run) {
-            if run.is_clone && (run.exit_code == Some(0) || run.stopped_by_user) {
-                if let Some(clone_id) = run
-                    .clone_id
-                    .as_deref()
-                    .filter(|cid| clones::has_managed_clone_meta(data_root, cid))
-                {
+            if run.is_clone
+                && run.pid.is_some()
+                && (run.exit_code == Some(0) || run.stopped_by_user)
+            {
+                if let Some(clone_id) = run.clone_id.as_deref() {
                     if let Err(err) =
                         clones::mark_trial_verified(data_root, clone_id, &run.run_id, &self.db)
                             .await
@@ -341,18 +350,5 @@ impl RunLifecycleHook for DbRunLifecycleHook {
             }
         }
         Ok(())
-    }
-}
-
-impl AppCore {
-    /// 在 `config_commit_lock` 串行提交锁内对最新全局配置做原子增量合并，返回提交后的配置快照。
-    ///
-    /// 供锁外完成 L2/L3 审批后的 `config.update` 与 `auth.set_default` 使用，彻底避免旧快照覆写并发变更。
-    pub async fn mutate_config(
-        &self,
-        mutate: impl FnOnce(&mut AppConfig) -> DmcResult<()>,
-    ) -> DmcResult<AppConfig> {
-        self.commit_config_mutation(mutate, None).await?;
-        Ok(self.config_snapshot().await)
     }
 }

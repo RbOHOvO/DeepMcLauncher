@@ -1,5 +1,6 @@
 //! 工具批次安检、目标读写屏障、真实结账与脱敏产物外置。
 
+mod authorization;
 mod barrier;
 mod execute;
 /// 反馈卡片登记、结账及界面事件。
@@ -14,13 +15,13 @@ use std::{collections::BTreeSet, sync::Arc};
 use dmc_core::commands::{CommandDispatcher, DispatchChannel, L3ApprovalHandler};
 use dmc_core::security::RedactionExit;
 use dmc_core::storage::{validate_id, ARTIFACT_EXTERNALIZE_THRESHOLD_BYTES};
-use dmc_core::{AppCore, DmcError, DmcResult, RiskLevel};
+use dmc_core::{AppCore, DmcError, DmcResult};
 use futures_util::future::{join_all, FutureExt};
 use serde_json::json;
 use tokio::sync::{oneshot, Mutex};
 use tokio_util::sync::CancellationToken;
 
-use crate::cards::{AiCard, ApprovalCard, AutoDenyFeedbackChannel, CloneDiffCard, FeedbackChannel};
+use crate::cards::{AutoDenyFeedbackChannel, FeedbackChannel};
 use crate::diary::{
     now, redact_value, DiaryEvent, FeedbackDecision, SessionDiary, ToolResultStatus,
 };
@@ -65,6 +66,8 @@ pub struct ToolBatchOutcome {
     pub results: Vec<DiaryEvent>,
     /// 本批首个拒绝、超时或取消。
     pub stopped: Option<FeedbackDecision>,
+    /// 是否有正式实例写入推进了修订号。
+    pub(crate) advanced_revision: bool,
 }
 
 /// 判断该调用是否属于产生实质状态推进的写操作（供 `LoopGuard` 区分只读/进度调用与真实进展）。
@@ -117,6 +120,19 @@ impl ToolBatchScheduler {
         undo: &mut TurnUndoTracker,
         cancel: CancellationToken,
     ) -> DmcResult<ToolBatchOutcome> {
+        self.run_workflow_batch(batch, diary, undo, cancel, None)
+            .await
+    }
+
+    /// 执行带有可信崩溃排错上下文的工具批次。
+    pub(crate) async fn run_workflow_batch(
+        &self,
+        batch: ToolBatch<'_>,
+        diary: &mut SessionDiary,
+        undo: &mut TurnUndoTracker,
+        cancel: CancellationToken,
+        repair: Option<&CrashRepair>,
+    ) -> DmcResult<ToolBatchOutcome> {
         validate_id(batch.session_id)?;
         if diary.path().file_stem().and_then(|stem| stem.to_str()) != Some(batch.session_id) {
             return Err(DmcError::sandbox_violation("工具批次与已打开的会话不匹配"));
@@ -136,18 +152,32 @@ impl ToolBatchScheduler {
             diary: Mutex::new(diary),
             cancel: cancel.child_token(),
             stop: Mutex::new(None),
+            repair,
         };
+        let stream_names: Vec<_> = batch
+            .calls
+            .iter()
+            .map(|call| {
+                if self.tools.parameters(&call.name).is_some() {
+                    params::command(call)
+                } else {
+                    "<unknown_tool>".to_owned()
+                }
+            })
+            .collect();
         {
             let mut diary = turn.diary.lock().await;
-            for call in batch.calls {
-                diary.append(&DiaryEvent::ToolCall {
+            for (call, stream_name) in batch.calls.iter().zip(&stream_names) {
+                let event = DiaryEvent::ToolCall {
                     turn_id: turn.turn.to_owned(),
                     call_id: call.id.clone(),
                     call_index: call.index,
                     tool_name: params::command(call),
                     arguments: call.arguments.clone(),
                     created_at: now(),
-                })?;
+                };
+                diary.append(&event)?;
+                feedback::push_stream_event(&self.core, turn.session, &event, stream_name);
             }
         }
         let queued: Vec<_> = batch
@@ -199,13 +229,16 @@ impl ToolBatchScheduler {
         }
         let mut results = Vec::with_capacity(finished.len());
         let mut changed = BTreeSet::new();
-        for (result, mutation) in finished {
+        let mut advanced_revision = false;
+        for ((result, mutation), stream_name) in finished.into_iter().zip(&stream_names) {
             if let Some(mutation) = mutation {
                 changed.insert(mutation.instance_id.clone());
-                mutation.record(undo);
+                advanced_revision |= mutation.advanced_revision();
+                mutation.record(&self.core, undo).await;
             }
             diary.append(&result)?;
             feedback::push_result(&self.core, turn.session, &result);
+            feedback::push_stream_event(&self.core, turn.session, &result, stream_name);
             results.push(result);
         }
         for id in changed {
@@ -213,9 +246,22 @@ impl ToolBatchScheduler {
                 let event = DiaryEvent::TurnSnapshotRef(anchor.clone());
                 diary.append(&event)?;
                 feedback::push_result(&self.core, turn.session, &event);
+                let can_undo = crate::undo::evaluate_can_undo(&self.core, anchor)
+                    .await
+                    .unwrap_or(false);
+                crate::stream_events::publish_undo_anchor(
+                    &self.core,
+                    turn.session,
+                    anchor,
+                    can_undo,
+                );
             }
         }
-        Ok(ToolBatchOutcome { results, stopped })
+        Ok(ToolBatchOutcome {
+            results,
+            stopped,
+            advanced_revision,
+        })
     }
 
     async fn run_call(
@@ -308,82 +354,6 @@ impl ToolBatchScheduler {
             mutation,
         )
     }
-
-    async fn authorize_and_execute(
-        &self,
-        turn: &BatchContext<'_>,
-        call: &StreamToolCall,
-        name: &str,
-        target: DmcResult<params::Target>,
-    ) -> DmcResult<execute::Executed> {
-        let target = target?;
-        let args = &call.arguments;
-        let risk = params::risk(&self.core, name, args, &target)?;
-        let mut selection = None;
-        if name == "instance.apply_clone" {
-            let id = target.clone.as_deref().unwrap_or_default();
-            let report = self.core.diff_instance_clone(id).await?;
-            let mut card = CloneDiffCard::new(report.clone());
-            let proposed = args
-                .get("selected_items")
-                .cloned()
-                .map(serde_json::from_value::<Vec<String>>)
-                .transpose()?;
-            card.selection = card.evaluate_selection(proposed.as_deref());
-            let reply = self.ask(turn, AiCard::CloneDiff(card)).await?;
-            feedback::require_approval(reply.decision)?;
-            if self.core.diff_instance_clone(id).await? != report {
-                return Err(DmcError::instance_busy("副本差异已变更，请重新确认"));
-            }
-            let requested = reply.selected_items.or(proposed);
-            let evaluated =
-                dmc_core::mc::clones::evaluate_partial_selection(&report, requested.as_deref());
-            if requested.as_ref().is_some_and(|paths| {
-                paths
-                    .iter()
-                    .any(|path| !evaluated.selected_paths.contains(path))
-            }) {
-                return Err(DmcError::invalid_params("勾选路径必须属于已确认的副本差异"));
-            }
-            selection = Some(evaluated.selected_paths);
-        } else if risk == RiskLevel::Confirm {
-            let reply = self
-                .ask(
-                    turn,
-                    AiCard::Approval(ApprovalCard {
-                        tool_name: name.to_owned(),
-                        target_summary: args["rel_path"].as_str().unwrap_or_default().to_owned(),
-                        risk_summary: "修改目标文件".to_owned(),
-                    }),
-                )
-                .await?;
-            feedback::require_approval(reply.decision)?;
-        } else if risk == RiskLevel::Critical {
-            // 目前冻结工具只允许 L3 启动审批。正式存档与宿主路径不开放给模型。
-            return Err(DmcError::sandbox_violation(
-                "工具不能修改正式存档或宿主路径",
-            ));
-        }
-        if turn.cancel.is_cancelled() {
-            return Err(DmcError::cancelled("工具尚未开始执行"));
-        }
-        self.execute(turn, name, args, target, selection).await
-    }
-
-    async fn ask(
-        &self,
-        turn: &BatchContext<'_>,
-        card: AiCard,
-    ) -> DmcResult<crate::cards::FeedbackReply> {
-        feedback::request(
-            &self.core,
-            &turn.diary,
-            self.feedback.as_ref(),
-            feedback::make_request(turn.session, turn.turn, card),
-            &turn.cancel,
-        )
-        .await
-    }
 }
 
 struct BatchContext<'a> {
@@ -392,4 +362,13 @@ struct BatchContext<'a> {
     diary: Mutex<&'a mut SessionDiary>,
     cancel: CancellationToken,
     stop: Mutex<Option<FeedbackDecision>>,
+    repair: Option<&'a CrashRepair>,
+}
+
+/// 由附带运行及当前轮次创建的副本确定排错启动范围。
+pub(crate) struct CrashRepair {
+    /// 已核实的源实例。
+    pub(crate) instance_id: Option<String>,
+    /// 关联到本次排错的副本。
+    pub(crate) clone_ids: BTreeSet<String>,
 }

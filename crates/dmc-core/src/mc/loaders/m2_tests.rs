@@ -59,7 +59,7 @@ fn forge_standard_profile_maps_coordinates_and_download_metadata() {
         "libraries":[
             {"name":"net.minecraftforge:forge:1.20.1-47.0.10:universal","sha1":"abc","size":9},
             {"name":"x.y:extra:1.0","downloads":{"artifact":{"url":"https://example.test/extra.jar","size":12}}}
-        ]}"#, FORGE_MAVEN_BASE_URL).unwrap();
+        ]}"#).unwrap();
     assert_eq!(patch.loader, LoaderKind::Forge);
     assert_eq!(
         patch.extra_jvm_args,
@@ -95,12 +95,7 @@ fn forge_legacy_profile_unwraps_version_info_and_filters_inherited_args() {
     jar.write_all(json).unwrap();
     let file = jar.finish().unwrap().into_inner();
     let profile = forge::read_installer_profile(&file).unwrap();
-    let patch = forge::parse_profile(
-        &request("1.12.2", "14.23.5.2859"),
-        &profile,
-        FORGE_MAVEN_BASE_URL,
-    )
-    .unwrap();
+    let patch = forge::parse_profile(&request("1.12.2", "14.23.5.2859"), &profile).unwrap();
     assert_eq!(patch.main_class, "net.minecraft.launchwrapper.Launch");
     assert_eq!(
         patch.extra_game_args,
@@ -173,7 +168,7 @@ fn malformed_library_errors_do_not_echo_credentials() {
         r#"{"mainClass":"Main","libraries":[{"name":"g:l:1","url":"https://user:opaque-secret@example.test"}]}"#,
     ] {
         for err in [
-            forge::parse_profile(&req, json.as_bytes(), FORGE_MAVEN_BASE_URL).unwrap_err(),
+            forge::parse_profile(&req, json.as_bytes()).unwrap_err(),
             quilt::parse_profile(&req, json).unwrap_err(),
         ] {
             assert_eq!(err.code, ErrorCode::InvalidParams);
@@ -287,4 +282,19 @@ async fn forge_install_profile_falls_back_to_mc_suffixed_maven_directory() {
         .unwrap();
     assert_eq!(patch.main_class, "net.minecraft.launchwrapper.Launch");
     server.await.unwrap();
+}
+
+#[test]
+fn forge_mirrored_profile_emits_official_maven_urls() {
+    let req = request("1.20.1", "47.0.10");
+    let json = br#"{"mainClass":"Test","libraries":[
+        {"name":"net.minecraftforge:forge:1.20.1-47.0.10:universal"},
+        {"name":"net.minecraftforge:forge:1.20.1-47.0.10:universal",
+          "downloads":{"artifact":{"url":"https://bmclapi2.bangbang93.com/maven/forge.jar"}}}
+    ]}"#;
+    let profile = forge::parse_profile(&req, json).unwrap();
+    let expected = format!("{FORGE_MAVEN_BASE_URL}/net/minecraftforge/forge/1.20.1-47.0.10/forge-1.20.1-47.0.10-universal.jar");
+    for lib in profile.libraries {
+        assert_eq!(lib.url.as_deref(), Some(expected.as_str()));
+    }
 }

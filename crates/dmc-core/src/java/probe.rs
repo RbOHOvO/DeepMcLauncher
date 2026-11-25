@@ -14,6 +14,7 @@ use crate::java::archive::collect_java_binaries_under;
 use crate::java::matcher::compare_java_version_strings;
 use crate::types::{JavaRuntimeInfo, TargetArch};
 
+/// 兼容运行时探测模块的宿主平台入口。
 pub use super::platform::{
     detect_rosetta_status, HostOs, HostPlatform, RosettaStatus, ROSETTA_INSTALL_CMD,
 };
@@ -40,9 +41,13 @@ const HOMEBREW_JAVA_KEYWORDS: &[&str] = &[
 /// 从 `java -version` / `-XshowSettings:properties` 解析出的主版本、完整版本、64 位架构与发行商。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedJavaVersion {
+    /// 解析得到的 Java 主版本。
     pub major_version: u32,
+    /// 完整的 Java 版本字符串。
     pub full_version: String,
+    /// 探测到的 JVM 架构。
     pub arch: Option<TargetArch>,
+    /// Java 运行时厂商。
     pub vendor: String,
 }
 
@@ -216,16 +221,13 @@ pub async fn probe_java_binary(
             java_path.display()
         )));
     }
-
     let mut cmd = Command::new(java_path);
-    // `.kill_on_drop(true)` 保证 5 秒超时丢弃 Future 时自动杀掉卡死的探测子进程。
     cmd.args(["-XshowSettings:properties", "-version"])
         .stdin(Stdio::null())
         .kill_on_drop(true);
 
     #[cfg(windows)]
     {
-        // 禁止在 GUI 桌面端后台扫描时闪现黑色控制台窗口。
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
@@ -244,7 +246,9 @@ pub async fn probe_java_binary(
                 java_path.display()
             ))
         })?;
-
+    if !output.status.success() {
+        return Err(DmcError::invalid_params("Java 版本探测进程未成功退出。"));
+    }
     let mut combined = String::from_utf8_lossy(&output.stderr).into_owned();
     if !output.stdout.is_empty() {
         combined.push('\n');

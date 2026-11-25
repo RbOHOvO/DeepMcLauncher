@@ -191,9 +191,19 @@ fn resolves_mojang_catalog_and_builds_adoptium_urls() {
 
     let (comp, entry) = catalog
         .resolve_entry(HostOs::MacOs, TargetArch::Arm64, None, 25)
+        .unwrap()
         .expect("resolve java 25 by version");
     assert_eq!(comp, "java-runtime-epsilon");
     assert_eq!(entry.manifest.url, "https://example.test/epsilon.json");
+    let error = catalog
+        .resolve_entry(
+            HostOs::MacOs,
+            TargetArch::Arm64,
+            Some("java-runtime-delta"),
+            25,
+        )
+        .unwrap_err();
+    assert_eq!(error.code, crate::ErrorCode::InvalidParams);
 
     let url = adoptium_binary_url(25, HostOs::MacOs, TargetArch::Arm64);
     assert!(url.contains("/25/ga/mac/aarch64/jre/hotspot/normal/eclipse"));

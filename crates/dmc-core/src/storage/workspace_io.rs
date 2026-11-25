@@ -8,7 +8,8 @@ use std::rc::Rc;
 use crate::error::{DmcError, DmcResult, ErrorCode};
 use crate::security::resolve_in_sandbox;
 use crate::storage::api_endpoint::{digest_stream, replace_stream};
-use crate::storage::metadata_dir::MetadataDir;
+use crate::storage::dir_handle::BoundDir;
+use crate::storage::metadata_dir::{BoundEntry, MetadataDir};
 use crate::storage::paths::is_link;
 use crate::types::SandboxAccessMode::{self, PlayerContent};
 
@@ -168,6 +169,75 @@ pub(in crate::storage) fn scan_files(
             }
         } else if meta.is_file() {
             files.push(rel);
+        }
+    }
+    files.sort_unstable();
+    Ok(files)
+}
+
+/// 通过已绑定实例根句柄逐段打开相对路径普通文件，绝不按路径字符串重新打开根目录。
+pub(in crate::storage) fn open_target_bound(
+    bound: &BoundDir,
+    rel: &str,
+) -> DmcResult<Option<(File, u64)>> {
+    if rel.is_empty()
+        || rel.contains('\\')
+        || rel.split('/').any(|seg| matches!(seg, "" | "." | ".."))
+    {
+        return Err(DmcError::sandbox_violation(
+            "Invalid snapshot relative path",
+        ));
+    }
+    match bound.target(Path::new(rel), false) {
+        Err(err) if err.code == ErrorCode::NotFound => Ok(None),
+        result => result?.open(),
+    }
+}
+
+/// 全程从已绑定实例根句柄遍历真实子目录与单文件，跳过软链且不按路径重新打开根目录。
+pub(in crate::storage) fn scan_files_bound(
+    bound: &BoundDir,
+    dirs: &[&str],
+    singles: &[&str],
+) -> DmcResult<Vec<String>> {
+    let root = bound.metadata_dir();
+    let mut files = Vec::new();
+    for single in singles {
+        let mut parts = single.split('/').peekable();
+        let mut current: Option<MetadataDir> = None;
+        let mut exists = false;
+        while let Some(part) = parts.next() {
+            let parent = current.as_ref().unwrap_or(root);
+            if parts.peek().is_none() {
+                exists = matches!(parent.open_entry(part)?, BoundEntry::File);
+            } else {
+                match parent.open_entry(part)? {
+                    BoundEntry::Dir(dir) => current = Some(dir),
+                    BoundEntry::Missing | BoundEntry::Skipped | BoundEntry::File => break,
+                }
+            }
+        }
+        if exists {
+            files.push((*single).to_owned());
+        }
+    }
+    let mut stack: Vec<(String, MetadataDir)> = Vec::new();
+    for dir_name in dirs {
+        if let BoundEntry::Dir(dir) = root.open_entry(dir_name)? {
+            stack.push(((*dir_name).to_owned(), dir));
+        }
+    }
+    while let Some((prefix, dir)) = stack.pop() {
+        for name in dir.names()? {
+            if name.contains('\\') {
+                return Err(DmcError::invalid_params("Unsupported snapshot filename"));
+            }
+            let rel = format!("{prefix}/{name}");
+            match dir.open_entry(&name)? {
+                BoundEntry::Dir(child) => stack.push((rel, child)),
+                BoundEntry::File => files.push(rel),
+                BoundEntry::Missing | BoundEntry::Skipped => {}
+            }
         }
     }
     files.sort_unstable();

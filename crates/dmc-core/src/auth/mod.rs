@@ -5,9 +5,13 @@
 //! - 严禁硬编码微软真实 `Client ID`，未配置时离线与外置模式仍 100% 独立可用（`INV-01`）；
 //! - 按规范化 `cred_key` 分桶加异步刷新锁（`KeyedRefreshLocks`），多账号并发启动互不阻塞，且鉴权响应流式限额 `2 MiB` 防内存打爆。
 
+/// 多账号解析与鉴权提供方调度。
 pub mod manager;
+/// 微软正版浏览器与设备码登录。
 pub mod microsoft;
+/// 本地离线角色登录。
 pub mod offline;
+/// 外置皮肤站发现与账号登录。
 pub mod yggdrasil;
 
 use std::collections::HashMap;
@@ -25,9 +29,13 @@ use url::{Host, Url};
 use crate::error::{DmcError, DmcResult};
 use crate::types::{AccountKind, AccountRecord, NetworkSettings, ProxyKind, RedactedSecret};
 
+/// 多账号认证分发器。
 pub use manager::AuthManager;
+/// 微软正版登录提供方及端点。
 pub use microsoft::{MicrosoftAuthProvider, MicrosoftEndpoints, MicrosoftLoginOutcome};
+/// 离线账号提供方。
 pub use offline::OfflineAuthProvider;
+/// 外置皮肤站认证提供方。
 pub use yggdrasil::YggdrasilAuthProvider;
 
 /// 解码各类鉴权 JSON 响应体的最大内存上限（`2 MiB`），防止恶意或异常网关返回超大响应拖垮内存。
@@ -80,12 +88,13 @@ pub trait AuthCredentialStore: Send + Sync {
 
 /// 按账号 `cred_key` 分桶的异步互斥锁表：同一账号并发启动时串行复用刷新结果，不同账号之间完全并行互不阻塞。
 #[derive(Clone, Default)]
-pub(super) struct KeyedRefreshLocks {
+pub(crate) struct KeyedRefreshLocks {
     table: Arc<Mutex<HashMap<String, Weak<AsyncMutex<()>>>>>,
 }
 
 impl KeyedRefreshLocks {
-    pub(super) async fn lock(&self, normalized_cred_key: &str) -> OwnedMutexGuard<()> {
+    /// 获取规范化凭据键独享的异步锁。
+    pub(crate) async fn lock(&self, normalized_cred_key: &str) -> OwnedMutexGuard<()> {
         let mutex = {
             let mut guards = self.table.lock().unwrap_or_else(|e| e.into_inner());
             // 顺手清理已无任何持锁/等锁协程的 `Weak` 空槽，避免长期运行后 `HashMap` 无限膨胀。
@@ -118,6 +127,30 @@ pub fn normalize_cred_key(raw: &str) -> DmcResult<&str> {
         ));
     }
     Ok(trimmed)
+}
+
+/// 校验代理凭据键位于独立的 `proxy:<id>` 命名空间。
+pub(crate) fn normalize_proxy_cred_key(raw: &str) -> DmcResult<&str> {
+    let key = normalize_cred_key(raw)?;
+    if key.strip_prefix("proxy:").is_some_and(|id| {
+        !id.is_empty()
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    }) {
+        Ok(key)
+    } else {
+        Err(DmcError::invalid_params("代理凭据键必须为 proxy:<id>。"))
+    }
+}
+
+/// 裁剪并校验显式指定的微软 OAuth 客户端 ID。
+pub(crate) fn normalize_microsoft_client_id(raw: &str) -> DmcResult<&str> {
+    let id = raw.trim();
+    if id.is_empty() || id.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(DmcError::invalid_params("微软登录 Client ID 无效。"));
+    }
+    Ok(id)
 }
 
 /// 在持久化到 `config.toml` 前原地规范化 `account.cred_key`（去除首尾空白并校验合法性）。
@@ -274,6 +307,7 @@ async fn send(request: RequestBuilder, stage: &str) -> DmcResult<Response> {
     })
 }
 
+/// 按上限流式读取鉴权响应体。
 pub(super) async fn read_bytes_bounded(
     mut response: Response,
     max_bytes: usize,
@@ -301,6 +335,7 @@ pub(super) async fn read_bytes_bounded(
     Ok(bytes)
 }
 
+/// 在字节上限内反序列化鉴权 JSON 响应。
 pub(super) async fn json_bounded<T: DeserializeOwned>(
     response: Response,
     max_bytes: usize,

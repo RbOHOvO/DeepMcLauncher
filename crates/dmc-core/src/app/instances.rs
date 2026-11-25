@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
-use crate::auth::auth_client_builder_for_network;
+use crate::auth::{auth_client_builder_for_network, normalize_cred_key, normalize_proxy_cred_key};
 use crate::error::{DmcError, DmcResult};
 use crate::events::{AppCapabilitiesEvent, UiSlotItem, TOPIC_APP_CAPABILITIES};
 use crate::net::ProxyCredentials;
@@ -42,6 +42,7 @@ impl AppCore {
             None,
         )
         .await
+        .map(drop)
     }
 
     /// 热开关指定下载镜像（`"bmclapi"` / `"mojang"`）：
@@ -66,18 +67,44 @@ impl AppCore {
             Some((mirror_id, enabled)),
         )
         .await
+        .map(drop)
     }
 
+    /// 在全局配置串行提交锁内增量修改配置，并返回这次提交的配置。
+    pub async fn mutate_config(
+        &self,
+        mutate: impl FnOnce(&mut AppConfig) -> DmcResult<()>,
+    ) -> DmcResult<AppConfig> {
+        self.commit_config_mutation(mutate, None).await
+    }
+
+    /// 串行验证、保存并热应用配置变更。
     pub(super) async fn commit_config_mutation(
         &self,
         mutate: impl FnOnce(&mut AppConfig) -> DmcResult<()>,
         mirror_override: Option<(&str, bool)>,
-    ) -> DmcResult<()> {
+    ) -> DmcResult<AppConfig> {
         // 全局配置串行提交锁，防止并发保存导致旧配置覆盖新配置或与磁盘乱序。
         let _commit_guard = self.config_commit_lock.lock().await;
 
         let mut candidate = self.config.read().await.clone();
         mutate(&mut candidate)?;
+        self.commit_config_candidate(candidate, mirror_override)
+            .await
+    }
+
+    /// 调用方持全局配置提交锁时保存并热应用已构建的配置。
+    pub(super) async fn commit_config_candidate(
+        &self,
+        mut candidate: AppConfig,
+        mirror_override: Option<(&str, bool)>,
+    ) -> DmcResult<AppConfig> {
+        if let Some(key) = &mut candidate.network.proxy_cred_key {
+            let current = self.config.read().await;
+            if current.network.proxy_cred_key.as_deref() != Some(key.as_str()) {
+                *key = normalize_proxy_cred_key(key)?.to_owned();
+            }
+        }
         candidate.validate()?;
 
         // 阶段一（落盘前预构建）：把代理凭据读取、NetClient 与 Auth 客户端构造全部提前到写盘之前，
@@ -141,7 +168,7 @@ impl AppCore {
 
         let caps = Self::build_capabilities(&candidate);
         self.events.publish_typed(TOPIC_APP_CAPABILITIES, &caps);
-        Ok(())
+        Ok(candidate)
     }
 
     /// 生成当前功能开关与前端 UI Slot 能力快照（供桌面端初始化与 CLI 状态查询）。
@@ -211,6 +238,14 @@ impl AppCore {
             .await
     }
 
+    /// 在实例写锁内绑定正式目录并读取配置与指纹。
+    pub(crate) fn bind_instance(
+        &self,
+        id: &str,
+    ) -> DmcResult<(crate::storage::dir_handle::BoundDir, InstanceConfig, String)> {
+        self.persistent()?.instance_store.bind_instance(id)
+    }
+
     /// 在单实例写锁内先校验期望的原始 TOML 指纹再原子保存，返回写后新 SHA-256。
     pub async fn save_instance_with_fingerprint(
         &self,
@@ -240,6 +275,7 @@ impl AppCore {
     }
 }
 
+/// 同步读取并注册代理凭据供网络客户端使用。
 pub(super) fn load_proxy_credentials(
     vault: &CredentialVault,
     redactor: &Redactor,
@@ -248,8 +284,7 @@ pub(super) fn load_proxy_credentials(
     let Some(key) = settings
         .proxy_cred_key
         .as_deref()
-        .map(str::trim)
-        .filter(|k| !k.is_empty())
+        .and_then(proxy_key_for_read)
     else {
         return Ok(None);
     };
@@ -262,6 +297,7 @@ pub(super) fn load_proxy_credentials(
     parse_proxy_bundle(key, &bundle, redactor)
 }
 
+/// 在阻塞池中读取代理凭据。
 pub(super) async fn load_proxy_credentials_async(
     vault: &CredentialVault,
     redactor: &Redactor,
@@ -270,8 +306,7 @@ pub(super) async fn load_proxy_credentials_async(
     let Some(key) = settings
         .proxy_cred_key
         .as_deref()
-        .map(str::trim)
-        .filter(|k| !k.is_empty())
+        .and_then(proxy_key_for_read)
     else {
         return Ok(None);
     };
@@ -284,6 +319,17 @@ pub(super) async fn load_proxy_credentials_async(
         ])
         .await?;
     parse_proxy_bundle(key, &bundle, redactor)
+}
+
+fn proxy_key_for_read(raw: &str) -> Option<&str> {
+    let key = normalize_cred_key(raw).ok()?;
+    if key.starts_with("proxy:") {
+        return normalize_proxy_cred_key(key).ok();
+    }
+    (!["ai_profile:", "account:", "ms:", "ygg:"]
+        .iter()
+        .any(|prefix| key.starts_with(prefix)))
+    .then_some(key)
 }
 
 fn parse_proxy_bundle(

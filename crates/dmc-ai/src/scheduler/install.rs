@@ -110,21 +110,12 @@ impl ToolBatchScheduler {
                     return Err(DmcError::instance_busy("副本配置在下载期间已变更"));
                 }
                 let root = clone_root_for_instance(&paths.data_root, instance, id)?;
-                let dest = dmc_core::security::resolve_in_sandbox(
-                    &root,
-                    &rel,
-                    dmc_core::SandboxAccessMode::PlayerContent,
-                )?;
-                if dest != root.canonicalize()?.join(&rel) {
-                    return Err(DmcError::sandbox_violation("模组文件路径包含链接"));
-                }
-                tokio::fs::create_dir_all(root.join("mods")).await?;
-                tokio::fs::rename(&temp, dest).await?;
+                let result = commit_clone_mod(&root, &rel, &temp, &sha).await?;
                 if file.url.starts_with("https://") {
                     db.set_with_ttl(&format!("mod_source:{sha}"), &file.url, None)?;
                 }
                 drop(guard);
-                return Executed::new(json!({"changed_paths": [rel]}), None);
+                return Ok(result);
             }
             self.commit_verified_formal_mod(
                 instance,
@@ -143,6 +134,7 @@ impl ToolBatchScheduler {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// 持正式实例写锁提交已核验的模组并生成撤回凭据。
     pub(crate) async fn commit_verified_formal_mod(
         &self,
         instance: &str,
@@ -176,11 +168,9 @@ impl ToolBatchScheduler {
         let trash = self.core.trash_store()?;
         let temp = temp.to_owned();
         let committed_sha = sha.to_ascii_lowercase();
-        let before_rel = rel.clone();
-        let (result, before_fp) = tokio::task::spawn_blocking(move || {
+        let result = tokio::task::spawn_blocking(move || {
             let _guard = guard;
-            let before_fp = crate::undo::actual_fingerprint(&root, &before_rel)?;
-            let res = install_verified_mod_file(
+            install_verified_mod_file(
                 &root,
                 &instance_id,
                 &filename,
@@ -190,14 +180,26 @@ impl ToolBatchScheduler {
                 &snapshots,
                 &trash,
                 &db,
-            )?;
-            Ok::<_, DmcError>((res, before_fp))
+            )
         })
         .await
         .map_err(|_| DmcError::internal("模组安装任务异常结束"))??;
-        let before = BTreeMap::from([(rel.clone(), before_fp)]);
         let expected = BTreeMap::from([(rel, Some(sha.to_ascii_lowercase()))]);
-        let receipt = Receipt::from_mod(instance, &result, expected).map(|r| r.with_before(before));
+        let receipt = Receipt::from_mod(instance, &result, expected);
         Executed::new(result, receipt)
     }
 }
+
+async fn commit_clone_mod(root: &Path, rel: &str, staged: &Path, sha: &str) -> DmcResult<Executed> {
+    if crate::undo::actual_fingerprint(root, rel)?.as_deref() == Some(sha) {
+        return Executed::new(json!({"changed": false, "changed_paths": []}), None);
+    }
+    let dest = root.canonicalize()?.join(rel);
+    tokio::fs::create_dir_all(root.join("mods")).await?;
+    tokio::fs::rename(staged, dest).await?;
+    Executed::new(json!({"changed": true, "changed_paths": [rel]}), None)
+}
+
+#[cfg(test)]
+#[path = "../tests/clone_install.rs"]
+mod tests;

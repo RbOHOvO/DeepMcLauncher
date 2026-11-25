@@ -2,12 +2,13 @@
 
 mod memory;
 mod session;
+mod workflow;
 
 use std::sync::Arc;
 use std::time::Instant;
 
 use dmc_core::commands::L3ApprovalHandler;
-use dmc_core::{AiProfileMeta, AppCore, DmcError, DmcResult, ErrorCode, RedactedSecret};
+use dmc_core::{AppCore, DmcError, DmcResult, ErrorCode};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -27,6 +28,7 @@ use crate::tools::FrozenTools;
 use crate::undo::{execute_turn_undo, TurnSnapshotRefRecord, TurnUndoOutcome, TurnUndoTracker};
 
 #[cfg(test)]
+/// 供离线测试直接检验目标进度与失败指纹。
 pub(crate) use memory::{batch_failure, goal_progress};
 
 /// 启动或继续一个会话轮次所需的可信输入。
@@ -166,19 +168,25 @@ impl AiWorkbench {
         cancel: CancellationToken,
     ) -> DmcResult<RunTurnOutcome> {
         let runtime = self.clone();
-        tokio::spawn(async move { runtime.run_turn(req, cancel).await })
-            .await
-            .map_err(|_| DmcError::internal("工作台任务异常结束"))?
+        let cancel = cancel.child_token();
+        let waiter = cancel.clone().drop_guard();
+        let result = tokio::spawn(async move { runtime.run_turn(req, cancel).await }).await;
+        waiter.disarm();
+        result.map_err(|_| DmcError::internal("工作台任务异常结束"))?
     }
 
-    async fn run_turn(
+    /// 在拥有会话登记的任务内执行并完整结账。
+    pub(crate) async fn run_turn(
         &self,
         req: RunTurnRequest,
         cancel: CancellationToken,
     ) -> DmcResult<RunTurnOutcome> {
-        let (profile, key) = self.profile(req.profile_id.as_deref()).await?;
+        let (profile, key) =
+            crate::profile_credentials::active_profile(&self.core, req.profile_id.as_deref())
+                .await?;
         let mut session =
             self.open_with_host(&req.scope, &req.session_id, req.host_summary.as_ref())?;
+        let mut repair = workflow::repair_context(&self.core, &req, &session.events)?;
         let prompt = self.freeze_prompt(
             &req.scope,
             req.host_summary.as_ref(),
@@ -290,7 +298,7 @@ impl AiWorkbench {
             }
             let batch = self
                 .scheduler
-                .run_batch(
+                .run_workflow_batch(
                     ToolBatch {
                         session_id: &req.session_id,
                         turn_id: &turn_id,
@@ -299,8 +307,12 @@ impl AiWorkbench {
                     &mut session.diary,
                     &mut tracker,
                     cancel.clone(),
+                    repair.as_ref(),
                 )
                 .await?;
+            if let Some(repair) = &mut repair {
+                workflow::bind_created_clones(repair, &response.tool_calls, &batch.results);
+            }
             if let Some(decision) = batch.stopped {
                 break if decision == FeedbackDecision::Cancelled {
                     RunTurnStatus::Cancelled
@@ -308,9 +320,12 @@ impl AiWorkbench {
                     RunTurnStatus::StoppedByFeedback(decision)
                 };
             }
-            if let Some(reason) =
-                guard.record_tool_turn(memory::batch_failure(&response.tool_calls, &batch.results)?)
-            {
+            let failure = if batch.advanced_revision {
+                None
+            } else {
+                memory::batch_failure(&response.tool_calls, &batch.results)?
+            };
+            if let Some(reason) = guard.record_tool_turn(failure) {
                 let is_limit = reason == LoopStopReason::SoftTurnLimit;
                 let card = AiCard::CircuitBreaker(CircuitBreakerCard {
                     message: if is_limit {
@@ -349,31 +364,6 @@ impl AiWorkbench {
             usage,
             turn_snapshot_refs: tracker.anchors().cloned().collect(),
         })
-    }
-
-    async fn profile(
-        &self,
-        id: Option<&str>,
-    ) -> DmcResult<(AiProfileMeta, Option<RedactedSecret>)> {
-        let config = self.core.config_snapshot().await;
-        if !config.ai_enabled {
-            return Err(DmcError::invalid_params("AI 工作台未启用"));
-        }
-        let profile = config
-            .ai_profiles
-            .into_iter()
-            .find(|profile| {
-                id.map_or(profile.is_active && profile.role == "primary", |id| {
-                    profile.id == id
-                })
-            })
-            .ok_or_else(|| DmcError::not_found("未找到模型配置"))?;
-        let key = if profile.cred_key.is_empty() {
-            None
-        } else {
-            self.core.vault()?.get(&profile.cred_key)?
-        };
-        Ok((profile, key))
     }
 }
 

@@ -1,22 +1,29 @@
 //! 桌面端 `ai.*` 指令路由与模型档案 CRUD / 连通探针实现。
 
+mod pending_vault;
 mod sessions;
 
 use std::time::{Duration, Instant};
 
 use dmc_core::security::RedactionExit;
 use dmc_core::storage::validate_id;
-use dmc_core::{AiProfileMeta, DmcError, DmcResult, RedactedSecret};
+use dmc_core::{AiProfileMeta, DmcError, DmcResult, ErrorCode, RedactedSecret};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
-use url::Url;
+use ulid::Ulid;
 
 use crate::desktop_bridge::DesktopBridge;
 use crate::desktop_schema::*;
+use pending_vault::{drain_pending_vault_deletes, enqueue_profile_key, PROFILE_LOCK};
+
+use crate::profile_credentials::{canonical_origin, completion_url, load_key, save_key};
+/// 在桌面桥接启动时重试未完成的密钥删除。
+pub(crate) use pending_vault::retry_at_startup;
 
 const PROBE_TIMEOUT_SECS: u64 = 15;
 
+/// 将工作台桌面命令分发给类型化的处理函数。
 pub(crate) async fn dispatch_ai_command(
     bridge: &DesktopBridge,
     command: &str,
@@ -31,8 +38,20 @@ pub(crate) async fn dispatch_ai_command(
             let _: EmptyAiParams = decode(params)?;
             profile_list(bridge).await
         }
-        "ai.profile_upsert" => profile_upsert(bridge, decode(params)?).await,
-        "ai.profile_delete" => profile_delete(bridge, decode(params)?).await,
+        "ai.profile_upsert" => {
+            let bridge = bridge.clone();
+            let p = decode(params)?;
+            tokio::spawn(async move { profile_upsert(&bridge, p, cancel).await })
+                .await
+                .map_err(|_| DmcError::internal("模型档案保存任务异常结束"))?
+        }
+        "ai.profile_delete" => {
+            let bridge = bridge.clone();
+            let p = decode(params)?;
+            tokio::spawn(async move { profile_delete(&bridge, p, cancel).await })
+                .await
+                .map_err(|_| DmcError::internal("模型档案删除任务异常结束"))?
+        }
         "ai.profile_test" => profile_test(bridge, decode(params)?, cancel).await,
         "ai.session_list" => sessions::session_list(bridge, decode(params)?).await,
         "ai.session_open" => sessions::session_open(bridge, decode(params)?).await,
@@ -50,38 +69,8 @@ fn decode<T: DeserializeOwned>(params: Value) -> DmcResult<T> {
         .map_err(|err| DmcError::invalid_params(format!("参数格式错误：{err}")))
 }
 
-fn build_completion_url(base: &str) -> DmcResult<Url> {
-    let invalid = || {
-        DmcError::invalid_params("模型基础网址必须为不含内嵌凭据、查询参数或片段的 HTTP(S) 地址")
-    };
-    let mut url = Url::parse(base.trim()).map_err(|_| invalid())?;
-    if !matches!(url.scheme(), "http" | "https")
-        || url.host().is_none()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
-        return Err(invalid());
-    }
-    let path = url.path().trim_end_matches('/');
-    let next = if path.ends_with("/chat/completions") {
-        path.to_owned()
-    } else {
-        format!("{path}/chat/completions")
-    };
-    url.set_path(&next);
-    Ok(url)
-}
-
 fn to_safe_view(bridge: &DesktopBridge, meta: &AiProfileMeta) -> AiProfileSafeView {
-    let has_api_key = !meta.cred_key.trim().is_empty()
-        && bridge
-            .core
-            .vault()
-            .ok()
-            .and_then(|v| v.get(&meta.cred_key).ok().flatten())
-            .is_some_and(|s| !s.expose_secret().is_empty());
+    let has_api_key = load_key(&bridge.core, meta, &meta.base_url).is_ok_and(|key| key.is_some());
     AiProfileSafeView {
         id: meta.id.clone(),
         name: meta.name.clone(),
@@ -105,7 +94,11 @@ async fn profile_list(bridge: &DesktopBridge) -> DmcResult<Value> {
     Ok(json!({ "ai_enabled": cfg.ai_enabled, "profiles": profiles }))
 }
 
-async fn profile_upsert(bridge: &DesktopBridge, p: AiProfileUpsertParams) -> DmcResult<Value> {
+async fn profile_upsert(
+    bridge: &DesktopBridge,
+    p: AiProfileUpsertParams,
+    cancel: CancellationToken,
+) -> DmcResult<Value> {
     validate_id(&p.id)?;
     let name = p.name.trim();
     let model_id = p.model_id.trim();
@@ -115,85 +108,116 @@ async fn profile_upsert(bridge: &DesktopBridge, p: AiProfileUpsertParams) -> Dmc
             "模型名称、模型 ID、角色不能为空，且上下文窗口至少为 1024。",
         ));
     }
-    let _ = build_completion_url(&p.base_url)?;
-    let _guard = bridge.profile_lock.lock().await;
-    let vault = bridge.core.vault()?;
-    let canonical_cred_key = format!("ai_profile:{}", p.id);
-    // 先将新密钥写入加密凭据箱并注册进脱敏自动机，再落盘 config.toml 防悬空引用。
-    if let Some(raw) = p
+    let origin = canonical_origin(&p.base_url)?;
+    let _guard = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(DmcError::cancelled("模型档案操作尚未提交。")),
+        lock = PROFILE_LOCK.lock() => lock,
+    };
+    let core = &bridge.core;
+    let current = core.config_snapshot().await;
+    let previous = current.ai_profiles.iter().find(|item| item.id == p.id);
+    let supplied_key = p
         .api_key
         .as_deref()
         .map(str::trim)
-        .filter(|k| !k.is_empty())
-    {
-        vault.set(&canonical_cred_key, RedactedSecret::new(raw))?;
-        bridge.core.redactor().register("api_key", raw);
-    }
-    let mut cfg = bridge.core.config_snapshot().await;
-    let prev_cred = cfg
-        .ai_profiles
-        .iter()
-        .find(|item| item.id == p.id)
-        .map(|item| item.cred_key.clone())
-        .unwrap_or_default();
-    let cred_key = if vault.get(&canonical_cred_key)?.is_some() {
-        canonical_cred_key
-    } else if !prev_cred.is_empty() && vault.get(&prev_cred)?.is_some() {
-        prev_cred
-    } else {
-        String::new()
-    };
-    let record = AiProfileMeta {
-        id: p.id.clone(),
+        .filter(|key| !key.is_empty());
+    let mut record = AiProfileMeta {
+        id: p.id,
         name: name.to_owned(),
         base_url: p.base_url.trim().to_owned(),
         model_id: model_id.to_owned(),
-        cred_key,
+        cred_key: String::new(),
         role: role.to_owned(),
         context_window: p.context_window,
         reasoning_replay_policy: p.reasoning_replay_policy,
         is_active: p.is_active,
     };
-    if record.is_active {
-        for item in &mut cfg.ai_profiles {
-            if item.role == record.role && item.id != record.id {
-                item.is_active = false;
-            }
+    if let Some(raw) = supplied_key {
+        record.cred_key = format!("ai_profile:{}:{}", record.id, Ulid::new());
+        // 新密钥先记入队列，崩溃后可一并清理从未提交的密钥。
+        enqueue_profile_key(core, &record.cred_key)?;
+        save_key(core.vault()?, &record.cred_key, origin.clone(), raw).await?;
+    } else if let Some(prev) =
+        previous.filter(|prev| canonical_origin(&prev.base_url).is_ok_and(|old| old == origin))
+    {
+        match load_key(core, prev, &record.base_url) {
+            Ok(Some(_)) => record.cred_key.clone_from(&prev.cred_key),
+            Ok(None) => {}
+            Err(error) if error.code == ErrorCode::InvalidParams => {}
+            Err(error) => return Err(error),
         }
     }
-    if let Some(slot) = cfg.ai_profiles.iter_mut().find(|item| item.id == record.id) {
-        *slot = record.clone();
-    } else {
-        cfg.ai_profiles.push(record.clone());
+    let superseded = previous
+        .map(|prev| prev.cred_key.as_str())
+        .filter(|key| *key != record.cred_key)
+        .unwrap_or_default();
+    enqueue_profile_key(core, superseded)?;
+
+    let commit = core
+        .mutate_config(|cfg| {
+            if cfg.ai_profiles.iter().find(|item| item.id == record.id) != previous {
+                return Err(DmcError::conflict("模型档案在保存前已变更。"));
+            }
+            if record.is_active {
+                for item in &mut cfg.ai_profiles {
+                    if item.role == record.role && item.id != record.id {
+                        item.is_active = false;
+                    }
+                }
+            }
+            if let Some(slot) = cfg.ai_profiles.iter_mut().find(|item| item.id == record.id) {
+                *slot = record.clone();
+            } else {
+                cfg.ai_profiles.push(record.clone());
+            }
+            Ok(())
+        })
+        .await;
+
+    if let Err(error) = commit {
+        if supplied_key.is_some() {
+            let _ = drain_pending_vault_deletes(core).await;
+        }
+        return Err(error);
     }
-    bridge.core.save_config(cfg).await?;
+    if core.paths().is_ok() {
+        drain_pending_vault_deletes(core).await?;
+    }
     Ok(serde_json::to_value(to_safe_view(bridge, &record))?)
 }
 
-async fn profile_delete(bridge: &DesktopBridge, p: AiProfileDeleteParams) -> DmcResult<Value> {
+async fn profile_delete(
+    bridge: &DesktopBridge,
+    p: AiProfileDeleteParams,
+    cancel: CancellationToken,
+) -> DmcResult<Value> {
     validate_id(&p.id)?;
-    let _guard = bridge.profile_lock.lock().await;
-    let mut cfg = bridge.core.config_snapshot().await;
-    let mut keys_to_remove = vec![format!("ai_profile:{}", p.id)];
-    let before = cfg.ai_profiles.len();
-    cfg.ai_profiles.retain(|item| {
-        if item.id == p.id {
-            if !item.cred_key.trim().is_empty() {
-                keys_to_remove.push(item.cred_key.clone());
-            }
-            false
-        } else {
-            true
+    let _guard = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(DmcError::cancelled("模型档案操作尚未提交。")),
+        lock = PROFILE_LOCK.lock() => lock,
+    };
+    let core = &bridge.core;
+    let current = core.config_snapshot().await;
+    let previous = current.ai_profiles.iter().find(|item| item.id == p.id);
+    let key = previous.map_or("", |profile| profile.cred_key.as_str());
+    enqueue_profile_key(core, key)?;
+    core.mutate_config(|cfg| {
+        let index = cfg.ai_profiles.iter().position(|item| item.id == p.id);
+        if index.map(|index| &cfg.ai_profiles[index]) != previous {
+            return Err(DmcError::conflict("模型档案在删除前已变更。"));
         }
-    });
-    let deleted = cfg.ai_profiles.len() != before;
-    bridge.core.save_config(cfg).await?;
-    if let Ok(vault) = bridge.core.vault() {
-        for key in keys_to_remove {
-            let _ = vault.remove(&key);
+        if let Some(index) = index {
+            cfg.ai_profiles.remove(index);
         }
+        Ok(())
+    })
+    .await?;
+    if core.paths().is_ok() {
+        drain_pending_vault_deletes(core).await?;
     }
-    Ok(json!({ "id": p.id, "deleted": deleted }))
+    Ok(json!({ "id": p.id, "deleted": previous.is_some() }))
 }
 
 async fn profile_test(
@@ -235,7 +259,7 @@ async fn profile_test(
     {
         Some(raw) => Some(RedactedSecret::new(raw)),
         None => match saved.as_ref().filter(|s| !s.cred_key.is_empty()) {
-            Some(s) => bridge.core.vault()?.get(&s.cred_key)?,
+            Some(s) => load_key(&bridge.core, s, &base_url)?,
             None => None,
         },
     };
@@ -245,7 +269,7 @@ async fn profile_test(
             .redactor()
             .register("api_key", sec.expose_secret());
     }
-    let url = build_completion_url(&base_url)?;
+    let url = completion_url(&base_url)?;
     let client = bridge.core.net_client().build_http_client_with(
         Some(Duration::from_secs(PROBE_TIMEOUT_SECS)),
         reqwest::redirect::Policy::none(),

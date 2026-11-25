@@ -114,12 +114,12 @@ fn collects_missing_and_corrupted_libraries_in_rapid_prelaunch_check() {
     let good_bytes = b"valid-library-jar-content";
     let good_sha1 = hex::encode(Sha1::digest(good_bytes));
     let good_rel = "com/example/good/1.0/good-1.0.jar";
-    let good_path = pool.library_path(good_rel);
+    let good_path = pool.library_path(good_rel).unwrap();
     std::fs::create_dir_all(good_path.parent().expect("parent")).expect("mkdir");
     std::fs::write(&good_path, good_bytes).expect("write good lib");
 
     let bad_rel = "com/example/corrupt/1.0/corrupt-1.0.jar";
-    let bad_path = pool.library_path(bad_rel);
+    let bad_path = pool.library_path(bad_rel).unwrap();
     std::fs::create_dir_all(bad_path.parent().expect("parent")).expect("mkdir");
     std::fs::write(&bad_path, b"corrupted-bytes-of-same-len").expect("write corrupt lib");
 
@@ -228,7 +228,7 @@ async fn hardened_maven_coords_os_version_regex_native_only_and_parallel_pool_ch
     for idx in 0..20_u32 {
         let content = format!("asset-payload-{idx}");
         let sha1 = hex::encode(Sha1::digest(content.as_bytes()));
-        let obj_path = pool.asset_object_path(&sha1);
+        let obj_path = pool.asset_object_path(&sha1).unwrap();
         if idx < 18 {
             std::fs::create_dir_all(obj_path.parent().unwrap()).unwrap();
             std::fs::write(&obj_path, content.as_bytes()).unwrap();
@@ -278,4 +278,151 @@ async fn hardened_maven_coords_os_version_regex_native_only_and_parallel_pool_ch
         .dest_path
         .to_string_lossy()
         .ends_with("lwjgl-platform-2.9.4-nightly.jar")));
+}
+
+#[test]
+fn checked_pool_paths_reject_windows_and_relative_escape_and_normalize_hashes() {
+    let root = tempfile::tempdir().unwrap();
+    let pool = SharedPool::from_data_root(root.path());
+    for raw in [
+        "",
+        "/abs.jar",
+        "x//y.jar",
+        "x/./y.jar",
+        "x/../y.jar",
+        "x/y.jar/",
+        "x/AUX.jar",
+        "x/COM9.bin",
+        "x/COM¹.txt",
+        r"C:\file.jar",
+        r"\\server\share",
+        "x/alt:stream",
+        "x/x\n.jar",
+    ] {
+        assert_eq!(
+            pool.library_path(raw).unwrap_err().code,
+            crate::ErrorCode::InvalidParams,
+            "{raw}"
+        );
+    }
+    for raw in ["", ".", "..", "../outside", r"dir\file", "NUL", "CON.file"] {
+        assert!(pool.asset_index_path(raw).is_err());
+        assert!(pool.version_json_path(raw).is_err());
+        assert!(pool.client_jar_path(raw).is_err());
+    }
+    for raw in ["../../escape", "éééééééééééééééééééé", &"G".repeat(40)] {
+        assert!(pool.asset_object_path(raw).is_err());
+    }
+    let hash = "Ab".repeat(20);
+    assert_eq!(
+        pool.asset_object_path(&hash).unwrap(),
+        pool.assets_dir()
+            .join("objects")
+            .join("ab")
+            .join(hash.to_lowercase())
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn checked_pool_paths_reject_directory_and_file_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().unwrap();
+    let pool = SharedPool::from_data_root(root.path());
+    let outside = root.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    symlink(&outside, pool.pool_root()).unwrap();
+    assert_eq!(
+        pool.asset_index_path("1").unwrap_err().code,
+        crate::ErrorCode::SandboxViolation
+    );
+    std::fs::remove_file(pool.pool_root()).unwrap();
+    std::fs::create_dir(pool.pool_root()).unwrap();
+    symlink(&outside, pool.libraries_dir()).unwrap();
+    assert_eq!(
+        pool.library_path("a.jar").unwrap_err().code,
+        crate::ErrorCode::SandboxViolation
+    );
+    let manifest = pool.version_json_path("1.21.1").unwrap();
+    std::fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+    symlink(outside.join("absent"), manifest).unwrap();
+    assert_eq!(
+        pool.version_json_path("1.21.1").unwrap_err().code,
+        crate::ErrorCode::SandboxViolation
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn pool_fast_path_rejects_link_replaced_after_target_resolution() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("library.jar");
+    let outside = dir.path().join("outside.jar");
+    std::fs::write(&file, b"jar").unwrap();
+    std::fs::write(&outside, b"jar").unwrap();
+    assert!(super::pool::verify_file_integrity(
+        &file,
+        Some(3),
+        None,
+        false
+    ));
+    std::fs::remove_file(&file).unwrap();
+    symlink(&outside, &file).unwrap();
+    let sha = super::pool::compute_file_sha1(&outside).unwrap();
+    assert!(!super::pool::verify_file_integrity(
+        &file,
+        Some(3),
+        None,
+        false
+    ));
+    assert!(!super::pool::verify_file_integrity(
+        &file,
+        Some(3),
+        Some(&sha),
+        true
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn pool_fast_path_rejects_replaced_intermediate_library_directory() {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use std::path::Path;
+
+    use super::pool::{compute_file_sha1, verify_file_integrity, verify_pool_file};
+    use crate::storage::dir_handle::BoundDir;
+
+    let temp = tempfile::tempdir().unwrap();
+    let pool = super::SharedPool::from_data_root(temp.path());
+    let relative = Path::new("libraries/org/example/library.jar");
+    let dest = pool.library_path("org/example/library.jar").unwrap();
+    fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    fs::write(&dest, b"jar").unwrap();
+    let digest = compute_file_sha1(&dest).unwrap();
+    let root = BoundDir::open(pool.pool_root()).unwrap();
+    assert!(verify_pool_file(
+        &root,
+        relative,
+        Some(3),
+        Some(&digest),
+        true
+    ));
+
+    let ancestor = pool.libraries_dir().join("org");
+    let moved = temp.path().join("outside");
+    fs::rename(&ancestor, &moved).unwrap();
+    symlink(&moved, ancestor).unwrap();
+    assert!(!verify_pool_file(&root, relative, Some(3), None, false));
+    assert!(!verify_pool_file(
+        &root,
+        relative,
+        Some(3),
+        Some(&digest),
+        true
+    ));
+    assert!(!verify_file_integrity(&dest, Some(3), Some(&digest), true));
 }

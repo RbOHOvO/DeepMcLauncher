@@ -1,5 +1,9 @@
 //! 嗅探加载器描述文件，将模组身份、能力别名、依赖和套娃清单转为共享类型。
 
+#[path = "quilt_parser.rs"]
+mod quilt;
+use quilt::parse_quilt;
+
 use std::collections::BTreeMap;
 
 use serde_json::Value;
@@ -153,39 +157,6 @@ fn parse_fabric(zip: &dyn ReadOnlyZipIndex) -> DmcResult<ParsedJarMeta> {
         vec![module],
         jar_paths(&value["jars"], "file"),
     ))
-}
-
-fn parse_quilt(zip: &dyn ReadOnlyZipIndex) -> DmcResult<(ParsedJarMeta, AliasVersions)> {
-    let value = read_json(zip, QUILT)?;
-    let loader = &value["quilt_loader"];
-    let mut module = json_mod(loader, "id", "name")?;
-    module.display_name = string(&loader["metadata"]["name"]);
-    let mut aliases = BTreeMap::new();
-    for item in array(&loader["provides"]) {
-        if let Some(id) = string(item).or_else(|| string(&item["id"])) {
-            module.provides.push(id.clone());
-            if let Some(version) = string(&item["version"]) {
-                aliases.insert(id, version);
-            }
-        }
-    }
-    for (field, kind) in [("depends", "depends"), ("breaks", "conflicts")] {
-        for entry in array(&loader[field]) {
-            if let Some(id) = entry.as_str().or_else(|| entry["id"].as_str()) {
-                let kind = if kind == "depends" && entry["optional"].as_bool() == Some(true) {
-                    "optional"
-                } else {
-                    kind
-                };
-                module
-                    .dependencies
-                    .push(dependency(id, kind, json_range(&entry["versions"])));
-            }
-        }
-    }
-    let mut nested = jar_paths(&loader["jars"], "file");
-    nested.extend(jar_paths(&value["jars"], "file"));
-    Ok((meta(zip, LoaderKind::Quilt, vec![module], nested), aliases))
 }
 
 fn parse_forge(zip: &dyn ReadOnlyZipIndex) -> DmcResult<ParsedJarMeta> {

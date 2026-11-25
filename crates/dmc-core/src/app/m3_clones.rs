@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use super::{m2_content::m2_blocking, AppCore};
 use crate::content::crash::{
-    analyze_crash, CrashAnalysisReport, CrashAnalyzeInput, ModPackageMapping,
+    analyze_crash_for_run, CrashAnalysisReport, CrashAnalyzeInput, ModPackageMapping,
 };
 use crate::content::inspector::{inspect_instance, InspectionReport};
 use crate::content::mods::{list_installed_mods, mod_rel, InstalledModEntry, ModMutationResult};
@@ -131,25 +131,26 @@ impl AppCore {
         run_id: Option<String>,
         extra_log_tail: Option<String>,
     ) -> DmcResult<CrashAnalysisReport> {
-        let (pool, db, redactor) = (
-            SharedPool::from_data_root(&self.paths()?.data_root),
-            Arc::clone(self.db()?),
-            Arc::clone(self.redactor()),
-        );
+        let pool = SharedPool::from_data_root(&self.paths()?.data_root);
+        let db = Arc::clone(self.db()?);
+        let redactor = Arc::clone(self.redactor());
         let clone_id_owned = clone_id.to_owned();
         self.with_clone_locked(instance_id, clone_id, false, move |root, config| {
-            if let Some(id) = &run_id {
-                validate_id(id)?;
-                if !db.get_run(id)?.is_some_and(|run| {
-                    run.clone_id.as_deref() == Some(&clone_id_owned)
-                        && run.is_clone
-                        && run.instance_id == config.id
-                }) {
-                    return Err(DmcError::sandbox_violation("运行标识不属于指定副本。"));
-                }
-            }
+            let run = run_id
+                .as_deref()
+                .map(|id| {
+                    validate_id(id)?;
+                    db.get_run(id)?
+                        .filter(|run| {
+                            run.clone_id.as_deref() == Some(&clone_id_owned)
+                                && run.is_clone
+                                && run.instance_id == config.id
+                        })
+                        .ok_or_else(|| DmcError::sandbox_violation("运行标识不属于指定副本。"))
+                })
+                .transpose()?;
             let report = inspect_instance(&clones::inspect_request(&pool, root, config)?)?;
-            analyze_crash(
+            analyze_crash_for_run(
                 &CrashAnalyzeInput {
                     instance_root: root.into(),
                     run_id,
@@ -167,6 +168,7 @@ impl AppCore {
                         .collect(),
                 },
                 &redactor,
+                run.as_ref(),
             )
         })
         .await
@@ -393,5 +395,6 @@ fn clone_mod_result(config: InstanceConfig, changed_paths: Vec<String>) -> ModMu
         mutation_rev: config.mutation_rev,
         pre_snapshot_id: None,
         changed_paths,
+        before_fingerprints: Default::default(),
     }
 }

@@ -1,25 +1,25 @@
 //! 单文件多镜像自动故障转移、热关镜像无感切源续传与全源禁用保进度暂停逻辑。
 //!
-//! 对每个下载条目按「已存在成品哈希秒跳过 -> `.part` 残留完整性自愈 -> 按优先级轮询活跃源尝试续传」推进；
-//! 若中途某公益源报错或被玩家手动关闭，保留磁盘 `.part` 字节并自动切往下一优先源发起 `Range` 续传；
-//! 若所有镜像均被关闭，则返回 `PAUSED_NO_MIRROR` 且不删 `.part`，方便重新开镜像后瞬间接着下。
+//! 对每个目标串行化核验和替换，核验通过即跳过。镜像切换时沿用独占暂存文件，暂停时保存续传检查点。
 
 use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 
-use tokio::fs;
+use tokio::fs::File;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{DmcError, DmcResult};
-use crate::net::client::redact_url_userinfo;
 use crate::net::downloader::progress::SharedBatchMetrics;
+use crate::net::downloader::staging::{bind_destination, lock_destination, StagedDownload};
 use crate::net::downloader::transfer::AttemptOutcome;
-use crate::net::downloader::verify::{part_path_for, verify_file_hash};
+use crate::net::downloader::verify::{matching_destination_size, verify_staged_file};
 use crate::net::downloader::MultiSourceDownloader;
 use crate::net::mirrors::ActiveMirrorSnapshot;
+use crate::net::redact_url_for_diagnostics;
 use crate::types::DownloadItem;
 
 impl MultiSourceDownloader {
+    /// 在目标锁内复用成品或分配唯一暂存文件，再完成多镜像下载。
     pub(crate) async fn process_single_item(
         &self,
         item: &DownloadItem,
@@ -27,61 +27,74 @@ impl MultiSourceDownloader {
         global_cancel: &CancellationToken,
         batch_stop: &CancellationToken,
     ) -> DmcResult<()> {
+        let destination = bind_destination(&item.dest_path).await?;
+        let _guard = lock_destination(&destination, global_cancel, batch_stop).await?;
+
+        if let Some(len) = matching_destination_size(destination.clone(), item).await? {
+            if item.expected_size.is_none() {
+                metrics.total_bytes.fetch_add(len, Ordering::Relaxed);
+            }
+            metrics.add_completed_bytes(len);
+            metrics.skipped_existing.fetch_add(1, Ordering::Relaxed);
+            metrics.completed_files.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
+
+        let mut staged = StagedDownload::begin(destination.clone(), item.expected_size).await?;
+        let resumed = staged.file.metadata().await?.len();
+        metrics.add_completed_bytes(resumed);
+        if resumed > 0
+            && item.hash.is_some()
+            && verify_staged_file(item, &staged.file, resumed, None)
+                .await
+                .unwrap_or(false)
+        {
+            staged.finish(Some(destination), false).await?;
+            if item.expected_size.is_none() {
+                metrics.total_bytes.fetch_add(resumed, Ordering::Relaxed);
+            }
+            metrics.completed_files.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
+
+        let result = self
+            .try_mirrors(
+                item,
+                &mut staged.file,
+                metrics,
+                resumed,
+                global_cancel,
+                batch_stop,
+            )
+            .await;
+        match result {
+            Ok(()) => {
+                staged.finish(Some(destination), false).await?;
+                metrics.completed_files.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+            Err(err) => {
+                let preserve = staged
+                    .file
+                    .metadata()
+                    .await
+                    .is_ok_and(|meta| meta.len() > 0);
+                staged.finish(None, preserve).await?;
+                Err(err)
+            }
+        }
+    }
+
+    async fn try_mirrors(
+        &self,
+        item: &DownloadItem,
+        staged: &mut File,
+        metrics: &SharedBatchMetrics,
+        mut accounted_bytes: u64,
+        global_cancel: &CancellationToken,
+        batch_stop: &CancellationToken,
+    ) -> DmcResult<()> {
         let mut added_dynamic_total = false;
-
-        if let Ok(meta) = fs::metadata(&item.dest_path).await {
-            if meta.is_file() {
-                let size_ok = item.expected_size.is_none_or(|exp| meta.len() == exp);
-                let hash_ok = match &item.hash {
-                    Some(spec) if size_ok => verify_file_hash(&item.dest_path, spec)
-                        .await
-                        .unwrap_or(false),
-                    None => item.expected_size.is_some() && size_ok,
-                    Some(_) => false,
-                };
-                if hash_ok {
-                    let len = meta.len();
-                    if item.expected_size.is_none() {
-                        metrics.total_bytes.fetch_add(len, Ordering::Relaxed);
-                    }
-                    metrics.add_completed_bytes(len);
-                    metrics.skipped_existing.fetch_add(1, Ordering::Relaxed);
-                    metrics.completed_files.fetch_add(1, Ordering::Relaxed);
-                    let _ = fs::remove_file(part_path_for(&item.dest_path)).await;
-                    return Ok(());
-                }
-            }
-        }
-
-        if let Some(parent) = item.dest_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent).await?;
-            }
-        }
-
-        let part_path = part_path_for(&item.dest_path);
-        let mut accounted_bytes: u64 = 0;
-
-        if let Ok(part_meta) = fs::metadata(&part_path).await {
-            if part_meta.is_file() && part_meta.len() > 0 {
-                let len = part_meta.len();
-                if let Some(ref spec) = item.hash {
-                    let size_matches = item.expected_size.is_none_or(|exp| exp == len);
-                    if size_matches && verify_file_hash(&part_path, spec).await.unwrap_or(false) {
-                        fs::rename(&part_path, &item.dest_path).await?;
-                        if item.expected_size.is_none() {
-                            metrics.total_bytes.fetch_add(len, Ordering::Relaxed);
-                        }
-                        metrics.add_completed_bytes(len);
-                        metrics.completed_files.fetch_add(1, Ordering::Relaxed);
-                        return Ok(());
-                    }
-                }
-                accounted_bytes = len;
-                metrics.add_completed_bytes(len);
-            }
-        }
-
         let mut failed_mirrors: HashSet<&'static str> = HashSet::new();
         let mut had_non_official_interruption = false;
         let mut last_error: Option<DmcError> = None;
@@ -112,7 +125,7 @@ impl MultiSourceDownloader {
                 return Err(last_error.unwrap_or_else(|| {
                     DmcError::network(format!(
                         "No remaining eligible mirror succeeded for {}",
-                        redact_url_userinfo(&item.url)
+                        redact_url_for_diagnostics(&item.url)
                     ))
                 }));
             };
@@ -123,7 +136,7 @@ impl MultiSourceDownloader {
             match self
                 .attempt_on_mirror(
                     item,
-                    &part_path,
+                    staged,
                     &target_url,
                     &mirror_snap,
                     metrics,
@@ -140,7 +153,6 @@ impl MultiSourceDownloader {
                             .fallback_to_official_count
                             .fetch_add(1, Ordering::Relaxed);
                     }
-                    metrics.completed_files.fetch_add(1, Ordering::Relaxed);
                     return Ok(());
                 }
                 AttemptOutcome::MirrorDisabled => {

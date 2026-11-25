@@ -26,7 +26,7 @@ use tokio::sync::{Mutex as AsyncMutex, RwLock};
 
 use crate::auth::{
     auth_client_builder_for_network, AuthClientBuilderFactory, AuthCredentialStore, AuthManager,
-    MicrosoftAuthProvider, MicrosoftEndpoints, YggdrasilAuthProvider,
+    KeyedRefreshLocks, MicrosoftAuthProvider, MicrosoftEndpoints, YggdrasilAuthProvider,
 };
 use crate::error::{DmcError, DmcResult};
 use crate::events::EventBus;
@@ -40,26 +40,40 @@ use crate::storage::{
 };
 use crate::types::{AppConfig, NetworkSettings};
 
+/// 凭据仓库与数据库运行生命周期的适配器。
 pub use adapters::{DbRunLifecycleHook, VaultAuthCredentialStore};
 
 /// 核心脱管游戏进程管理器别名。
 pub type ProcessManager = ProcessLauncher;
 
+/// 认证客户端共同使用的网络配置和代理凭据。
 pub(super) type LiveAuthNetworkState = Arc<StdRwLock<(NetworkSettings, Option<ProxyCredentials>)>>;
 
+/// 完整应用持有的持久化仓库与认证服务。
 pub(super) struct PersistentState {
     /// 在持久化 `AppCore` 全生命周期内持有 `<AppDir>/run/app.lock`，阻止多进程并发写库。
     pub(super) _app_lock: AppLock,
+    /// 应用目录与游戏数据根。
     pub(super) paths: FsPaths,
+    /// 全局配置文件仓库。
     pub(super) config_store: ConfigStore,
+    /// 本地状态数据库。
     pub(super) db: Arc<AppDb>,
+    /// 正式实例配置仓库。
     pub(super) instance_store: InstanceStore,
+    /// 加密凭据仓库。
     pub(super) vault: Arc<CredentialVault>,
+    /// 认证凭据读写适配器。
     pub(super) auth_store: Arc<VaultAuthCredentialStore>,
+    /// 多账号认证协调器。
     pub(super) auth_manager: Arc<AuthManager>,
+    /// 微软登录提供方。
     pub(super) microsoft_auth: Arc<MicrosoftAuthProvider>,
+    /// 外置登录提供方。
     pub(super) yggdrasil_auth: Arc<YggdrasilAuthProvider>,
+    /// 认证客户端当前网络配置。
     pub(super) live_auth_network: LiveAuthNetworkState,
+    /// 将运行生命周期写入数据库的回调。
     pub(super) run_hook: Arc<DbRunLifecycleHook>,
 }
 
@@ -68,6 +82,7 @@ pub(super) struct PersistentState {
 pub struct AppCore {
     config: Arc<RwLock<AppConfig>>,
     config_commit_lock: Arc<AsyncMutex<()>>,
+    cred_key_locks: KeyedRefreshLocks,
     events: EventBus,
     redactor: Arc<Redactor>,
     net_client: NetClient,
@@ -107,6 +122,7 @@ impl AppCore {
         let instance_store = InstanceStore::new(paths.clone(), Arc::clone(&db))?;
         // 补清上次删除实例中途崩溃留下的 `.deleting-*` 目录，避免残留垃圾占位。
         instance_store.recover_pending_deletions()?;
+        instance_store.recover_save_restores_on_open()?;
 
         let redactor = Arc::new(Redactor::default());
         let vault = Arc::new(CredentialVault::open(
@@ -154,6 +170,7 @@ impl AppCore {
         Ok(Self {
             config: Arc::new(RwLock::new(config)),
             config_commit_lock: Arc::new(AsyncMutex::new(())),
+            cred_key_locks: KeyedRefreshLocks::default(),
             events,
             redactor,
             net_client,
@@ -193,6 +210,7 @@ impl AppCore {
         Self {
             config: Arc::new(RwLock::new(config)),
             config_commit_lock: Arc::new(AsyncMutex::new(())),
+            cred_key_locks: KeyedRefreshLocks::default(),
             events,
             redactor,
             net_client,
@@ -209,6 +227,7 @@ impl AppCore {
         Self::new(AppConfig::default())
     }
 
+    /// 访问持久化服务，临时核心实例没有这些服务。
     pub(super) fn persistent(&self) -> DmcResult<&Arc<PersistentState>> {
         self.persistent.as_ref().ok_or_else(|| {
             DmcError::internal(

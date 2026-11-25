@@ -3,7 +3,7 @@
 //! 负责将当前运行环境统一映射为 Mojang / Adoptium 所需的平台标识，并在 Apple Silicon
 //! Mac 上探测 Rosetta 2 转译层是否就绪（供 `MC <= 1.18.2` 旧版兼容提示使用）。
 
-use std::path::Path;
+use std::{path::Path, sync::OnceLock};
 
 use crate::types::TargetArch;
 
@@ -121,13 +121,37 @@ pub fn detect_rosetta_status(platform: HostPlatform) -> RosettaStatus {
         return RosettaStatus::NotApplicable;
     }
 
+    static INSTALLED: OnceLock<()> = OnceLock::new();
+    if INSTALLED.get().is_some() || rosetta_available() {
+        INSTALLED.get_or_init(|| ());
+        RosettaStatus::Installed
+    } else {
+        RosettaStatus::Missing {
+            install_command: ROSETTA_INSTALL_CMD.to_string(),
+        }
+    }
+}
+
+/// 将 Rosetta 系统文件与子进程探测移至阻塞线程，缓存已安装状态。
+pub(crate) async fn detect_rosetta_status_async(
+    platform: HostPlatform,
+) -> crate::DmcResult<RosettaStatus> {
+    if !platform.is_apple_silicon() {
+        return Ok(RosettaStatus::NotApplicable);
+    }
+    tokio::task::spawn_blocking(move || detect_rosetta_status(platform))
+        .await
+        .map_err(|err| crate::DmcError::internal(format!("Rosetta 状态探测任务失败: {err}")))
+}
+
+fn rosetta_available() -> bool {
     // 优先检查系统固定路径，零子进程开销即可确认大多数已装环境。
     let rosetta_paths = [
         "/Library/Apple/usr/share/rosetta/rosetta",
         "/Library/Apple/System/Library/LaunchDaemons/com.apple.oahd.plist",
     ];
     if rosetta_paths.iter().any(|p| Path::new(p).exists()) {
-        return RosettaStatus::Installed;
+        return true;
     }
 
     // 若系统升级调整了内部文件路径，则回退实际执行一次极轻量的 x86_64 `/usr/bin/true` 探测。
@@ -140,12 +164,10 @@ pub fn detect_rosetta_status(platform: HostPlatform) -> RosettaStatus {
             .status()
         {
             if status.success() {
-                return RosettaStatus::Installed;
+                return true;
             }
         }
     }
 
-    RosettaStatus::Missing {
-        install_command: ROSETTA_INSTALL_CMD.to_string(),
-    }
+    false
 }

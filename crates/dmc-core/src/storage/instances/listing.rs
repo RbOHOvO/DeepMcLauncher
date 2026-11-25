@@ -30,6 +30,32 @@ pub struct InstanceListOutcome {
 }
 
 impl InstanceStore {
+    /// 应用启动时恢复未运行实例的存档覆盖；异常日志留给实例维护入口处理。
+    pub(crate) fn recover_save_restores_on_open(&self) -> DmcResult<()> {
+        use crate::mc::saves::recover_pending_save_restore;
+        use crate::storage::InstanceLockManager;
+        let base = self.base()?;
+        for entry in fs::read_dir(self.paths.instances_dir())? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(id) = name.to_str().filter(|id| validate_id(id).is_ok()) else {
+                continue;
+            };
+            if base.child(id).is_err() {
+                continue;
+            }
+            let Some(_guard) = InstanceLockManager.try_acquire(id)? else {
+                continue;
+            };
+            if self.db.list_active_for_instance(id)?.is_empty() {
+                if let Err(err) = recover_pending_save_restore(&entry.path()) {
+                    tracing::warn!(instance_id = id, code = %err.code, "Save restore recovery deferred");
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// 严格模式列出全部实例（遇到任一损坏实例即返回其错误，保持旧接口契约兼容）。
     pub fn list_instances(&self) -> DmcResult<Vec<InstanceConfig>> {
         let outcome = self.list_instances_with_diagnostics()?;

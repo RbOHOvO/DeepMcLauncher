@@ -13,30 +13,42 @@
 //! - `mirrors`：Mojang 官方源与 BMCLAPI 路由重写及独立 `CancellationToken` 注册表；
 //! - `downloader`：多源并发故障转移、64 KiB 流式哈希校验与 100ms 节流进度聚合。
 
+/// 可热更新的统一网络客户端。
 pub mod client;
+/// 可选的 DNS-over-HTTPS 解析器。
 pub mod doh;
+/// 多源并发下载器。
 pub mod downloader;
+/// 全局带宽限制器。
 pub mod limiter;
+/// 下载镜像配置和切换。
 pub mod mirrors;
+/// 代理配置和网络诊断脱敏。
 pub mod proxy;
 
 #[cfg(test)]
 mod tests;
 
+/// 客户端与默认网络超时。
 pub use client::{
     NetClient, PreparedNetworkRebuild, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT,
 };
+/// DNS-over-HTTPS 配置与默认端点。
 pub use doh::{DohConfig, DEFAULT_DOH_JSON_ENDPOINT};
+/// 下载接口、校验及节流参数。
 pub use downloader::{
     part_path_for, verify_file_hash, DownloaderConfig, MultiSourceDownloader,
     DEFAULT_CHUNK_IDLE_TIMEOUT, DEFAULT_PROGRESS_INTERVAL,
 };
+/// 共享带宽限制器。
 pub use limiter::BandwidthLimiter;
+/// 官方镜像和 BMCLAPI 镜像接口及参数。
 pub use mirrors::{
     ActiveMirrorSnapshot, BmclapiMirror, MirrorRegistry, MojangOfficialMirror,
     DEFAULT_BMCLAPI_429_BASE_BACKOFF, DEFAULT_BMCLAPI_BASE_URL, MAX_429_BACKOFF,
 };
+/// 代理认证和 URL 脱敏接口。
 pub use proxy::{
-    normalize_polite_user_agent, redact_url_userinfo, sanitize_reqwest_error, ProxyCredentials,
-    DEFAULT_USER_AGENT_PREFIX,
+    normalize_polite_user_agent, redact_url_for_diagnostics, redact_url_userinfo,
+    sanitize_reqwest_error, ProxyCredentials, DEFAULT_USER_AGENT_PREFIX,
 };

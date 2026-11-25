@@ -232,3 +232,34 @@ fn current_user_dpapi_and_extra_ace_rejection_for_both_files() {
         );
     }
 }
+
+#[test]
+fn vault_open_redacts_raw_and_wrapped_secrets_but_preserves_origins() {
+    let dir = tempfile::tempdir().unwrap();
+    let redactor = Arc::new(Redactor::default());
+    let vault = CredentialVault::open(dir.path(), redactor.clone()).unwrap();
+    let origin = "https://api.openai.com:443";
+    vault.update_batch(&[
+        VaultOp::set("ai_profile:test:rev:origin", RedactedSecret::new(origin)),
+        VaultOp::set("ai_profile:test:rev", RedactedSecret::new("vault-raw-profile-token")),
+        VaultOp::set_unredacted("ai_profile:legacy", RedactedSecret::new(
+            r#"{"origin":"https://api.openai.com:443","api_key":"wrapped-key-value","access_token":"wrapped-access-value","refresh_token":"wrapped-refresh-value","secret":"wrapped-secret-value"}"#,
+        )),
+    ]).unwrap();
+    for redactor in [redactor, Arc::new(Redactor::default())] {
+        let reopened = CredentialVault::open(dir.path(), redactor.clone()).unwrap();
+        assert_eq!(redactor.redact_line(origin), origin);
+        for secret in [
+            "vault-raw-profile-token",
+            "wrapped-key-value",
+            "wrapped-access-value",
+            "wrapped-refresh-value",
+            "wrapped-secret-value",
+        ] {
+            assert!(!redactor.redact_line(secret).contains(secret));
+        }
+        reopened.get("ai_profile:test:rev:origin").unwrap();
+        reopened.get_many(["ai_profile:test:rev:origin"]).unwrap();
+        assert_eq!(redactor.redact_line(origin), origin);
+    }
+}

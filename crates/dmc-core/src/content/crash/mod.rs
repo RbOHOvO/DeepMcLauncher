@@ -1,23 +1,31 @@
 //! 离线联合诊断、堆栈反查与崩溃导出共用的有界证据采集。
 
 mod bundle;
+/// 日志安全解码与脱敏。
+pub(crate) mod log_text;
 mod rules;
+mod sources;
 
-use self::bundle::{instance_root, is_link, redact_lines, write_redacted_lines};
-use crate::error::{DmcError, DmcResult};
-use crate::security::{RedactionExit::ToolResult, Redactor};
-use crate::storage::validate_id;
+/// 携带数据库运行记录导出指定运行的崩溃报告。
+pub(crate) use bundle::export_crash_bundle_for_run;
+/// 构建脱敏崩溃 ZIP 所用的请求、结果和执行入口。
 pub use bundle::{export_redacted_crash_bundle, CrashBundleExportResult, CrashBundleRequest};
-use regex::Regex;
-use rules::Evidence;
+/// 离线崩溃规则及其建议操作。
 pub use rules::{CrashFinding, CrashRuleId, SuggestedAction, SuggestedActionKind};
-use serde::{Deserialize, Serialize};
+
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File, Metadata};
-use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::LazyLock;
-use std::time::SystemTime;
+
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+
+use self::log_text::{redact_lines, write_redacted_lines};
+use self::rules::Evidence;
+use self::sources::{instance_root, sources};
+use crate::error::DmcResult;
+use crate::security::{RedactionExit::ToolResult, Redactor};
+use crate::types::ActiveRunRecord;
 
 /// 可独立由体检索引生成的 Mod 与 Java 包名对应关系。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,10 +93,19 @@ pub fn analyze_crash(
     input: &CrashAnalyzeInput,
     redactor: &Redactor,
 ) -> DmcResult<CrashAnalysisReport> {
+    analyze_crash_for_run(input, redactor, None)
+}
+
+/// 用已校验归属的运行记录限制崩溃证据时间和 JVM 进程。
+pub(crate) fn analyze_crash_for_run(
+    input: &CrashAnalyzeInput,
+    redactor: &Redactor,
+    run: Option<&ActiveRunRecord>,
+) -> DmcResult<CrashAnalysisReport> {
     let root = instance_root(&input.instance_root)?;
     let mut texts = Vec::new();
-    for source in sources(&root, input.run_id.as_deref(), 1, 1)? {
-        let Some(file) = open_instance_file(&root, &source.path)? else {
+    for source in sources(&root, input.run_id.as_deref(), run, 1, 1)? {
+        let Some(file) = source.open(&root)? else {
             continue;
         };
         let mut text = Vec::new();
@@ -235,158 +252,6 @@ fn stack_class(line: &str) -> Option<&str> {
         return method.as_str().rsplit_once('.').map(|(class, _)| class);
     }
     captures.name("cause").map(|cause| cause.as_str())
-}
-
-struct Source {
-    path: PathBuf,
-    tail: bool,
-    native: bool,
-}
-
-fn instance_metadata(root: &Path, relative: &Path, dir: bool) -> io::Result<Option<Metadata>> {
-    let mut path = root.to_owned();
-    let mut parts = relative.components().peekable();
-    while let Some(std::path::Component::Normal(part)) = parts.next() {
-        path.push(part);
-        let meta = match fs::symlink_metadata(&path) {
-            Ok(meta) => meta,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        if is_link(&meta) {
-            return Ok(None);
-        }
-        if parts.peek().is_none() {
-            return Ok((if dir { meta.is_dir() } else { meta.is_file() }).then_some(meta));
-        }
-        if !meta.is_dir() {
-            return Ok(None);
-        }
-    }
-    Ok(None)
-}
-
-fn open_instance_file(root: &Path, relative: &Path) -> io::Result<Option<File>> {
-    let Some(_before) = instance_metadata(root, relative, false)? else {
-        return Ok(None);
-    };
-    let path = root.join(relative);
-    let mut options = File::options();
-    options.read(true);
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(bundle::read_flags());
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        options.custom_flags(0x00200000); // FILE_FLAG_OPEN_REPARSE_POINT
-    }
-    let file = match options.open(&path) {
-        Ok(file) => file,
-        Err(error)
-            if error.kind() == io::ErrorKind::NotFound
-                || instance_metadata(root, relative, false)?.is_none() =>
-        {
-            return Ok(None)
-        }
-        Err(error) => return Err(error),
-    };
-    let after = file.metadata()?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if (_before.dev(), _before.ino()) != (after.dev(), after.ino()) {
-            return Ok(None);
-        }
-    }
-    if !after.is_file() || is_link(&after) || instance_metadata(root, relative, false)?.is_none() {
-        return Ok(None);
-    }
-    match path.canonicalize() {
-        Ok(real) if real == path => Ok(Some(file)),
-        Ok(_) => Ok(None),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
-    }
-}
-
-fn recent_files(
-    root: &Path,
-    dirs: &[&str],
-    limit: usize,
-    filter: impl Fn(&str) -> bool,
-) -> io::Result<Vec<PathBuf>> {
-    let mut latest = Vec::new();
-    for dir in dirs {
-        let dir = Path::new(dir);
-        if !dir.as_os_str().is_empty() && instance_metadata(root, dir, true)?.is_none() {
-            continue;
-        }
-        let entries = match fs::read_dir(root.join(dir)) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            result => result?,
-        };
-        for entry in entries {
-            let relative = dir.join(entry?.file_name());
-            if !relative
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(&filter)
-            {
-                continue;
-            }
-            if let Some(meta) = instance_metadata(root, &relative, false)? {
-                latest.push((meta.modified().unwrap_or(SystemTime::UNIX_EPOCH), relative));
-                latest.sort_unstable();
-                if latest.len() > limit {
-                    latest.remove(0);
-                }
-            }
-        }
-    }
-    Ok(latest.into_iter().rev().map(|(_, path)| path).collect())
-}
-
-fn sources(
-    root: &Path,
-    run_id: Option<&str>,
-    reports: usize,
-    native: usize,
-) -> DmcResult<Vec<Source>> {
-    let mut sources = Vec::new();
-    for (dirs, count, native) in [
-        (&["crash-reports"][..], reports, false),
-        (&["", "logs"][..], native, true),
-    ] {
-        let paths = recent_files(root, dirs, count, |name| {
-            if native {
-                name.starts_with("hs_err_pid") && name.ends_with(".log")
-            } else {
-                name.ends_with(".txt")
-            }
-        })?;
-        sources.extend(paths.into_iter().map(|path| Source {
-            path,
-            tail: false,
-            native,
-        }));
-    }
-    sources.push(Source {
-        path: "logs/latest.log".into(),
-        tail: true,
-        native: false,
-    });
-    if let Some(id) = run_id {
-        validate_id(id).map_err(|_| DmcError::invalid_params("Invalid crash evidence run_id"))?;
-        sources.push(Source {
-            path: Path::new(".dmc/game_logs").join(format!("{id}.log")),
-            tail: true,
-            native: false,
-        });
-    }
-    Ok(sources)
 }
 
 #[cfg(test)]

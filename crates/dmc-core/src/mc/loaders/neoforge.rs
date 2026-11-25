@@ -8,7 +8,9 @@ use std::path::PathBuf;
 use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 
-use super::{default_http_client, fetch_text_cancellable, StandardProfileJson};
+use super::{
+    canonical_maven_url, default_http_client, fetch_text_cancellable, StandardProfileJson,
+};
 use crate::error::{DmcError, DmcResult, ErrorCode};
 use crate::mc::manifest::maven_coord_to_rel_path;
 use crate::net::NetClient;
@@ -149,75 +151,97 @@ impl ModLoader for NeoForgeLoader {
 
         let base = self.maven_base_url.trim_end_matches('/');
         let ver = &req.loader_version;
-        let coord = format!("net.neoforged:neoforge:{ver}:installer");
-        let rel = maven_coord_to_rel_path(&coord)?;
-        let installer_url = format!("{base}/{rel}");
-        let installer_path: PathBuf = req.pool_dir.join("libraries").join(&rel);
 
         // 先探测可选的远端预展开 `profile.json`；若是用户主动取消必须显式向上返回，绝不能被回退分支吞掉。
         let profile_url = format!("{base}/net/neoforged/neoforge/{ver}/profile.json");
-        match fetch_text_cancellable(&self.client, &profile_url, &cancel).await {
-            Ok(body) => {
-                if let Ok(profile) = serde_json::from_str::<StandardProfileJson>(&body) {
-                    let mut libs = Vec::with_capacity(profile.libraries.len());
-                    for lib in profile.libraries {
-                        let lib_rel = maven_coord_to_rel_path(&lib.name)?;
-                        let maven_root = lib.url.as_deref().unwrap_or(base).trim_end_matches('/');
-                        libs.push(LoaderLibrary {
-                            name: lib.name,
-                            path: req.pool_dir.join("libraries").join(&lib_rel),
-                            url: Some(format!("{maven_root}/{lib_rel}")),
-                            sha1: lib.sha1,
-                            size: lib.size,
-                        });
-                    }
-                    let (extra_jvm_args, extra_game_args) = match profile.arguments {
-                        Some(args) => (args.jvm, args.game),
-                        None => (Vec::new(), Vec::new()),
-                    };
-                    return Ok(LoaderProfilePatch {
-                        loader: LoaderKind::NeoForge,
-                        loader_version: ver.clone(),
-                        main_class: profile.main_class,
-                        libraries: libs,
-                        extra_jvm_args,
-                        extra_game_args,
-                        recommended_companion_mods: Vec::new(),
-                    });
-                }
-            }
+        let profile = match fetch_text_cancellable(&self.client, &profile_url, &cancel).await {
+            Ok(body) => serde_json::from_str::<StandardProfileJson>(&body).ok(),
             Err(err) if err.code == ErrorCode::Cancelled => return Err(err),
-            Err(_) => {}
-        }
-
-        // 无预展开 `profile.json` 时，回退为指向官方 installer JAR 的标准 `BootstrapLauncher` 补丁。
-        Ok(LoaderProfilePatch {
-            loader: LoaderKind::NeoForge,
-            loader_version: ver.clone(),
-            main_class: "cpw.mods.bootstraplauncher.BootstrapLauncher".to_string(),
-            libraries: vec![LoaderLibrary {
-                name: coord,
-                path: installer_path,
-                url: Some(installer_url),
-                sha1: None,
-                size: None,
-            }],
-            extra_jvm_args: vec![
-                "-Djava.net.preferIPv6Addresses=system".to_string(),
-                format!(
-                    "-DlibraryDirectory={}",
-                    req.pool_dir.join("libraries").display()
-                ),
-            ],
-            extra_game_args: vec![
-                "--launchTarget".to_string(),
-                "forgeclient".to_string(),
-                "--fml.neoForgeVersion".to_string(),
-                ver.clone(),
-                "--fml.mcVersion".to_string(),
-                req.mc_version.clone(),
-            ],
-            recommended_companion_mods: Vec::new(),
-        })
+            Err(_) => None,
+        };
+        build_profile(req, profile)
     }
 }
+
+fn build_profile(
+    req: &LoaderInstallRequest,
+    profile: Option<StandardProfileJson>,
+) -> DmcResult<LoaderProfilePatch> {
+    let ver = &req.loader_version;
+    if let Some(profile) = profile {
+        let mut libs = Vec::with_capacity(profile.libraries.len());
+        for lib in profile.libraries {
+            let lib_rel = maven_coord_to_rel_path(&lib.name)?;
+            let maven_root = lib
+                .url
+                .as_deref()
+                .filter(|url| !url.is_empty())
+                .unwrap_or(NEOFORGE_MAVEN_BASE_URL)
+                .trim_end_matches('/');
+            let url = canonical_maven_url(
+                &format!("{maven_root}/{lib_rel}"),
+                NEOFORGE_MAVEN_BASE_URL,
+                &lib_rel,
+            );
+            libs.push(LoaderLibrary {
+                name: lib.name,
+                path: req.pool_dir.join("libraries").join(&lib_rel),
+                url: Some(url),
+                sha1: lib.sha1,
+                size: lib.size,
+            });
+        }
+        let (extra_jvm_args, extra_game_args) = match profile.arguments {
+            Some(args) => (args.jvm, args.game),
+            None => (Vec::new(), Vec::new()),
+        };
+        return Ok(LoaderProfilePatch {
+            loader: LoaderKind::NeoForge,
+            loader_version: ver.clone(),
+            main_class: profile.main_class,
+            libraries: libs,
+            extra_jvm_args,
+            extra_game_args,
+            recommended_companion_mods: Vec::new(),
+        });
+    }
+
+    let coord = format!("net.neoforged:neoforge:{ver}:installer");
+    let rel = maven_coord_to_rel_path(&coord)?;
+    let installer_url = format!("{NEOFORGE_MAVEN_BASE_URL}/{rel}");
+    let installer_path: PathBuf = req.pool_dir.join("libraries").join(&rel);
+
+    // 无预展开 `profile.json` 时，回退为指向官方 installer JAR 的标准 `BootstrapLauncher` 补丁。
+    Ok(LoaderProfilePatch {
+        loader: LoaderKind::NeoForge,
+        loader_version: ver.clone(),
+        main_class: "cpw.mods.bootstraplauncher.BootstrapLauncher".to_string(),
+        libraries: vec![LoaderLibrary {
+            name: coord,
+            path: installer_path,
+            url: Some(installer_url),
+            sha1: None,
+            size: None,
+        }],
+        extra_jvm_args: vec![
+            "-Djava.net.preferIPv6Addresses=system".to_string(),
+            format!(
+                "-DlibraryDirectory={}",
+                req.pool_dir.join("libraries").display()
+            ),
+        ],
+        extra_game_args: vec![
+            "--launchTarget".to_string(),
+            "forgeclient".to_string(),
+            "--fml.neoForgeVersion".to_string(),
+            ver.clone(),
+            "--fml.mcVersion".to_string(),
+            req.mc_version.clone(),
+        ],
+        recommended_companion_mods: Vec::new(),
+    })
+}
+
+#[cfg(test)]
+#[path = "neoforge_tests.rs"]
+mod tests;

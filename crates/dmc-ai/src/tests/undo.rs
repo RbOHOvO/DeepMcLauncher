@@ -324,7 +324,7 @@ async fn formal_mod_install_records_before_fingerprint_and_detects_mid_turn_manu
         )
         .await
         .unwrap();
-    first.mutation.unwrap().record(&mut tracker);
+    first.mutation.unwrap().record(&core, &mut tracker).await;
     assert!(!tracker.turn_ref(id).unwrap().interrupted_by_external_write);
 
     // Player manually replaces mods/demo.jar in Finder/Explorer without bumping mutation_rev.
@@ -348,7 +348,7 @@ async fn formal_mod_install_records_before_fingerprint_and_detects_mid_turn_manu
         )
         .await
         .unwrap();
-    second.mutation.unwrap().record(&mut tracker);
+    second.mutation.unwrap().record(&core, &mut tracker).await;
     let mut anchor = tracker.turn_ref(id).unwrap().clone();
     assert!(anchor.interrupted_by_external_write);
     assert_eq!(
@@ -357,4 +357,76 @@ async fn formal_mod_install_records_before_fingerprint_and_detects_mid_turn_manu
             message: EXTERNAL_WRITE_HINT.into()
         }
     );
+}
+
+#[tokio::test]
+async fn first_touch_rejects_both_modified_and_new_external_files() {
+    use std::sync::Arc;
+
+    use crate::diary::SessionScope;
+    use crate::llm_sse::StreamToolCall;
+    use crate::scheduler::{ToolBatch, ToolBatchScheduler};
+    use crate::tools::{encode_tool_name, FrozenTools};
+    use serde_json::json;
+    use tokio_util::sync::CancellationToken;
+
+    for (id, touched, existed) in [
+        ("undo_first_touch_b", "config/b.toml", true),
+        ("undo_first_touch_c", "config/c.toml", false),
+    ] {
+        let (_temp, core) = fixture(id).await;
+        let core = Arc::new(core);
+        let root = core.instance_dir(id).unwrap();
+        if existed {
+            fs::write(root.join(touched), "initial").unwrap();
+        }
+        let workbench = crate::AiWorkbench::new(Arc::clone(&core));
+        let mut session = workbench
+            .open_or_create_session(&SessionScope::Global, id)
+            .unwrap();
+        let scheduler = ToolBatchScheduler::new(Arc::clone(&core), FrozenTools::build_default());
+        let mut tracker = TurnUndoTracker::new("same_turn");
+        for (index, (path, before, after)) in [
+            (TARGET, "setting = 0", "setting = 1"),
+            (touched, "external", "ai final"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if index == 1 {
+                fs::write(root.join(touched), "external").unwrap();
+            }
+            let calls = [StreamToolCall {
+                id: format!("call_{index}"),
+                index: 0,
+                name: encode_tool_name("workspace.edit"),
+                arguments: json!({"instance_id": id, "rel_path": path, "old": before, "new": after}),
+            }];
+            let result = scheduler
+                .run_batch(
+                    ToolBatch {
+                        session_id: id,
+                        turn_id: "same_turn",
+                        calls: &calls,
+                    },
+                    &mut session.diary,
+                    &mut tracker,
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+            assert!(result.stopped.is_none());
+            assert_eq!(fs::read_to_string(root.join(path)).unwrap(), after);
+            assert_eq!(
+                tracker.turn_ref(id).unwrap().interrupted_by_external_write,
+                index == 1
+            );
+        }
+        let mut anchor = tracker.turn_ref(id).unwrap().clone();
+        assert!(matches!(
+            workbench.undo_turn(&mut anchor).await.unwrap(),
+            TurnUndoOutcome::InterruptedByExternalWrite { .. }
+        ));
+        assert_eq!(fs::read_to_string(root.join(touched)).unwrap(), "ai final");
+    }
 }

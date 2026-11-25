@@ -267,6 +267,7 @@ async fn dispatch_uses_trusted_session_and_never_decodes_session_from_params() {
         ErrorCode::InvalidParams
     );
     let schemas = crate::commands::export_command_schemas(None).unwrap();
+    assert_eq!(schemas["artifact.read"]["offline_supported"], false);
     assert!(schemas["artifact.read"]["params_schema"]["properties"]
         .get("session_id")
         .is_none());
@@ -337,4 +338,72 @@ fn read_artifact_page_enforces_line_and_page_byte_budgets() {
     assert_eq!(collected.len(), 20);
     assert!(collected[0].starts_with("00:"));
     assert!(collected[19].starts_with("19:"));
+}
+
+#[tokio::test]
+async fn artifact_fork_copies_only_selected_owned_ids() {
+    let temp = tempfile::tempdir().unwrap();
+    let paths = FsPaths::from_roots(temp.path().join("app"), temp.path().join("data"));
+    let core = AppCore::open(paths).unwrap();
+    let selected = core
+        .write_redacted_artifact("source", "selected")
+        .await
+        .unwrap()
+        .artifact_id;
+    let skipped = core
+        .write_redacted_artifact("source", "unlisted")
+        .await
+        .unwrap()
+        .artifact_id;
+    let foreign = core
+        .write_redacted_artifact("other", "foreign")
+        .await
+        .unwrap()
+        .artifact_id;
+    let ids = [selected.clone(), selected.clone(), foreign.clone()];
+    assert_eq!(
+        core.clone_artifacts_for_fork("source", "fork", &ids)
+            .await
+            .unwrap(),
+        std::slice::from_ref(&selected)
+    );
+    let store = core.artifact_store().unwrap();
+    assert_eq!(
+        store
+            .read_artifact_page("fork", &selected, 0, 10)
+            .unwrap()
+            .lines,
+        ["selected"]
+    );
+    for id in [skipped, foreign] {
+        assert_eq!(
+            store
+                .read_artifact_page("fork", &id, 0, 10)
+                .unwrap_err()
+                .code,
+            ErrorCode::SandboxViolation
+        );
+    }
+}
+
+#[tokio::test]
+async fn mutate_config_merges_updates_and_returns_its_committed_state() {
+    let temp = tempfile::tempdir().unwrap();
+    let paths = FsPaths::from_roots(temp.path().join("app"), temp.path().join("data"));
+    let core = AppCore::open(paths.clone()).unwrap();
+    let (mirror, network) = tokio::join!(
+        core.mutate_config(|config| {
+            config.mirrors.bmclapi.enabled = true;
+            Ok(())
+        }),
+        core.mutate_config(|config| {
+            config.network.max_concurrency = 3;
+            Ok(())
+        }),
+    );
+    assert!(mirror.unwrap().mirrors.bmclapi.enabled);
+    assert_eq!(network.unwrap().network.max_concurrency, 3);
+    let saved = ConfigStore::new(&paths.app_dir).load().unwrap();
+    assert!(saved.mirrors.bmclapi.enabled);
+    assert_eq!(saved.network.max_concurrency, 3);
 }

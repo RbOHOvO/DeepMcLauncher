@@ -137,7 +137,7 @@ pub async fn execute_turn_undo(
     core: &AppCore,
     turn_ref: &mut TurnSnapshotRefRecord,
 ) -> DmcResult<TurnUndoOutcome> {
-    if turn_ref.interrupted_by_external_write {
+    if !evaluate_can_undo(core, turn_ref).await? {
         return Ok(interrupted(turn_ref));
     }
     let expected = turn_ref.clone();
@@ -147,29 +147,59 @@ pub async fn execute_turn_undo(
             &turn_ref.instance_id,
             &turn_ref.snapshot_id,
             false,
-            move |root| {
-                let current = reader.load_instance(&expected.instance_id)?;
-                if current.mutation_rev != expected.last_rev
-                    || !fingerprints_match(root, &expected)?
-                {
-                    return Ok(false);
-                }
-                match reader.snapshot_manager().untouched_snapshot_matches(
-                    root,
-                    &expected.instance_id,
-                    &expected.snapshot_id,
-                    &expected.target_fingerprints,
-                ) {
-                    Err(err) if err.code == ErrorCode::SandboxViolation => Ok(false),
-                    result => result,
-                }
-            },
+            move |root| matches_current_state(&reader, root, &expected),
         )
         .await?;
     Ok(match outcome {
         GuardedRollbackOutcome::RolledBack => TurnUndoOutcome::RolledBack,
         GuardedRollbackOutcome::GuardRejected => interrupted(turn_ref),
     })
+}
+
+/// 为会话视图和撤回入口使用同一份运行态、修订号及文件校验。
+pub(crate) async fn evaluate_can_undo(core: &AppCore, anchor: &TurnSnapshotRef) -> DmcResult<bool> {
+    if anchor.interrupted_by_external_write {
+        return Ok(false);
+    }
+    let (core, anchor) = (core.clone(), anchor.clone());
+    tokio::task::spawn_blocking(move || {
+        let root = core.instance_dir(&anchor.instance_id)?;
+        if !core
+            .db()?
+            .list_active_for_instance(&anchor.instance_id)?
+            .is_empty()
+            || root.join(".dmc/pending_op.json").try_exists()?
+        {
+            return Err(DmcError::instance_busy(
+                "实例正在运行或有未完成的写入，暂不能撤回。",
+            ));
+        }
+        matches_current_state(&core, &root, &anchor)
+    })
+    .await
+    .map_err(|_| DmcError::internal("撤回状态核验任务异常结束"))?
+}
+
+fn matches_current_state(core: &AppCore, root: &Path, anchor: &TurnSnapshotRef) -> DmcResult<bool> {
+    let current = match core.load_instance(&anchor.instance_id) {
+        // 已校验实例 ID；无效参数来自读取到的实例配置，缺失或 I/O 错误继续向上传递。
+        Err(error) if error.code == ErrorCode::InvalidParams => return Ok(false),
+        result => result?,
+    };
+    if !can_undo_turn(anchor, current.mutation_rev, false, false)
+        || !fingerprints_match(root, anchor)?
+    {
+        return Ok(false);
+    }
+    match core.snapshot_manager().untouched_snapshot_matches(
+        root,
+        &anchor.instance_id,
+        &anchor.snapshot_id,
+        &anchor.target_fingerprints,
+    ) {
+        Err(err) if err.code == ErrorCode::SandboxViolation => Ok(false),
+        result => result,
+    }
 }
 
 fn interrupted(turn_ref: &mut TurnSnapshotRef) -> TurnUndoOutcome {

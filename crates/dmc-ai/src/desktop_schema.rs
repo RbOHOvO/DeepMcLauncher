@@ -8,7 +8,6 @@ use serde_json::{json, Value};
 use crate::diary::{ForkOrigin, SessionScope};
 use crate::prompt::HostSummary;
 use crate::tools::canonical_json;
-use crate::undo::TurnSnapshotRefRecord;
 
 fn default_role() -> String {
     "primary".to_owned()
@@ -148,8 +147,14 @@ pub struct AiCancelParams {
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AiUndoTurnParams {
-    /// 待核验并回滚的连续修订段锚点。
-    pub turn_snapshot_ref: TurnSnapshotRefRecord,
+    /// 会话所属作用域。
+    pub scope: SessionScope,
+    /// 包含权威撤回记录的会话。
+    pub session_id: String,
+    /// 待撤回的玩家轮次。
+    pub turn_id: String,
+    /// 待回滚的正式实例。
+    pub instance_id: String,
 }
 
 /// 实时评估副本变更勾选卡参数。

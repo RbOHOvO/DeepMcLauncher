@@ -1,9 +1,11 @@
 //! `.part` 临时路径拼装、RFC 9110 `Content-Range` 边界校验与 `SHA-1`/`SHA-256` 完整性核验后原子转正。
 //!
-//! 全部下载落盘均遵循「先写 `<dest>.part` -> 校验长度与期望哈希 -> `rename` 原子覆盖目标路径」，保证游戏公共池与实例目录
+//! 全部下载落盘均先独占暂存，再校验长度与期望哈希，最后原子发布，保证游戏公共池与实例目录
 //! 永远不会残留下到一半的残损 JAR 或 JSON 清单。
 
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use reqwest::header::{HeaderMap, CONTENT_RANGE};
 use sha1::Sha1;
@@ -11,16 +13,21 @@ use sha2::{Digest, Sha256};
 use tokio::fs;
 
 use crate::error::DmcResult;
-use crate::net::downloader::MultiSourceDownloader;
+use crate::net::downloader::staging::blocking;
+use crate::storage::dir_handle::BoundTarget;
 use crate::storage::{sha1_file_sync, sha256_file_sync};
 use crate::types::{DownloadItem, HashSpec};
 
+/// 可逐块更新的下载内容哈希状态。
 pub(crate) enum StreamingHasher {
+    /// SHA-1 哈希状态。
     Sha1(Sha1),
+    /// SHA-256 哈希状态。
     Sha256(Sha256),
 }
 
 impl StreamingHasher {
+    /// 按期望摘要类型初始化哈希器。
     pub(crate) fn from_spec(spec: &HashSpec) -> Self {
         match spec {
             HashSpec::Sha1(_) => Self::Sha1(Sha1::new()),
@@ -28,6 +35,7 @@ impl StreamingHasher {
         }
     }
 
+    /// 累加新下载的数据块。
     pub(crate) fn update(&mut self, bytes: &[u8]) {
         match self {
             Self::Sha1(h) => h.update(bytes),
@@ -35,6 +43,7 @@ impl StreamingHasher {
         }
     }
 
+    /// 返回小写十六进制摘要。
     pub(crate) fn finalize_hex(self) -> String {
         match self {
             Self::Sha1(h) => hex::encode(h.finalize()),
@@ -109,17 +118,37 @@ pub(crate) fn validate_206_content_range(
     }
 }
 
-/// 生成目标文件对应的临时续传文件路径（在原路径末尾直接追加 `.part`，不破坏原文件扩展名）。
-pub fn part_path_for(dest_path: &Path) -> PathBuf {
-    let mut os = dest_path.as_os_str().to_os_string();
-    os.push(".part");
-    PathBuf::from(os)
+/// 下载器保留的独立暂存目录名。
+pub(super) const STAGING_DIR: &str = ".dmc-dl-stage";
+
+/// 以目标文件名的 SHA-256 生成单段续传检查点名称。
+pub(super) fn checkpoint_name(filename: &str) -> String {
+    format!("{}.part", hex::encode(Sha256::digest(filename.as_bytes())))
 }
 
+/// 归并相同目标的大小写变体。
+pub(super) fn destination_name_key(filename: &str) -> String {
+    if cfg!(any(windows, target_os = "macos")) {
+        filename.to_lowercase()
+    } else {
+        filename.to_owned()
+    }
+}
+
+/// 返回目标父目录下独立暂存区内的续传检查点路径。
+pub fn part_path_for(dest_path: &Path) -> PathBuf {
+    let filename = dest_path.file_name().unwrap_or_default().to_string_lossy();
+    dest_path
+        .with_file_name(STAGING_DIR)
+        .join(checkpoint_name(&filename))
+}
+
+/// 同步计算本地文件的 SHA-1 摘要。
 pub(crate) fn compute_file_sha1_sync(path: &Path) -> DmcResult<String> {
     sha1_file_sync(path)
 }
 
+/// 同步计算本地文件的 SHA-256 摘要。
 pub(crate) fn compute_file_sha256_sync(path: &Path) -> DmcResult<String> {
     sha256_file_sync(path)
 }
@@ -129,32 +158,67 @@ pub async fn verify_file_hash(path: &Path, expected: &HashSpec) -> DmcResult<boo
     crate::storage::verify_file_hash(path, expected).await
 }
 
-impl MultiSourceDownloader {
-    pub(crate) async fn verify_part_and_commit(
-        &self,
-        item: &DownloadItem,
-        part_path: &Path,
-        actual_len: u64,
-        precomputed_hex: Option<&str>,
-    ) -> DmcResult<bool> {
-        if let Some(exp_size) = item.expected_size {
-            if actual_len != exp_size {
-                return Ok(false);
-            }
+/// 校验在锁内打开的成品，返回已匹配的实际大小。
+pub(super) async fn matching_destination_size(
+    target: Arc<BoundTarget>,
+    item: &DownloadItem,
+) -> DmcResult<Option<u64>> {
+    let expected_size = item.expected_size;
+    let hash = item.hash.clone();
+    blocking(move || {
+        let Some((file, len)) = target.open()? else {
+            return Ok(None);
+        };
+        if expected_size.is_some_and(|size| len != size) {
+            return Ok(None);
         }
-        if let Some(ref spec) = item.hash {
-            let expected_hex = match spec {
-                HashSpec::Sha1(h) | HashSpec::Sha256(h) => h.trim(),
-            };
-            let matches = match precomputed_hex {
-                Some(actual) => actual.eq_ignore_ascii_case(expected_hex),
-                None => verify_file_hash(part_path, spec).await?,
-            };
-            if !matches {
-                return Ok(false);
-            }
+        let matches = match &hash {
+            Some(spec) => verify_open_file(file, spec).unwrap_or(false),
+            None => expected_size.is_some(),
+        };
+        Ok(matches.then_some(len))
+    })
+    .await
+}
+
+/// 直接校验当前暂存句柄，续传时在阻塞线程池上核对完整文件摘要。
+pub(super) async fn verify_staged_file(
+    item: &DownloadItem,
+    staged: &fs::File,
+    actual_len: u64,
+    precomputed_hex: Option<&str>,
+) -> DmcResult<bool> {
+    if item.expected_size.is_some_and(|size| actual_len != size) {
+        return Ok(false);
+    }
+    let Some(spec) = &item.hash else {
+        return Ok(true);
+    };
+    if let Some(actual) = precomputed_hex {
+        return Ok(actual.eq_ignore_ascii_case(expected_hex(spec)));
+    }
+    let file = staged.try_clone().await?.into_std().await;
+    let spec = spec.clone();
+    blocking(move || verify_open_file(file, &spec)).await
+}
+
+fn verify_open_file(mut file: std::fs::File, spec: &HashSpec) -> DmcResult<bool> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut hasher = StreamingHasher::from_spec(spec);
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            return Ok(hasher
+                .finalize_hex()
+                .eq_ignore_ascii_case(expected_hex(spec)));
         }
-        fs::rename(part_path, &item.dest_path).await?;
-        Ok(true)
+        hasher.update(&buffer[..read]);
+    }
+}
+
+fn expected_hex(spec: &HashSpec) -> &str {
+    match spec {
+        HashSpec::Sha1(hash) | HashSpec::Sha256(hash) => hash.trim(),
     }
 }

@@ -4,236 +4,49 @@
 //! - `resolve_l3_approval` 与 `resolve_ai_feedback` **仅作为进程内 Rust 方法暴露给 Tauri 窗口命令**，
 //!   绝不进入 `invoke_desktop`、`CommandDispatcher` 或本机 HTTP `/v1/call`，物理杜绝外部伪造审批。
 
+mod hubs;
+mod requests;
+
+/// 桌面宿主可订阅和补查的审批与 AI 反馈类型。
+pub use hubs::{
+    DesktopAiFeedbackEvent, DesktopApprovalHub, DesktopFeedbackHub, DesktopL3ApprovalEvent,
+    TOPIC_AI_FEEDBACK_REQUESTED, TOPIC_DESKTOP_L3_APPROVAL_REQUESTED,
+};
+
 use std::collections::BTreeMap;
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Duration;
 
-use async_trait::async_trait;
-use dmc_core::security::{RedactionExit, Redactor};
+use dmc_core::mc::InstanceSubdirKind;
+use dmc_core::security::RedactionExit;
 use dmc_core::{
     is_forbidden_http_command, AppCore, CallRequest, CommandDispatcher, DispatchChannel, DmcError,
-    DmcResult, EventBus, L3ApprovalHandler, L3ApprovalRequest, L3Decision,
+    DmcResult, L3ApprovalHandler, L3Decision,
 };
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::sync::{oneshot, Mutex};
 use tokio_util::sync::CancellationToken;
-use ulid::Ulid;
 
-use crate::cards::{FeedbackChannel, FeedbackReply, FeedbackRequest};
+use crate::cards::FeedbackChannel;
 use crate::diary::{redact_value, FeedbackDecision};
 use crate::AiWorkbench;
-
-/// 桌面端 L3 60 秒红框审批弹窗请求事件频道。
-pub const TOPIC_DESKTOP_L3_APPROVAL_REQUESTED: &str = "desktop.l3_approval_requested";
-
-/// 桌面端 AI 交互卡片（L2 审批 / 蓝图 / 副本 Diff / 熔断）请求事件频道。
-pub const TOPIC_AI_FEEDBACK_REQUESTED: &str = "ai.feedback_requested";
-
-const MAX_L3_TIMEOUT_SECS: u64 = 60;
-
-/// 发布至 `TOPIC_DESKTOP_L3_APPROVAL_REQUESTED` 的脱敏弹窗载荷。
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DesktopL3ApprovalEvent {
-    /// 本次服务端生成的唯一审批请求 ID。
-    pub request_id: String,
-    /// 触发审批的来源渠道（`desktop_ui` 或 `local_http_api`）。
-    pub channel: String,
-    /// 待审批的命令名。
-    pub command: String,
-    /// 已脱敏的目标路径或参数摘要。
-    pub target_summary: String,
-    /// 已脱敏的风险影响说明。
-    pub risk_summary: String,
-    /// 服务端强制倒计时秒数（最高 60 秒）。
-    pub fixed_timeout_secs: u64,
-}
-
-fn channel_label(channel: DispatchChannel) -> &'static str {
-    match channel {
-        DispatchChannel::DesktopUi => "desktop_ui",
-        DispatchChannel::LocalHttpApi => "local_http_api",
-        DispatchChannel::OfflineCli => "offline_cli",
-    }
-}
-
-struct PendingEntryGuard<'a, T> {
-    map: &'a StdMutex<BTreeMap<String, oneshot::Sender<T>>>,
-    id: String,
-}
-
-impl<T> Drop for PendingEntryGuard<'_, T> {
-    fn drop(&mut self) {
-        self.map
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.id);
-    }
-}
-
-/// 进程内 L3 60 秒红框审批中心（供桌面 UI、AI 工作台与本机 HTTP 渠道共用弹窗，决议口仅限进程内调用）。
-pub struct DesktopApprovalHub {
-    events: EventBus,
-    redactor: Arc<Redactor>,
-    pending: StdMutex<BTreeMap<String, oneshot::Sender<L3Decision>>>,
-}
-
-impl fmt::Debug for DesktopApprovalHub {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("DesktopApprovalHub")
-            .field("pending", &self.pending_count())
-            .finish_non_exhaustive()
-    }
-}
-
-impl DesktopApprovalHub {
-    /// 绑定核心事件总线与共享脱敏器创建审批中心。
-    pub fn new(events: EventBus, redactor: Arc<Redactor>) -> Self {
-        Self {
-            events,
-            redactor,
-            pending: StdMutex::new(BTreeMap::new()),
-        }
-    }
-
-    /// 当前挂起等待真人类确认的 L3 请求数量。
-    pub fn pending_count(&self) -> usize {
-        self.pending.lock().unwrap_or_else(|e| e.into_inner()).len()
-    }
-
-    /// 进程内专属 L3 审批决议入口（仅由桌面宿主 Tauri 命令调用，未挂起的 `request_id` 返回 `Ok(false)`）。
-    pub fn resolve_l3_approval(&self, request_id: &str, decision: L3Decision) -> DmcResult<bool> {
-        let sender = self
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(request_id);
-        Ok(sender.is_some_and(|tx| tx.send(decision).is_ok()))
-    }
-}
-
-#[async_trait]
-impl L3ApprovalHandler for DesktopApprovalHub {
-    async fn request_approval(&self, req: L3ApprovalRequest) -> DmcResult<L3Decision> {
-        let request_id = format!("l3_{}", Ulid::new());
-        let timeout_secs = req.fixed_timeout_secs.clamp(1, MAX_L3_TIMEOUT_SECS);
-        let (tx, rx) = oneshot::channel();
-        self.pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(request_id.clone(), tx);
-        let _cleanup = PendingEntryGuard {
-            map: &self.pending,
-            id: request_id.clone(),
-        };
-        let redact = |s: &str| self.redactor.redact_for_exit(RedactionExit::ToolResult, s);
-        let event = DesktopL3ApprovalEvent {
-            request_id,
-            channel: channel_label(req.channel).to_owned(),
-            command: redact(&req.command),
-            target_summary: redact(&req.target_summary),
-            risk_summary: redact(&req.risk_summary),
-            fixed_timeout_secs: timeout_secs,
-        };
-        self.events
-            .publish_typed(TOPIC_DESKTOP_L3_APPROVAL_REQUESTED, &event);
-        match tokio::time::timeout(Duration::from_secs(timeout_secs), rx).await {
-            Ok(Ok(decision)) => Ok(decision),
-            Ok(Err(_)) | Err(_) => Ok(L3Decision::Timeout),
-        }
-    }
-}
-
-/// 进程内 AI 交互卡片反馈中心（支持 L2 确认、蓝图、副本 Diff 勾选与熔断续跑卡片）。
-pub struct DesktopFeedbackHub {
-    events: EventBus,
-    redactor: Arc<Redactor>,
-    pending: StdMutex<BTreeMap<String, oneshot::Sender<FeedbackReply>>>,
-}
-
-impl fmt::Debug for DesktopFeedbackHub {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("DesktopFeedbackHub")
-            .field("pending", &self.pending_count())
-            .finish_non_exhaustive()
-    }
-}
-
-impl DesktopFeedbackHub {
-    /// 绑定核心事件总线与共享脱敏器创建卡片反馈中心。
-    pub fn new(events: EventBus, redactor: Arc<Redactor>) -> Self {
-        Self {
-            events,
-            redactor,
-            pending: StdMutex::new(BTreeMap::new()),
-        }
-    }
-
-    /// 当前挂起等待玩家响应的 AI 卡片数量。
-    pub fn pending_count(&self) -> usize {
-        self.pending.lock().unwrap_or_else(|e| e.into_inner()).len()
-    }
-
-    /// 进程内专属 AI 卡片反馈入口（仅由桌面宿主 Tauri 命令调用，未挂起的 `request_id` 返回 `Ok(false)`）。
-    pub fn resolve_ai_feedback(
-        &self,
-        request_id: &str,
-        decision: FeedbackDecision,
-        selected_items: Option<Vec<String>>,
-    ) -> DmcResult<bool> {
-        let sender = self
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(request_id);
-        let reply = FeedbackReply {
-            decision,
-            selected_items,
-        };
-        Ok(sender.is_some_and(|tx| tx.send(reply).is_ok()))
-    }
-}
-
-#[async_trait]
-impl FeedbackChannel for DesktopFeedbackHub {
-    async fn request_feedback(
-        &self,
-        req: FeedbackRequest,
-        cancel: CancellationToken,
-    ) -> DmcResult<FeedbackReply> {
-        let id = req.request_id.clone();
-        let (tx, rx) = oneshot::channel();
-        self.pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(id.clone(), tx);
-        let _cleanup = PendingEntryGuard {
-            map: &self.pending,
-            id,
-        };
-        let mut payload = serde_json::to_value(&req)?;
-        redact_value(&self.redactor, RedactionExit::ToolResult, &mut payload)?;
-        self.events
-            .publish_typed(TOPIC_AI_FEEDBACK_REQUESTED, &payload);
-        tokio::select! {
-            biased;
-            () = cancel.cancelled() => Ok(FeedbackReply::new(FeedbackDecision::Cancelled)),
-            res = rx => Ok(res.unwrap_or_else(|_| FeedbackReply::new(FeedbackDecision::Denied))),
-        }
-    }
-}
 
 /// 供 Tauri 桌面端直接持有的统一总控门面，收敛核心命令、`ai.*` 指令与不可伪造进程内审批。
 #[derive(Clone)]
 pub struct DesktopBridge {
+    /// 应用核心。
     pub(crate) core: Arc<AppCore>,
+    /// 会话与运行入口。
     pub(crate) workbench: Arc<AiWorkbench>,
+    /// 桌面核心命令调度器。
     pub(crate) desktop_dispatcher: Arc<CommandDispatcher>,
+    /// 进程内 L3 审批中心。
     pub(crate) approval_hub: Arc<DesktopApprovalHub>,
+    /// 进程内 AI 反馈中心。
     pub(crate) feedback_hub: Arc<DesktopFeedbackHub>,
+    /// 尚未完成结账的会话取消令牌。
     pub(crate) active_turns: Arc<StdMutex<BTreeMap<String, CancellationToken>>>,
-    pub(crate) profile_lock: Arc<Mutex<()>>,
+    in_flight_requests: Arc<StdMutex<BTreeMap<String, CancellationToken>>>,
 }
 
 impl fmt::Debug for DesktopBridge {
@@ -249,6 +62,7 @@ impl fmt::Debug for DesktopBridge {
 impl DesktopBridge {
     /// 基于共享 `AppCore` 装配桌面桥接门面，自动打通 L3 审批弹窗与 AI 卡片反馈通道。
     pub fn new(core: Arc<AppCore>) -> Self {
+        crate::desktop_ai_ops::retry_at_startup(&core);
         let events = core.events().clone();
         let redactor = Arc::clone(core.redactor());
         let approval_hub = Arc::new(DesktopApprovalHub::new(
@@ -274,7 +88,7 @@ impl DesktopBridge {
             approval_hub,
             feedback_hub,
             active_turns: Arc::new(StdMutex::new(BTreeMap::new())),
-            profile_lock: Arc::new(Mutex::new(())),
+            in_flight_requests: Arc::new(StdMutex::new(BTreeMap::new())),
         }
     }
 
@@ -333,6 +147,41 @@ impl DesktopBridge {
     ) -> DmcResult<bool> {
         self.feedback_hub
             .resolve_ai_feedback(request_id, decision, selected_items)
+    }
+
+    /// 补查仍可响应的 L3 审批弹窗。
+    pub fn pending_l3_approvals(&self) -> Vec<DesktopL3ApprovalEvent> {
+        self.approval_hub.pending_l3_approvals()
+    }
+
+    /// 补查未决的 AI 交互卡片。
+    pub fn pending_ai_feedbacks(&self) -> Vec<DesktopAiFeedbackEvent> {
+        self.feedback_hub.pending_ai_feedbacks()
+    }
+
+    /// 供桌面宿主原生「打开目录」按钮使用，仅返回沙盒内校验后的真实路径，不进入 AI 工具出口。
+    pub fn resolve_instance_subdir_host(
+        &self,
+        instance_id: &str,
+        kind: InstanceSubdirKind,
+    ) -> DmcResult<PathBuf> {
+        self.core.resolve_instance_subdir(instance_id, kind)
+    }
+
+    /// 由桌面宿主提供可信会话 ID，在既有会话内读取产物。
+    pub async fn invoke_desktop_for_session(
+        &self,
+        req: CallRequest,
+        session_id: &str,
+        cancel: CancellationToken,
+    ) -> DmcResult<Value> {
+        if req.command != "artifact.read" {
+            return self.invoke_desktop(req, cancel).await;
+        }
+        self.workbench.validate_registered_session(session_id)?;
+        self.desktop_dispatcher
+            .dispatch_for_session(req, cancel, session_id)
+            .await
     }
 
     /// 统一执行桌面端命令请求：`ai.*` 路由至内置 AI 工作台，其余转发至核心 `DesktopUi` 调度器。

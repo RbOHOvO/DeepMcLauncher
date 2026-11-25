@@ -16,15 +16,14 @@ pub mod search;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use ulid::Ulid;
-
-use crate::error::{DmcError, DmcResult};
+use crate::error::{DmcError, DmcResult, ErrorCode};
+use crate::storage::dir_handle::{BoundDir, BoundTarget};
 use crate::storage::{
-    clear_pending_op, compute_toml_fingerprint, sha256_file_sync, validate_id, write_pending_op,
-    AppDb, PendingOpItem, PendingOpJournal, SnapshotManager, TrashStore,
+    compute_toml_fingerprint, sha256_file_sync, validate_id, AppDb, PendingOpItem,
+    PendingOpJournal, SnapshotManager, SnapshotModEntry, TrashStore,
 };
 use crate::types::InstanceConfig;
 
@@ -34,25 +33,39 @@ use crate::types::SandboxAccessMode;
 
 const INSTANCE: &str = "instance.toml";
 
+/// 正式实例文件事务所需的锁域和存储依赖。
 pub(crate) struct Mutation<'a> {
+    /// 正式实例根目录。
     pub(crate) root: &'a Path,
+    /// 正式实例标识。
     pub(crate) id: &'a str,
+    /// 生成事务前快照的仓库。
     pub(crate) snapshots: &'a SnapshotManager,
+    /// 保存旧内容的回收区。
     pub(crate) trash: &'a TrashStore,
+    /// 运行状态与溯源数据库。
     pub(crate) db: &'a AppDb,
 }
 
+/// 一个待提交文件的旧指纹和变更内容。
 pub(crate) struct Change {
+    /// 实例内的相对目标。
     pub(crate) rel: String,
+    /// 旧文件 SHA-256，缺失时为空。
     pub(crate) old: Option<String>,
+    /// 新文件来源，删除时为空。
     pub(crate) new: Option<Replacement>,
-    // 外层有值表示旧文件有远端来源，内层记录经验证的地址。
+    /// 外层有值表示旧文件有远端来源，内层记录经验证的地址。
     pub(crate) remote: Option<Option<String>>,
 }
 
+/// 事务发布新文件的来源。
 pub(crate) enum Replacement {
+    /// 已准备好的内存内容。
     Bytes(Vec<u8>),
+    /// 暂存文件和期望的 SHA-256。
     File(PathBuf, String),
+    /// 同实例内的源相对路径和期望的 SHA-256。
     Rename(String, String),
 }
 
@@ -66,6 +79,7 @@ impl Replacement {
 }
 
 impl Mutation<'_> {
+    /// 校验实例 ID 并拒绝未完成事务或活跃进程。
     pub(crate) fn check(&self) -> DmcResult<()> {
         validate_id(self.id)?;
         if !self.db.list_active_for_instance(self.id)?.is_empty()
@@ -78,34 +92,49 @@ impl Mutation<'_> {
         Ok(())
     }
 
+    /// 在调用方持有实例锁时提交文件事务。
     pub(crate) fn commit(&self, kind: &str, changes: Vec<Change>) -> DmcResult<ModMutationResult> {
         self.commit_with_hints(kind, changes, BTreeMap::new())
     }
 
+    /// 携带已知远端溯源提交文件事务。
     pub(crate) fn commit_with_hints(
         &self,
+        kind: &str,
+        changes: Vec<Change>,
+        hints: BTreeMap<String, Option<String>>,
+    ) -> DmcResult<ModMutationResult> {
+        let bound = bind_mutation_root(self.root)?;
+        self.commit_bound(&bound, None, kind, changes, hints)
+    }
+
+    /// 复核已绑定实例目录的身份与预期配置指纹，然后提交事务。
+    pub(crate) fn commit_bound(
+        &self,
+        bound: &BoundDir,
+        expected_instance_fingerprint: Option<&str>,
         kind: &str,
         mut changes: Vec<Change>,
         mut hints: BTreeMap<String, Option<String>>,
     ) -> DmcResult<ModMutationResult> {
+        bound.verify()?;
         self.check()?;
-        let root = self.root.canonicalize()?;
-        let config_path = checked_path(&root, INSTANCE)?;
-        let mut text = String::new();
-        File::open(config_path)?
-            .take(4 * 1024 * 1024 + 1)
-            .read_to_string(&mut text)?;
-        let invalid = || DmcError::invalid_params("Invalid instance TOML");
-        if text.len() > 4 * 1024 * 1024 {
-            return Err(invalid());
+        let config_file = bound.target(Path::new(INSTANCE), false)?;
+        let bytes = config_file.read_bounded(4 * 1024 * 1024)?;
+        let config_sha = compute_toml_fingerprint(&bytes);
+        if expected_instance_fingerprint.is_some_and(|expected| expected != config_sha) {
+            return Err(DmcError::conflict("Instance TOML changed after binding"));
         }
-        let config: InstanceConfig = toml::from_str(&text).map_err(|_| invalid())?;
+        let invalid = || DmcError::invalid_params("Invalid instance TOML");
+        let text = std::str::from_utf8(&bytes).map_err(|_| invalid())?;
+        let config: InstanceConfig = toml::from_str(text).map_err(|_| invalid())?;
         config.validate()?;
         if config.id != self.id {
             return Err(invalid());
         }
         let prior = config.mutation_rev;
         let mut seen = BTreeSet::new();
+        let mut original_targets = BTreeMap::new();
         for change in &mut changes {
             if change.remote.is_none() && change.rel.starts_with("mods/") {
                 if let Some(sha) = &change.old {
@@ -120,7 +149,16 @@ impl Mutation<'_> {
             {
                 return Err(DmcError::invalid_params("Duplicate transaction target"));
             }
-            require_sha(self.root, &change.rel, &change.old)?;
+            checked_path(self.root, &change.rel)?;
+            let target = match bound.target(Path::new(&change.rel), false) {
+                Err(err) if err.code == ErrorCode::NotFound => None,
+                result => Some(result?),
+            };
+            require_sha(
+                target.as_ref().map(BoundTarget::sha).transpose()?.flatten(),
+                &change.old,
+            )?;
+            original_targets.insert(change.rel.clone(), target);
         }
         changes.retain(|c| c.old != c.new.as_ref().map(Replacement::sha));
         if changes.is_empty() {
@@ -128,13 +166,14 @@ impl Mutation<'_> {
                 mutation_rev: prior,
                 pre_snapshot_id: None,
                 changed_paths: Vec::new(),
+                before_fingerprints: BTreeMap::new(),
             });
         }
         let next = i64::try_from(prior)
             .ok()
             .and_then(|rev| rev.checked_add(1))
             .ok_or_else(|| DmcError::invalid_params("Instance revision overflow"))?;
-        let mut table: toml::Table = toml::from_str(&text).map_err(|_| invalid())?;
+        let mut table: toml::Table = toml::from_str(text).map_err(|_| invalid())?;
         table.insert("mutation_rev".into(), toml::Value::Integer(next));
         hints.extend(
             changes
@@ -143,8 +182,7 @@ impl Mutation<'_> {
         );
         let snapshot = self
             .snapshots
-            .create_snapshot(self.root, prior, kind, &hints)?;
-        let config_sha = compute_toml_fingerprint(text.as_bytes());
+            .create_snapshot_bound(bound, prior, kind, &hints)?;
         if !snapshot
             .configs
             .iter()
@@ -155,6 +193,10 @@ impl Mutation<'_> {
             ));
         }
         let changed_paths = changes.iter().map(|c| c.rel.clone()).collect();
+        let before_fingerprints = changes
+            .iter()
+            .map(|c| (c.rel.clone(), c.old.clone()))
+            .collect();
         changes.push(Change {
             rel: INSTANCE.into(),
             old: Some(config_sha),
@@ -163,43 +205,31 @@ impl Mutation<'_> {
             )),
             remote: None,
         });
-        let stage = Stage::new(self.root)?;
+        original_targets.insert(INSTANCE.to_owned(), Some(config_file));
+        let _trash_guard = self.trash.lock()?;
         let mut journal = PendingOpJournal {
             pre_snapshot_id: snapshot.snapshot_id.clone(),
             op_kind: kind.into(),
             created_at: snapshot.created_at,
             items: Vec::with_capacity(changes.len()),
         };
-        let mut backups = Vec::new();
+        let mut targets = BTreeMap::new();
         for change in &changes {
-            let archived_in_configs = |rel: &str, sha: &str| {
-                snapshot
-                    .configs
-                    .iter()
-                    .any(|entry| entry.rel_path == rel && entry.sha256 == sha)
+            let target = match original_targets.remove(&change.rel).flatten() {
+                Some(target) => target,
+                None => bound.target(Path::new(&change.rel), change.new.is_some())?,
             };
+            require_sha(target.sha()?, &change.old)?;
             let old_backup_ref = match &change.old {
-                Some(sha) if archived_in_configs(&change.rel, sha) => {
+                Some(sha)
+                    if snapshot
+                        .configs
+                        .iter()
+                        .any(|entry| entry.rel_path == change.rel && entry.sha256 == *sha) =>
+                {
                     Some(format!("configs.tar.zst::{}", change.rel))
                 }
-                Some(sha) => {
-                    let backup = stage.0.join("backup");
-                    copy_synced(&checked_path(self.root, &change.rel)?, &backup)?;
-                    if sha256_file_sync(&backup)? != *sha {
-                        return Err(DmcError::instance_busy(
-                            "File changed while preparing recovery",
-                        ));
-                    }
-                    let record = self.trash.move_to_trash(
-                        &backup,
-                        self.id,
-                        &change.rel,
-                        change.remote.is_some(),
-                    )?;
-                    let reference = format!("trash/blobs/{}", record.blob_filename);
-                    backups.push((reference.clone(), sha.clone()));
-                    Some(reference)
-                }
+                Some(sha) => Some(self.backup(change, &target, sha)?),
                 None => None,
             };
             journal.items.push(PendingOpItem {
@@ -209,112 +239,91 @@ impl Mutation<'_> {
                 expected_new_sha256: change.new.as_ref().map(Replacement::sha),
                 old_backup_ref,
             });
+            targets.insert(change.rel.as_str(), target);
         }
-        write_pending_op(self.root, &journal)?;
-        // 与已在运行的淘汰串行，确认日志标出的备份仍存在后才开始改正式文件。
-        for (reference, sha) in &backups {
-            let check = self.trash.restore_blob_to(sha, &stage.0.join("check"));
-            let intact = check.is_ok()
-                && self
-                    .db
-                    .list_trash_entries()?
-                    .iter()
-                    .any(|r| format!("trash/blobs/{}", r.blob_filename) == *reference)
-                && self.trash.has_valid_blob(sha)?;
-            if !intact {
-                clear_pending_op(self.root)?;
-                return Err(DmcError::rollback_missing_files(
-                    "Prepared backup was lost before commit",
-                ));
-            }
-        }
-        for change in &changes {
-            require_sha(self.root, &change.rel, &change.old)?;
-        }
+        let pending = bound.target(Path::new(".dmc/pending_op.json"), false)?;
+        bound.verify()?;
+        require_sha(
+            targets[INSTANCE].sha()?,
+            &journal.items.last().expect("instance TOML").old_sha256,
+        )?;
+        pending.write_pending(&journal)?;
         for (change, item) in changes.iter().zip(&journal.items) {
-            if change.new.is_none()
-                && changes.iter().any(
-                    |c| matches!(&c.new, Some(Replacement::Rename(from, _)) if from == &change.rel),
-                )
-            {
-                continue;
-            }
-            require_sha(self.root, &change.rel, &change.old)?;
-            let dest = checked_path(self.root, &change.rel)?;
-            let parent = dest.parent().expect("instance file has a parent");
+            let dest = &targets[change.rel.as_str()];
+            require_sha(dest.sha()?, &change.old)?;
             match &change.new {
-                Some(replacement) => {
-                    fs::create_dir_all(parent)?;
-                    let temporary = stage.0.join("publish");
-                    let from = match replacement {
-                        Replacement::Bytes(data) => {
-                            let mut file = File::create_new(&temporary)?;
-                            file.write_all(data)?;
-                            file.sync_all()?;
-                            temporary
-                        }
-                        Replacement::File(file, sha) => {
-                            if sha256_file_sync(file)? != *sha {
-                                return Err(DmcError::hash_mismatch("Staged file changed"));
-                            }
-                            file.clone()
-                        }
-                        Replacement::Rename(rel, sha) => {
-                            require_sha(self.root, rel, &Some(sha.clone()))?;
-                            checked_path(self.root, rel)?
-                        }
-                    };
-                    fs::rename(&from, &dest)?;
-                    sync_dir(from.parent().expect("published file has a parent"))?;
+                Some(Replacement::Bytes(data)) => {
+                    dest.replace(|file| Ok(file.write_all(data)?))?;
                 }
-                None => retire(self.root, &dest, item)?,
-            }
-            for dir in parent.ancestors().take_while(|dir| dir.starts_with(&root)) {
-                sync_dir(dir)?;
+                Some(Replacement::File(file, sha)) => {
+                    dest.copy_verified(File::open(file)?, sha)?;
+                }
+                Some(Replacement::Rename(rel, sha)) => {
+                    let source = targets
+                        .get(rel.as_str())
+                        .ok_or_else(|| DmcError::invalid_params("Untracked rename source"))?;
+                    require_sha(source.sha()?, &Some(sha.clone()))?;
+                    source.rename_to(dest)?;
+                }
+                None if changes.iter().any(
+                    |c| matches!(&c.new, Some(Replacement::Rename(from, _)) if from == &change.rel),
+                ) => {}
+                None => {
+                    if let Some(blob) = item
+                        .old_backup_ref
+                        .as_deref()
+                        .map(|reference| self.trash.retirement_target(reference))
+                        .transpose()?
+                        .flatten()
+                    {
+                        dest.rename_to(&blob)?;
+                    } else {
+                        dest.unlink()?;
+                    }
+                }
             }
         }
-        clear_pending_op(self.root)?;
+        pending.unlink()?;
         Ok(ModMutationResult {
             mutation_rev: next as u64,
             pre_snapshot_id: Some(snapshot.snapshot_id),
             changed_paths,
+            before_fingerprints,
         })
     }
-}
-
-pub(crate) struct Stage(pub(crate) PathBuf);
-
-impl Stage {
-    pub(crate) fn new(root: &Path) -> DmcResult<Self> {
-        let meta = checked_path(root, ".dmc")?;
-        fs::create_dir_all(&meta)?;
-        let dir = meta.join(format!(".m2-stage-{}", Ulid::new()));
-        fs::create_dir(&dir)?;
-        Ok(Self(dir))
+    fn backup(&self, change: &Change, target: &BoundTarget, sha: &str) -> DmcResult<String> {
+        let (mut source, size_bytes) = target
+            .open()?
+            .ok_or_else(|| DmcError::instance_busy("File changed while preparing recovery"))?;
+        self.trash.backup(
+            self.id,
+            &SnapshotModEntry {
+                rel_path: change.rel.clone(),
+                sha256: sha.to_owned(),
+                size_bytes,
+                has_remote_source: change.remote.is_some(),
+                remote_url: None,
+            },
+            &mut source,
+        )
     }
 }
 
-impl Drop for Stage {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+/// 绑定锁内传入的根目录，保留兼容的系统目录别名。
+pub(crate) fn bind_mutation_root(root: &Path) -> DmcResult<BoundDir> {
+    if is_link(&fs::symlink_metadata(root)?) {
+        return Err(DmcError::sandbox_violation("Instance root is a link"));
     }
+    let absolute = std::path::absolute(root)?;
+    let (parent, name) = absolute
+        .parent()
+        .zip(absolute.file_name())
+        .ok_or_else(|| DmcError::sandbox_violation("Missing instance root"))?;
+    BoundDir::open(&parent.canonicalize()?.join(name))
 }
 
-pub(crate) fn copy_synced(source: &Path, dest: &Path) -> DmcResult<()> {
-    let mut to = File::create_new(dest)?;
-    io::copy(&mut File::open(source)?, &mut to)?;
-    to.sync_all()?;
-    Ok(())
-}
-
-fn sync_dir(_path: &Path) -> DmcResult<()> {
-    #[cfg(unix)]
-    File::open(_path)?.sync_all()?;
-    Ok(())
-}
-
-fn require_sha(root: &Path, rel: &str, sha: &Option<String>) -> DmcResult<()> {
-    if existing_sha(root, rel)? != *sha {
+fn require_sha(current: Option<String>, expected: &Option<String>) -> DmcResult<()> {
+    if current != *expected {
         return Err(DmcError::instance_busy(
             "Instance file changed or target already exists",
         ));
@@ -322,6 +331,7 @@ fn require_sha(root: &Path, rel: &str, sha: &Option<String>) -> DmcResult<()> {
     Ok(())
 }
 
+/// 判断软链和 Windows 重解析点。
 pub(crate) fn is_link(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     if std::os::windows::fs::MetadataExt::file_attributes(meta) & 0x400 != 0 {
@@ -330,6 +340,7 @@ pub(crate) fn is_link(meta: &fs::Metadata) -> bool {
     meta.is_symlink()
 }
 
+/// 校验实例路径及全部现有组件，拒绝路径别名。
 pub(crate) fn checked_path(root: &Path, rel: &str) -> DmcResult<PathBuf> {
     let mode = if matches!(rel, INSTANCE | ".dmc" | ".dmc/pending_op.json")
         || rel.starts_with(".dmc/game_logs/")
@@ -355,6 +366,7 @@ pub(crate) fn checked_path(root: &Path, rel: &str) -> DmcResult<PathBuf> {
     Ok(path)
 }
 
+/// 读取普通实例文件指纹，文件缺失时返回空值。
 pub(crate) fn existing_sha(root: &Path, rel: &str) -> DmcResult<Option<String>> {
     let path = checked_path(root, rel)?;
     match fs::symlink_metadata(&path) {
@@ -365,21 +377,4 @@ pub(crate) fn existing_sha(root: &Path, rel: &str) -> DmcResult<Option<String>> 
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(err.into()),
     }
-}
-
-fn retire(root: &Path, path: &Path, item: &PendingOpItem) -> DmcResult<()> {
-    // 日志指向的副本已刷盘。把原文件同卷改名至该条目，落盘间断仍能恢复。
-    let data = root.canonicalize()?;
-    let blob = data.parent().and_then(Path::parent).and_then(|data| {
-        let rel = item.old_backup_ref.as_deref()?;
-        let candidate = resolve_in_sandbox(data, rel, SandboxAccessMode::CoreInternal).ok()?;
-        (candidate == data.join(rel) && candidate.is_file()).then_some(candidate)
-    });
-    if let Some(blob) = blob {
-        fs::rename(path, &blob)?;
-        sync_dir(blob.parent().expect("trash blob has a parent"))?;
-    } else {
-        fs::remove_file(path)?;
-    }
-    Ok(())
 }

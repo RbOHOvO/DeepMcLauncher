@@ -18,7 +18,8 @@ use uuid::Uuid;
 
 use dmc_core::auth::{AuthCredentialStore, AuthCredentials};
 use dmc_core::mc::LaunchCommandSpec;
-use dmc_core::net::{part_path_for, BmclapiMirror};
+use dmc_core::net::downloader::verify::part_path_for;
+use dmc_core::net::BmclapiMirror;
 use dmc_core::storage::{ConfigStore, FsPaths};
 use dmc_core::{
     AccountKind, AccountRecord, AppCapabilitiesEvent, AppCore, AssetKind, DownloadItem, ErrorCode,
@@ -300,6 +301,7 @@ async fn e2e_3_credentials_reopen_auth_manager_and_redactor_linkage() {
             kind: AccountKind::Microsoft,
             username: "AlexE2E3".to_string(),
             uuid: profile_id.simple().to_string(),
+            ms_client_id: None,
             yggdrasil_api_url: None,
             cred_key: Some("cred_ms_e2e3".to_string()),
             skin_url: None,
@@ -483,7 +485,6 @@ async fn e2e_4_hot_disable_bmclapi_updates_config_broadcasts_capabilities_and_re
         .expect("paths")
         .data_root
         .join("cache/downloads/e2e4_test.bin");
-    let part = part_path_for(&dest);
 
     let item = DownloadItem {
         url: format!("{official_base}/objects/test.bin"),
@@ -505,11 +506,19 @@ async fn e2e_4_hot_disable_bmclapi_updates_config_broadcasts_capabilities_and_re
     tokio::time::timeout(Duration::from_secs(5), state.bmclapi_chunk_sent.notified())
         .await
         .expect("bmclapi handler should start streaming");
+    let checkpoint = part_path_for(&dest);
+    let stage = checkpoint.parent().unwrap();
     let part_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     while tokio::time::Instant::now() < part_deadline {
-        if std::fs::metadata(&part)
-            .map(|m| m.len() >= 8192)
-            .unwrap_or(false)
+        if std::fs::read_dir(stage)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|entry| {
+                let file_name = entry.file_name();
+                let name = file_name.to_string_lossy();
+                name.ends_with(".part") && entry.metadata().is_ok_and(|meta| meta.len() >= 8192)
+            })
         {
             break;
         }
@@ -566,7 +575,14 @@ async fn e2e_4_hot_disable_bmclapi_updates_config_broadcasts_capabilities_and_re
         "expected official mirror to receive HTTP Range resume from .part"
     );
     assert_eq!(std::fs::read(&dest).expect("read downloaded file"), payload);
-    assert!(!part.exists(), ".part staging file should be finalized");
+    assert!(
+        std::fs::read_dir(stage).unwrap().all(|entry| !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .ends_with(".part")),
+        "staging and checkpoint files should be finalized"
+    );
 }
 
 #[tokio::test]
@@ -624,10 +640,22 @@ async fn e2e_5_app_lock_pending_op_clone_and_working_dir_guards() {
         .expect_err("traversal clone_id must fail");
     assert_eq!(bad_clone_err.code, ErrorCode::InvalidParams);
 
-    let missing_clone_err = core
+    let invalid_clone_fmt_err = core
         .launch_custom_command_for_instance(
             "inst_e2e5",
             Some("clone_nonexistent"),
+            &empty_wd_spec,
+            vec![],
+            false,
+        )
+        .await
+        .expect_err("unmanaged clone_id format must fail");
+    assert_eq!(invalid_clone_fmt_err.code, ErrorCode::SandboxViolation);
+
+    let missing_clone_err = core
+        .launch_custom_command_for_instance(
+            "inst_e2e5",
+            Some("clone_01ARZ3NDEKTSV4RRFFQ69G5FAV"),
             &empty_wd_spec,
             vec![],
             false,
@@ -682,6 +710,7 @@ async fn e2e_5_app_lock_pending_op_clone_and_working_dir_guards() {
         kind: AccountKind::Microsoft,
         username: "TrimmedUser".to_string(),
         uuid: pid_uuid.simple().to_string(),
+        ms_client_id: None,
         yggdrasil_api_url: None,
         cred_key: Some("  cred_padded_key  ".to_string()),
         skin_url: None,
@@ -827,12 +856,16 @@ async fn e2e_6_hot_reload_network_config_zero_split_brain_and_clone_lock_isolati
         .await
         .expect("create inst_e2e6");
 
-    let host_toml = paths.instances_dir().join("inst_e2e6/instance.toml");
-    for cid in ["cln_e2e6_a", "cln_e2e6_b"] {
-        let cdir = paths.data_root.join("clones").join(cid);
-        std::fs::create_dir_all(&cdir).expect("create clone dir");
-        std::fs::copy(&host_toml, cdir.join("instance.toml")).expect("copy clone instance.toml");
-    }
+    let clone_a_meta = core
+        .create_instance_clone("inst_e2e6")
+        .await
+        .expect("create clone A");
+    let clone_b_meta = core
+        .create_instance_clone("inst_e2e6")
+        .await
+        .expect("create clone B");
+    let clone_a_id = clone_a_meta.clone_id;
+    let clone_b_id = clone_b_meta.clone_id;
 
     #[cfg(unix)]
     let sleep_spec = LaunchCommandSpec {
@@ -852,7 +885,7 @@ async fn e2e_6_hot_reload_network_config_zero_split_brain_and_clone_lock_isolati
     let clone_a = core
         .launch_custom_command_for_instance(
             "inst_e2e6",
-            Some("cln_e2e6_a"),
+            Some(&clone_a_id),
             &sleep_spec,
             vec![],
             false,
@@ -864,7 +897,7 @@ async fn e2e_6_hot_reload_network_config_zero_split_brain_and_clone_lock_isolati
     let dup_clone_err = core
         .launch_custom_command_for_instance(
             "inst_e2e6",
-            Some("cln_e2e6_a"),
+            Some(&clone_a_id),
             &sleep_spec,
             vec![],
             false,
@@ -877,7 +910,7 @@ async fn e2e_6_hot_reload_network_config_zero_split_brain_and_clone_lock_isolati
     let clone_b = core
         .launch_custom_command_for_instance(
             "inst_e2e6",
-            Some("cln_e2e6_b"),
+            Some(&clone_b_id),
             &sleep_spec,
             vec![],
             false,

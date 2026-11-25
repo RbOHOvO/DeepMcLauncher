@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use dmc_core::security::resolve_in_sandbox;
+use dmc_core::storage::validate_id;
 use dmc_core::{DmcError, DmcResult, ErrorCode, SandboxAccessMode};
 
 use super::AiWorkbench;
@@ -69,8 +70,28 @@ impl AiWorkbench {
         self.resume_at(&self.session_path(scope, session_id)?, scope, session_id)
     }
 
-    /// 从已存在的序号分叉，再闭合新分支上的悬空调用。
-    pub fn fork_session(
+    /// 从已存在的序号分叉，复制所引用的产物并闭合悬空调用。
+    pub async fn fork_session(
+        &self,
+        scope: &SessionScope,
+        session_id: &str,
+        from_seq: u64,
+        new_session_id: &str,
+    ) -> DmcResult<ResumedSession> {
+        let workbench = self.clone();
+        let (scope, session_id, new_session_id) = (
+            scope.clone(),
+            session_id.to_owned(),
+            new_session_id.to_owned(),
+        );
+        tokio::task::spawn_blocking(move || {
+            workbench.fork_with_artifacts(&scope, &session_id, from_seq, &new_session_id)
+        })
+        .await
+        .map_err(|_| DmcError::internal("会话分叉任务异常结束"))?
+    }
+
+    fn fork_with_artifacts(
         &self,
         scope: &SessionScope,
         session_id: &str,
@@ -78,7 +99,7 @@ impl AiWorkbench {
         new_session_id: &str,
     ) -> DmcResult<ResumedSession> {
         let source = self.session_path(scope, session_id)?;
-        let _ = self.session_path(scope, new_session_id)?;
+        self.session_path(scope, new_session_id)?;
         self.validate_meta(&source, scope, session_id)?;
         let diary = diary_resume::fork_session(
             &source,
@@ -89,6 +110,19 @@ impl AiWorkbench {
         )?;
         drop(diary);
         self.resume_session(scope, new_session_id)
+    }
+
+    /// 验证会话登记、作用域及落盘封面，允许活跃会话内只读回取产物。
+    pub(crate) fn validate_registered_session(&self, session_id: &str) -> DmcResult<()> {
+        validate_id(session_id)?;
+        let key = format!("ai_session_scope:{session_id}");
+        let owner =
+            self.core.db()?.get(&key)?.ok_or_else(|| {
+                DmcError::sandbox_violation("读取产物需要绑定到已登记的桌面会话。")
+            })?;
+        let scope = serde_json::from_str(&owner)?;
+        let path = session_path(self.core.paths()?, &scope, session_id)?;
+        self.validate_meta(&path, &scope, session_id)
     }
 
     /// 保存或恢复日记中的开聊上下文。
@@ -165,18 +199,23 @@ impl AiWorkbench {
     }
 
     fn validate_meta(&self, path: &Path, scope: &SessionScope, id: &str) -> DmcResult<()> {
-        let events = diary_resume::read_session(path)?;
-        if matches!(events.first(), Some(DiaryEvent::SessionMeta { scope: actual, session_id, .. })
-                if actual == scope && session_id == id)
-        {
-            Ok(())
-        } else {
-            Err(DmcError::sandbox_violation("会话封面与可信作用域不符"))
-        }
+        let event = diary_resume::read_session_meta(path)?;
+        check_session_meta(&event, scope, id)
     }
 
     fn resume_at(&self, path: &Path, scope: &SessionScope, id: &str) -> DmcResult<ResumedSession> {
-        self.validate_meta(path, scope, id)?;
-        diary_resume::resume_session(path, self.core.redactor())
+        diary_resume::resume_session_checked(path, self.core.redactor(), |event| {
+            check_session_meta(event, scope, id)
+        })
+    }
+}
+
+fn check_session_meta(event: &DiaryEvent, scope: &SessionScope, id: &str) -> DmcResult<()> {
+    if matches!(event, DiaryEvent::SessionMeta { scope: actual, session_id, .. }
+            if actual == scope && session_id == id)
+    {
+        Ok(())
+    } else {
+        Err(DmcError::sandbox_violation("会话封面与可信作用域不符"))
     }
 }

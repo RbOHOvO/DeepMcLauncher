@@ -3,9 +3,17 @@
 //! 负责按「先写状态 -> 独立进程组孵化 -> 登记 PID 与启动时间 -> 托管日志与退出看门狗」的严格顺序
 //! 启动游戏进程，确保单实例写锁永不出现竞态空窗，也不会在异常时遗留孤儿进程。
 
+/// JVM 参数与启动命令构造。
 pub mod command;
+/// 游戏日志脱敏与退出监护。
 pub mod log_stream;
+/// 共享的进程启动身份核验。
+pub(crate) mod process_identity;
+mod process_signals;
+/// 独立启动脚本导出。
 pub mod script;
+/// 查询指定 PID 的系统启动时间。
+pub use process_identity::query_proc_start_time_ns;
 
 #[cfg(test)]
 mod tests;
@@ -17,7 +25,6 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::Utc;
-use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 use tokio::process::Command;
 use tokio::sync::{oneshot, Mutex};
 
@@ -25,14 +32,18 @@ use crate::error::{DmcError, DmcResult};
 use crate::events::{EventBus, McProcessStateEvent, TOPIC_MC_PROCESS_STATE};
 use crate::types::{ActiveRunRecord, LaunchHandle, RunState};
 
+/// 构造游戏启动规格及其参数。
 pub use command::{
     build_launch_command, compute_auto_memory_mb, supports_modern_quick_play, LaunchBuildInput,
     LaunchCommandSpec,
 };
+/// 游戏日志脱敏回调。
 pub use log_stream::LogRedactorFn;
+/// 脚本生成、持久化与平台枚举。
 pub use script::{export_launch_script, write_launch_script_file, ScriptPlatform};
 
 use log_stream::{spawn_log_and_exit_supervisor, LogSupervisorParams};
+use process_signals::{send_force_kill, send_graceful_terminate};
 
 /// 游戏进程生命周期回调接口，用于与 SQLite `active_runs` 表严格同步状态（INV-06）。
 #[async_trait]
@@ -84,6 +95,7 @@ impl RunLifecycleHook for NoopRunLifecycleHook {
 }
 
 #[derive(Debug)]
+/// 内存中追踪的子进程与停机通知。
 pub(super) struct ManagedProcessEntry {
     pid: u32,
     kill_tx: Option<oneshot::Sender<Duration>>,
@@ -121,7 +133,35 @@ impl ProcessLauncher {
         redactor: LogRedactorFn,
         hook: Arc<dyn RunLifecycleHook>,
     ) -> DmcResult<LaunchHandle> {
-        let run_id = format!("run_{}", ulid::Ulid::new());
+        self.launch_with_run_id(
+            new_run_id(),
+            instance_id,
+            clone_id,
+            spec,
+            secrets_to_scrub,
+            redactor,
+            hook,
+            &tokio_util::sync::CancellationToken::new(),
+            || {},
+        )
+        .await
+    }
+
+    /// 以调用方预分配的运行 ID 启动，供试跑在孵化前登记指纹。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn launch_with_run_id(
+        &self,
+        run_id: String,
+        instance_id: &str,
+        clone_id: Option<&str>,
+        spec: &LaunchCommandSpec,
+        secrets_to_scrub: Vec<String>,
+        redactor: LogRedactorFn,
+        hook: Arc<dyn RunLifecycleHook>,
+        cancel: &tokio_util::sync::CancellationToken,
+        on_spawned: impl FnOnce(),
+    ) -> DmcResult<LaunchHandle> {
+        crate::storage::validate_id(&run_id)?;
         let started_at = Utc::now().timestamp();
 
         let logs_dir = spec.working_dir.join(".dmc").join("game_logs");
@@ -173,6 +213,10 @@ impl ProcessLauncher {
             cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
         }
 
+        if cancel.is_cancelled() {
+            hook.on_exited_with_stop(&run_id, None, false).await?;
+            return Err(DmcError::cancelled("Launch cancelled before process spawn"));
+        }
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(err) => {
@@ -194,6 +238,7 @@ impl ProcessLauncher {
             }
         };
 
+        on_spawned();
         let pid = child.id().unwrap_or(0);
         let proc_start_time_ns = query_proc_start_time_ns(pid);
 
@@ -292,89 +337,7 @@ impl ProcessLauncher {
     }
 }
 
-#[cfg(unix)]
-fn send_unix_process_group_signal(pid: u32, sig: i32) {
-    extern "C" {
-        fn kill(pid: i32, sig: i32) -> i32;
-    }
-    // 严格拦截 `pid <= 1` 与超范围值，防止 `-pid` 变成 `0`/`-1` 误向当前进程组或系统广播信号。
-    if pid <= 1 || pid > i32::MAX as u32 {
-        return;
-    }
-    let pid_i32 = pid as i32;
-    // SAFETY: `kill` 为 async-signal-safe 的 POSIX 系统调用；子进程以 `process_group(0)` 启动，
-    // 因此 `-pid_i32` 精确命中其独立进程组，避免残留孙进程；若整组发送失败再回退单 PID。
-    unsafe {
-        if kill(-pid_i32, sig) != 0 {
-            let _ = kill(pid_i32, sig);
-        }
-    }
-}
-
-pub(super) fn send_graceful_terminate(pid: u32) {
-    if pid == 0 {
-        return;
-    }
-    #[cfg(unix)]
-    {
-        const SIGTERM: i32 = 15;
-        send_unix_process_group_signal(pid, SIGTERM);
-    }
-    #[cfg(not(unix))]
-    {
-        use sysinfo::Signal;
-        let mut sys = System::new();
-        let sys_pid = Pid::from_u32(pid);
-        sys.refresh_processes_specifics(
-            ProcessesToUpdate::Some(&[sys_pid]),
-            true,
-            ProcessRefreshKind::new(),
-        );
-        if let Some(proc_ref) = sys.process(sys_pid) {
-            if proc_ref.kill_with(Signal::Term).is_none() {
-                let _ = proc_ref.kill();
-            }
-        }
-    }
-}
-
-pub(super) fn send_force_kill(pid: u32) {
-    if pid == 0 {
-        return;
-    }
-    #[cfg(unix)]
-    {
-        const SIGKILL: i32 = 9;
-        send_unix_process_group_signal(pid, SIGKILL);
-    }
-    #[cfg(not(unix))]
-    {
-        let mut sys = System::new();
-        let sys_pid = Pid::from_u32(pid);
-        sys.refresh_processes_specifics(
-            ProcessesToUpdate::Some(&[sys_pid]),
-            true,
-            ProcessRefreshKind::new(),
-        );
-        if let Some(proc_ref) = sys.process(sys_pid) {
-            let _ = proc_ref.kill();
-        }
-    }
-}
-
-/// 轻量查询指定 OS 进程的创建时间（纳秒），与 PID 配合防重启或长时间运行后 OS PID 复用误判。
-pub fn query_proc_start_time_ns(pid: u32) -> Option<i64> {
-    if pid == 0 {
-        return None;
-    }
-    let mut sys = System::new();
-    let sys_pid = Pid::from_u32(pid);
-    sys.refresh_processes_specifics(
-        ProcessesToUpdate::Some(&[sys_pid]),
-        true,
-        ProcessRefreshKind::new(),
-    );
-    sys.process(sys_pid)
-        .filter(|p| p.start_time() > 0)
-        .map(|p| (p.start_time() as i64).saturating_mul(1_000_000_000))
+/// 预分配运行标识，供进程拉起前落盘试跑登记。
+pub(crate) fn new_run_id() -> String {
+    format!("run_{}", ulid::Ulid::new())
 }

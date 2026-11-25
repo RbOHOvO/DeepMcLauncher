@@ -5,7 +5,12 @@
 
 use std::{fs::File, path::Path, sync::Arc};
 
-use reqwest::Url;
+#[path = "mod_download.rs"]
+mod mod_download;
+#[cfg(test)]
+#[path = "mod_install_tests.rs"]
+mod tests;
+
 use serde_json::{json, Value};
 use sha2::{Digest, Sha512};
 use ulid::Ulid;
@@ -13,16 +18,14 @@ use ulid::Ulid;
 use crate::commands::schema::result;
 use crate::commands::schema_gui::{GetProjectParams, InstallModParams, ListProjectVersionsParams};
 use crate::commands::{check_cancel, Invocation};
-use crate::content::mods::{install_verified_mod_file, mod_rel, ModMutationResult};
-use crate::content::search::{
-    format_bilingual_title, mcmod_url,
-    modrinth::{file_hash, primary_file},
-    public_mod_url,
-};
+use crate::content::mods::{install_verified_mod_file_bound, mod_rel, ModMutationResult};
+use crate::content::search::{format_bilingual_title, mcmod_url, public_mod_url};
 use crate::mc::clones;
 use crate::storage::{clone_io, sha1_file_sync, sha256_file_sync, validate_id};
-use crate::types::{AssetKind, DownloadItem, HashSpec, InstanceConfig, LoaderKind};
+use crate::types::{AssetKind, DownloadItem, GameSpec, InstanceConfig};
+
 use crate::{DmcError, DmcResult};
+use mod_download::{resolve_mod_download, ResolvedModDownload};
 
 /// 查询 Modrinth 项目详情并关联本地中文词典译名与 MC 百科链接。
 pub(in crate::commands) async fn get_project(
@@ -86,9 +89,8 @@ pub(in crate::commands) async fn install_mod(
     check_cancel(&ctx.cancel)?;
     validate_id(&p.instance_id)?;
     let data_root = ctx.core().paths()?.data_root.clone();
-    let (mc_version, loader) =
-        load_target_env(&ctx, &data_root, &p.instance_id, p.clone_id.as_deref())?;
-    let spec = resolve_mod_download(&ctx, &p, loader, &mc_version).await?;
+    let target = load_target_env(&ctx, &data_root, &p.instance_id, p.clone_id.as_deref())?;
+    let spec = resolve_mod_download(&ctx, &p, &target.game).await?;
 
     let tmp_dir = data_root.join("cache/tmp_mod_downloads");
     tokio::fs::create_dir_all(&tmp_dir).await?;
@@ -114,26 +116,37 @@ pub(in crate::commands) async fn install_mod(
         return Err(err);
     }
 
-    let commit_res = commit_downloaded_mod(&ctx, &data_root, &p, &spec, &tmp_jar).await;
+    let commit_res = commit_downloaded_mod(&ctx, &data_root, &p, &spec, &tmp_jar, target).await;
     let _ = tokio::fs::remove_file(&tmp_jar).await;
     result(commit_res?)
 }
 
-struct ResolvedModDownload {
-    url: String,
-    file_name: String,
-    primary_hash: Option<HashSpec>,
-    sha256: Option<String>,
-    sha1: Option<String>,
-    sha512: Option<String>,
-    expected_size: Option<u64>,
+struct TargetConfig {
+    game: GameSpec,
+    fingerprint: String,
 }
 
-fn read_clone_config(clone_root: &Path) -> DmcResult<InstanceConfig> {
+impl TargetConfig {
+    fn verify(&self, fingerprint: &str) -> DmcResult<()> {
+        if self.fingerprint != fingerprint {
+            return Err(DmcError::conflict(
+                "安装目标配置在下载期间已变更，请重新选择兼容版本。",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn read_clone_config(clone_root: &Path, instance_id: &str) -> DmcResult<(InstanceConfig, String)> {
     let raw = clone_io::read_config(clone_root)?;
     let text =
         std::str::from_utf8(&raw).map_err(|_| DmcError::invalid_params("副本配置编码无效。"))?;
-    toml::from_str(text).map_err(|_| DmcError::invalid_params("副本配置损坏。"))
+    let cfg: InstanceConfig =
+        toml::from_str(text).map_err(|_| DmcError::invalid_params("副本配置损坏。"))?;
+    if cfg.id != instance_id {
+        return Err(DmcError::sandbox_violation("副本配置与指定实例不匹配。"));
+    }
+    Ok((cfg, hex::encode(sha2::Sha256::digest(&raw))))
 }
 
 fn load_target_env(
@@ -141,133 +154,18 @@ fn load_target_env(
     data_root: &Path,
     instance_id: &str,
     clone_id: Option<&str>,
-) -> DmcResult<(String, LoaderKind)> {
-    let cfg = match clone_id {
+) -> DmcResult<TargetConfig> {
+    let (cfg, fingerprint) = match clone_id {
         Some(cid) => {
             clones::validate_clone_id(cid)?;
-            read_clone_config(&clones::clone_root_for_instance(
-                data_root,
-                instance_id,
-                cid,
-            )?)?
+            let clone_root = clones::clone_root_for_instance(data_root, instance_id, cid)?;
+            read_clone_config(&clone_root, instance_id)?
         }
-        None => ctx.core().load_instance(instance_id)?,
+        None => ctx.core().load_instance_with_fingerprint(instance_id)?,
     };
-    Ok((cfg.game.mc_version, cfg.game.loader))
-}
-
-async fn resolve_mod_download(
-    ctx: &Invocation<'_>,
-    p: &InstallModParams,
-    loader: LoaderKind,
-    mc_version: &str,
-) -> DmcResult<ResolvedModDownload> {
-    if let Some(raw_url) = p
-        .download_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let parsed = Url::parse(raw_url)
-            .map_err(|_| DmcError::invalid_params("download_url 不是合法 URL。"))?;
-        let is_loopback = matches!(
-            parsed.host_str(),
-            Some("127.0.0.1" | "::1" | "[::1]" | "localhost")
-        );
-        if !parsed.username().is_empty()
-            || parsed.password().is_some()
-            || !(parsed.scheme() == "https" || (parsed.scheme() == "http" && is_loopback))
-        {
-            return Err(DmcError::invalid_params(
-                "download_url 必须是不含凭据的 HTTPS 地址（或本机回环测试地址）。",
-            ));
-        }
-        let file_name = p
-            .file_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|n| n.to_ascii_lowercase().ends_with(".jar") && mod_rel(n).is_ok())
-            .ok_or_else(|| DmcError::invalid_params("直链安装必须提供合法的 .jar 文件名。"))?
-            .to_owned();
-        let sha256 = parse_hex_opt(p.expected_sha256.as_deref(), 64, "expected_sha256")?;
-        let sha1 = parse_hex_opt(p.expected_sha1.as_deref(), 40, "expected_sha1")?;
-        let sha512 = parse_hex_opt(p.expected_sha512.as_deref(), 128, "expected_sha512")?;
-        if sha256.is_none() && sha1.is_none() && sha512.is_none() {
-            return Err(DmcError::invalid_params(
-                "直链安装必须提供 expected_sha256、expected_sha1 或 expected_sha512 之一。",
-            ));
-        }
-        let primary_hash = sha256
-            .clone()
-            .map(HashSpec::Sha256)
-            .or_else(|| sha1.clone().map(HashSpec::Sha1));
-        return Ok(ResolvedModDownload {
-            url: raw_url.to_owned(),
-            file_name,
-            primary_hash,
-            sha256,
-            sha1,
-            sha512,
-            expected_size: None,
-        });
-    }
-
-    let proj = p
-        .project_id_or_slug
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| DmcError::invalid_params("请提供 project_id_or_slug 或 download_url。"))?;
-    let versions = if p.version_id.is_some() {
-        ctx.core()
-            .modrinth_client()
-            .list_project_versions(proj, &[], &[], ctx.cancel.clone())
-            .await?
-    } else {
-        ctx.core()
-            .modrinth_client()
-            .list_project_versions(
-                proj,
-                &[loader],
-                &[mc_version.to_owned()],
-                ctx.cancel.clone(),
-            )
-            .await?
-    };
-    let selected = match p
-        .version_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(vid) => versions
-            .into_iter()
-            .find(|v| v.id == vid)
-            .ok_or_else(|| DmcError::not_found("未找到指定的 Modrinth 发布版本。"))?,
-        None => versions
-            .into_iter()
-            .find(|v| v.supports(loader, mc_version))
-            .ok_or_else(|| DmcError::not_found("该项目暂无兼容当前实例加载器与游戏版本的发布。"))?,
-    };
-    let file = primary_file(&selected)
-        .ok_or_else(|| DmcError::invalid_params("该发布版本缺少唯一可安全下载的主 JAR 文件。"))?;
-    let (sha256, sha1, sha512) = (
-        file_hash(file, "sha256", 64).map(str::to_owned),
-        file_hash(file, "sha1", 40).map(str::to_owned),
-        file_hash(file, "sha512", 128).map(str::to_owned),
-    );
-    let primary_hash = sha256
-        .clone()
-        .map(HashSpec::Sha256)
-        .or_else(|| sha1.clone().map(HashSpec::Sha1));
-    Ok(ResolvedModDownload {
-        url: file.url.clone(),
-        file_name: file.filename.clone(),
-        primary_hash,
-        sha256,
-        sha1,
-        sha512,
-        expected_size: Some(file.size),
+    Ok(TargetConfig {
+        game: cfg.game,
+        fingerprint,
     })
 }
 
@@ -277,6 +175,7 @@ async fn commit_downloaded_mod(
     p: &InstallModParams,
     spec: &ResolvedModDownload,
     tmp_jar: &Path,
+    target: TargetConfig,
 ) -> DmcResult<ModMutationResult> {
     let db = Arc::clone(ctx.core().db()?);
     if let Some(ref cid) = p.clone_id {
@@ -304,10 +203,8 @@ async fn commit_downloaded_mod(
                 exp512.as_deref(),
             )?;
             let clone_root = clones::clone_root_for_instance(&data_root, &instance_id, &cid)?;
-            let cfg = read_clone_config(&clone_root)?;
-            if cfg.id != instance_id {
-                return Err(DmcError::sandbox_violation("副本配置与指定实例不匹配。"));
-            }
+            let (cfg, fingerprint) = read_clone_config(&clone_root, &instance_id)?;
+            target.verify(&fingerprint)?;
             let rel = mod_rel(&file_name)?;
             let mut src = File::open(&tmp)?;
             clone_io::replace_file(&clone_root, &rel, &mut src, &actual_sha256)?;
@@ -318,18 +215,19 @@ async fn commit_downloaded_mod(
                 mutation_rev: cfg.mutation_rev,
                 pre_snapshot_id: None,
                 changed_paths: vec![rel],
+                before_fingerprints: Default::default(),
             })
         })
         .await
         .map_err(|err| DmcError::internal(format!("副本安装模组任务失败: {err}")))?;
     }
 
-    let root = ctx.core().instance_dir(&p.instance_id)?.canonicalize()?;
     let guard = ctx
         .core()
         .instance_locks()
         .acquire_for_write(&p.instance_id, &db)
         .await?;
+    let core = ctx.core().clone();
     let (snapshots, trash) = (ctx.core().snapshot_manager(), ctx.core().trash_store()?);
     let (instance_id, file_name, url, tmp) = (
         p.instance_id.clone(),
@@ -342,9 +240,12 @@ async fn commit_downloaded_mod(
         let _guard = guard;
         let actual_sha256 =
             verify_downloaded_hashes(&tmp, exp256.as_deref(), exp1.as_deref(), exp512.as_deref())?;
-        install_verified_mod_file(
-            &root,
+        let (bound, _, fingerprint) = core.bind_instance(&instance_id)?;
+        target.verify(&fingerprint)?;
+        install_verified_mod_file_bound(
+            &bound,
             &instance_id,
+            Some(&target.fingerprint),
             &file_name,
             &tmp,
             &actual_sha256,
@@ -383,16 +284,4 @@ fn verify_downloaded_hashes(
         }
     }
     Ok(actual_sha256)
-}
-
-fn parse_hex_opt(raw: Option<&str>, len: usize, field: &str) -> DmcResult<Option<String>> {
-    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(None);
-    };
-    if trimmed.len() != len || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(DmcError::invalid_params(format!(
-            "{field} 必须是 {len} 位十六进制哈希。"
-        )));
-    }
-    Ok(Some(trimmed.to_ascii_lowercase()))
 }

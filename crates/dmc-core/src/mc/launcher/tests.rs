@@ -170,12 +170,14 @@ fn quick_play_switches_between_modern_and_legacy_flags_and_windows_adds_utf8() {
 
 struct RecordingHook {
     events: Mutex<Vec<String>>,
+    cancel_on_starting: Option<tokio_util::sync::CancellationToken>,
 }
 
 impl RecordingHook {
     fn new() -> Self {
         Self {
             events: Mutex::new(Vec::new()),
+            cancel_on_starting: None,
         }
     }
 }
@@ -186,6 +188,9 @@ impl RunLifecycleHook for RecordingHook {
         assert_eq!(record.state, RunState::Starting);
         assert!(record.pid.is_none());
         self.events.lock().await.push("STARTING".to_string());
+        if let Some(cancel) = &self.cancel_on_starting {
+            cancel.cancel();
+        }
         Ok(())
     }
 
@@ -719,4 +724,90 @@ async fn exit_hook_distinguishes_natural_crash_from_user_stop() {
         .await
         .expect("stop outcome recorded");
     assert!(stopped, "stop_run must pass stopped_by_user = true");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn fresh_app_stops_registered_child_and_persists_exit() {
+    let (_temp, core, mut child) = detached_fixture(false).await;
+    core.stop_run("detached").await.unwrap();
+    let exit = child.wait().await.unwrap();
+    assert!(!exit.success());
+    let row = core.db().unwrap().get_run("detached").unwrap().unwrap();
+    assert_eq!(row.state, RunState::Exited);
+    assert!(row.stopped_by_user);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn fresh_app_never_signals_live_pid_with_mismatched_start_time() {
+    let (_temp, core, mut child) = detached_fixture(true).await;
+    assert_eq!(
+        core.stop_run("detached").await.unwrap_err().code,
+        crate::ErrorCode::ProcessNotFound
+    );
+    assert!(child.try_wait().unwrap().is_none());
+    let row = core.db().unwrap().get_run("detached").unwrap().unwrap();
+    assert_eq!(row.state, RunState::Exited);
+    assert!(!row.stopped_by_user);
+    child.kill().await.unwrap();
+}
+
+#[cfg(unix)]
+async fn detached_fixture(
+    mismatched: bool,
+) -> (tempfile::TempDir, crate::AppCore, tokio::process::Child) {
+    let temp = tempfile::tempdir().unwrap();
+    let paths =
+        crate::storage::FsPaths::from_roots(temp.path().join("app"), temp.path().join("data"));
+    let core = crate::AppCore::open(paths).unwrap();
+    let child = Command::new("sleep")
+        .arg("30")
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let pid = child.id().unwrap();
+    let start = query_proc_start_time_ns(pid).unwrap();
+    let db = core.db().unwrap();
+    db.insert_run_starting("detached", "mc", None).unwrap();
+    let recorded = if mismatched {
+        start - 5_000_000_000
+    } else {
+        start
+    };
+    db.mark_run_running("detached", pid, recorded).unwrap();
+    (temp, core, child)
+}
+
+#[tokio::test]
+async fn cancellation_after_starting_record_prevents_process_spawn() {
+    let temp = tempfile::tempdir().unwrap();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let hook = Arc::new(RecordingHook {
+        cancel_on_starting: Some(cancel.clone()),
+        ..RecordingHook::new()
+    });
+    let manager = ProcessLauncher::new(EventBus::default());
+    let spec = LaunchCommandSpec {
+        program: temp.path().join("must-not-spawn"),
+        working_dir: temp.path().to_owned(),
+        args: Vec::new(),
+        env: BTreeMap::new(),
+    };
+    let error = manager
+        .launch_with_run_id(
+            new_run_id(),
+            "cancelled",
+            None,
+            &spec,
+            Vec::new(),
+            Arc::new(str::to_owned),
+            hook.clone(),
+            &cancel,
+            || panic!("cancelled launch spawned a process"),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, crate::ErrorCode::Cancelled);
+    assert_eq!(*hook.events.lock().await, ["STARTING", "EXITED:None"]);
 }

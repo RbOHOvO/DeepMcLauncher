@@ -1,22 +1,14 @@
 //! 全局配置增量更新、账号操作与按单实例指纹复核的启动命令入口。
 
-use std::path::PathBuf;
-
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::mc::{
-    FabricLoader, ForgeLoader, NeoForgeLoader, QuiltLoader, SharedPool, VersionJson,
-    FABRIC_META_BASE_URL, FORGE_MAVEN_BASE_URL, NEOFORGE_MAVEN_BASE_URL, QUILT_META_BASE_URL,
-};
-use crate::net::DEFAULT_BMCLAPI_BASE_URL;
+use crate::mc::SharedPool;
 use crate::security::{evaluate_risk, RiskTarget};
 use crate::storage::locks::validate_version_segment;
-use crate::{
-    DmcError, DmcResult, ErrorCode, JavaMode, LaunchRequest, LoaderInstallRequest, LoaderKind,
-    ModLoader, RiskLevel,
-};
+use crate::{DmcError, DmcResult, ErrorCode, JavaMode, LaunchRequest, RiskLevel};
 
+use super::handlers_install::{ensure_mc_mirror, read_cached_version, resolve_loader_patch};
 use super::schema::{result, AccountId, ConfigUpdate, Empty, Launch, OfflineAccount};
 use super::{check_cancel, Invocation};
 
@@ -155,6 +147,8 @@ pub(super) async fn set_default(ctx: Invocation<'_>, p: AccountId) -> DmcResult<
 /// 从已安装版本启动：L3 弹窗显式呈现脱敏后的 `java_path` 与 `extra_jvm_args`，
 /// 按单实例锁内指纹复核取代跨实例全局锁，并尊重 BMCLAPI 镜像与本地 Java 路径。
 pub(super) async fn launch(ctx: Invocation<'_>, p: Launch) -> DmcResult<Value> {
+    check_cancel(&ctx.cancel)?;
+    ensure_mc_mirror(ctx.core().mirrors())?;
     let (instance, fingerprint) = ctx.core().load_instance_with_fingerprint(&p.instance_id)?;
     let runtime = &instance.runtime;
     if runtime.java_mode == JavaMode::Custom || !runtime.extra_jvm_args.is_empty() {
@@ -182,45 +176,15 @@ pub(super) async fn launch(ctx: Invocation<'_>, p: Launch) -> DmcResult<Value> {
     let game = &instance.game;
     validate_version_segment(&game.mc_version)?;
     let pool = SharedPool::from_data_root(&ctx.core().paths()?.data_root);
-    let metadata = tokio::fs::read(pool.version_json_path(&game.mc_version)).await?;
-    let version: VersionJson = serde_json::from_slice(&metadata)?;
-    if version.id != game.mc_version || !pool.client_jar_path(&game.mc_version).is_file() {
+    let version = read_cached_version(&ctx, &pool, &game.mc_version)
+        .await?
+        .ok_or_else(|| DmcError::not_found("共享池缺少匹配的版本清单。"))?;
+    if !pool.client_jar_path(&game.mc_version)?.is_file() {
         return Err(DmcError::not_found(
             "共享池缺少匹配的版本清单或客户端 JAR。",
         ));
     }
-    let patch = if game.loader == LoaderKind::Vanilla {
-        None
-    } else {
-        validate_version_segment(&game.loader_version)?;
-        let cfg = ctx.core().config_snapshot().await;
-        let http = ctx.core().net_client().current_http();
-        let java_path = resolve_loader_java(&ctx, &instance, &version).await;
-        let request = LoaderInstallRequest {
-            mc_version: game.mc_version.clone(),
-            loader_version: game.loader_version.clone(),
-            pool_dir: pool.pool_root().to_owned(),
-            java_path,
-        };
-        let use_bmclapi = cfg.mirrors.bmclapi.enabled && game.loader != LoaderKind::Quilt;
-        let primary = build_loader(game.loader, http.clone(), use_bmclapi)
-            .install_profile(&request, ctx.cancel.clone())
-            .await;
-        let resolved = match primary {
-            Ok(patch) => patch,
-            Err(err)
-                if use_bmclapi
-                    && cfg.mirrors.mojang.enabled
-                    && err.code != ErrorCode::Cancelled =>
-            {
-                build_loader(game.loader, http, false)
-                    .install_profile(&request, ctx.cancel.clone())
-                    .await?
-            }
-            Err(err) => return Err(err),
-        };
-        Some(resolved)
-    };
+    let (_, _, patch) = resolve_loader_patch(&ctx, &instance, &pool, &version).await?;
     let request = LaunchRequest {
         instance_id: p.instance_id,
         clone_id: None,
@@ -239,59 +203,4 @@ pub(super) async fn launch(ctx: Invocation<'_>, p: Launch) -> DmcResult<Value> {
             )
             .await?,
     )
-}
-
-fn build_loader(kind: LoaderKind, http: reqwest::Client, use_bmclapi: bool) -> Box<dyn ModLoader> {
-    let bmcl = DEFAULT_BMCLAPI_BASE_URL.trim_end_matches('/');
-    match kind {
-        LoaderKind::Vanilla => unreachable!(),
-        LoaderKind::Fabric => Box::new(FabricLoader::with_base_url(
-            http,
-            if use_bmclapi {
-                format!("{bmcl}/fabric-meta")
-            } else {
-                FABRIC_META_BASE_URL.to_owned()
-            },
-            false,
-        )),
-        LoaderKind::NeoForge => Box::new(NeoForgeLoader::with_base_url(
-            http,
-            if use_bmclapi {
-                format!("{bmcl}/maven")
-            } else {
-                NEOFORGE_MAVEN_BASE_URL.to_owned()
-            },
-        )),
-        LoaderKind::Forge => Box::new(ForgeLoader::with_base_url(
-            http,
-            if use_bmclapi {
-                format!("{bmcl}/maven")
-            } else {
-                FORGE_MAVEN_BASE_URL.to_owned()
-            },
-        )),
-        LoaderKind::Quilt => Box::new(QuiltLoader::with_base_url(http, QUILT_META_BASE_URL)),
-    }
-}
-
-async fn resolve_loader_java(
-    ctx: &Invocation<'_>,
-    instance: &crate::InstanceConfig,
-    version: &VersionJson,
-) -> Option<PathBuf> {
-    if instance.runtime.java_mode == JavaMode::Custom
-        && !instance.runtime.java_path.trim().is_empty()
-    {
-        return Some(PathBuf::from(&instance.runtime.java_path));
-    }
-    let plan = tokio::select! {
-        biased;
-        () = ctx.cancel.cancelled() => return None,
-        res = ctx.core().match_java_for_mc(
-            &instance.game.mc_version,
-            version.required_java_major(),
-            version.java_component(),
-        ) => res.ok()?,
-    };
-    plan.existing_match.map(|j| j.path)
 }

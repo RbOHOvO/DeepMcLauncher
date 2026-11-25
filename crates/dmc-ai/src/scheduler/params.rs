@@ -14,15 +14,20 @@ use crate::tools::{decode_tool_name, FrozenTools};
 
 /// 可信目标标识及该操作关联的屏障键。
 pub(super) struct Target {
+    /// 该调用需要等待或占用的资源键。
     pub(super) keys: Vec<TargetKey>,
+    /// 解析后的源正式实例。
     pub(super) instance: Option<String>,
+    /// 解析后的隔离副本。
     pub(super) clone: Option<String>,
 }
 
+/// 从模型工具名解码启动器命令。
 pub(super) fn command(call: &StreamToolCall) -> String {
     decode_tool_name(&call.name).unwrap_or_else(|| call.name.clone())
 }
 
+/// 返回命令所需的读写屏障。
 pub(super) fn access(command: &str) -> AccessMode {
     match command {
         "instance.clone"

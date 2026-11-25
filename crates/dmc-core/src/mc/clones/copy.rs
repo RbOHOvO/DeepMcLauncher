@@ -25,40 +25,6 @@ const DIRECTORIES: &[&str] = &[
 ];
 const FILES: &[&str] = &[INSTANCE, "options.txt", ".dmc/PROJECT.md"];
 
-const MAX_SNAPSHOT_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_SNAPSHOT_ARCHIVE_BYTES: u64 = 16 * 1024 * 1024;
-
-/// 预检待合入副本配置文件单文件与总大小，避免超 4 MiB / 16 MiB 文件合入正式实例后锁死后续轻快照。
-pub(super) fn check_config_budget<'a>(
-    clone_root: &Path,
-    paths: impl IntoIterator<Item = &'a str>,
-) -> DmcResult<()> {
-    let mut total = 0_u64;
-    for rel in paths {
-        if !(matches!(rel, "options.txt" | ".dmc/PROJECT.md")
-            || ["config/", "defaultconfigs/", "kubejs/"]
-                .iter()
-                .any(|prefix| rel.starts_with(prefix)))
-        {
-            continue;
-        }
-        let (_, size) = clone_io::open(clone_root, rel)?
-            .ok_or_else(|| DmcError::instance_busy("应用前副本文件已变更。"))?;
-        if size > MAX_SNAPSHOT_CONFIG_BYTES {
-            return Err(DmcError::invalid_params(
-                "待应用配置文件超过 4 MiB 轻快照单文件上限。",
-            ));
-        }
-        total = total.saturating_add(size);
-        if total > MAX_SNAPSHOT_ARCHIVE_BYTES {
-            return Err(DmcError::invalid_params(
-                "待应用配置文件总大小超过 16 MiB 轻快照归档上限。",
-            ));
-        }
-    }
-    Ok(())
-}
-
 /// 检查副本可复制及合并的玩家路径。
 pub(super) fn is_player_path(rel: &str) -> bool {
     if rel.contains('\\') {
@@ -318,7 +284,7 @@ pub(super) fn build_inspect_request(
     config: InstanceConfig,
 ) -> DmcResult<InspectInstanceRequest> {
     validate_version_segment(&config.game.mc_version)?;
-    let java_major = match File::open(pool.version_json_path(&config.game.mc_version)) {
+    let java_major = match File::open(pool.version_json_path(&config.game.mc_version)?) {
         Ok(file) => serde_json::from_reader::<_, VersionJson>(file)?.required_java_major(),
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             default_java_major_for_mc(&config.game.mc_version)

@@ -1,61 +1,95 @@
 //! 实例快捷目录定位与存档扫描、ZIP 备份、暂存还原和 L3 删除。
 
 use std::fs::{self, File, Metadata};
-use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use ulid::Ulid;
-use zip::{write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::error::{DmcError, DmcResult};
 use crate::net::downloader::verify::compute_file_sha256_sync;
 use crate::security::{evaluate_risk, resolve_in_sandbox, RiskTarget};
 use crate::types::{RiskLevel, SandboxAccessMode::CoreInternal};
-const MAX_ZIP_BYTES: u64 = 512 * 1024 * 1024;
-const MAX_ZIP_ENTRIES: usize = 65_536;
+#[path = "saves_archive.rs"]
+mod archive;
+#[path = "saves_recovery.rs"]
+mod recovery;
+
+use archive::{extract_backup, open_backup_zip, write_backup};
+/// 恢复中断的存档覆盖事务。
+pub(crate) use recovery::{recover_pending_save_restore, recover_save_restore_if_idle};
 const RESTORE_PREFIX: &str = ".restore-";
 
 /// 存档列表中的单个真实目录及其基本状态。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SaveSummary {
+    /// 存档目录名。
     pub name: String,
+    /// 实例内的存档相对路径。
     pub rel_path: PathBuf,
+    /// 文件总大小（字节）。
     pub size_bytes: u64,
+    /// 目录最后修改的 Unix 时间。
     pub modified_at: Option<i64>,
+    /// 是否存在主世界数据文件。
     pub has_level_dat: bool,
+    /// 是否存在游戏会话锁文件。
     pub has_session_lock: bool,
 }
 
 /// 已完成的存档备份及其完整性信息。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SaveBackupRecord {
+    /// 存档目录名。
     pub save_name: String,
+    /// 备份 ZIP 的绝对路径。
     pub backup_path: PathBuf,
+    /// 备份 ZIP 的文件名。
     pub file_name: String,
+    /// 文件总大小（字节）。
     pub size_bytes: u64,
+    /// 备份 ZIP 的 SHA-256。
     pub sha256: String,
+    /// 备份创建的 Unix 时间。
     pub created_at: i64,
 }
 
 /// 已完成的存档还原及覆盖前的保护备份。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SaveRestoreOutcome {
+    /// 存档目录名。
     pub save_name: String,
+    /// 还原后的存档路径。
     pub save_path: PathBuf,
+    /// 覆盖前保存的旧存档备份。
     pub previous_backup: Option<SaveBackupRecord>,
 }
 
 /// 桌面快捷入口支持的实例子目录。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-#[rustfmt::skip]
 pub enum InstanceSubdirKind {
-    Root, Mods, Config,
-    Saves, Logs, CrashReports,
-    Screenshots, ResourcePacks, ShaderPacks,
+    /// 实例根目录。
+    Root,
+    /// 模组目录。
+    Mods,
+    /// 配置目录。
+    Config,
+    /// 存档目录。
+    Saves,
+    /// 游戏日志目录。
+    Logs,
+    /// 崩溃报告目录。
+    CrashReports,
+    /// 截图目录。
+    Screenshots,
+    /// 资源包目录。
+    ResourcePacks,
+    /// 光影包目录。
+    ShaderPacks,
 }
 
 /// 定位实例根目录或快捷子目录，拦截越界链接；不存在的子目录仅返回路径。
@@ -151,8 +185,14 @@ fn walk(root: &Path, mut visit: impl FnMut(&Path, &Metadata) -> DmcResult<()>) -
     Ok(())
 }
 
-/// 列出实例的真实存档目录，递归统计普通文件且跳过链接。
+/// 在调用方持有实例锁时恢复中断还原，再列出真实存档目录。
 pub fn list_saves(instance_root: &Path) -> DmcResult<Vec<SaveSummary>> {
+    recover_pending_save_restore(instance_root)?;
+    scan_saves(instance_root)
+}
+
+/// 只读扫描真实存档，供已检查恢复状态的应用入口调用。
+pub(crate) fn scan_saves(instance_root: &Path) -> DmcResult<Vec<SaveSummary>> {
     let saves = managed_dir(instance_root, Path::new("saves"))?;
     if !is_directory(&saves)? {
         return Ok(Vec::new());
@@ -224,7 +264,7 @@ pub fn backup_save(
         let size_bytes = file.metadata()?.len();
         drop(file);
         let sha256 = compute_file_sha256_sync(&temp)?;
-        fs::rename(&temp, &backup_path)?;
+        crate::storage::paths::atomic_replace_file(&temp, &backup_path)?;
         Ok(SaveBackupRecord {
             save_name: save_name.to_owned(),
             backup_path,
@@ -239,74 +279,30 @@ pub fn backup_save(
     })
 }
 
-fn archive_error(err: zip::result::ZipError) -> DmcError {
-    match err {
-        zip::result::ZipError::Io(err) => err.into(),
-        _ => DmcError::invalid_params("Invalid or unsupported save ZIP"),
-    }
-}
-fn archive_limit() -> DmcError {
-    DmcError::invalid_params("Save ZIP exceeds its entry or uncompressed size limit")
-}
-
-fn copy_bounded(input: impl Read, output: &mut impl Write, remaining: &mut u64) -> DmcResult<()> {
-    let copied = io::copy(&mut input.take(*remaining + 1), output)?;
-    *remaining = remaining.checked_sub(copied).ok_or_else(archive_limit)?;
-    Ok(())
-}
-
-fn write_backup(file: File, source: &Path) -> DmcResult<File> {
-    let mut zip = ZipWriter::new(file);
-    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
-    let (mut remaining, mut count) = (MAX_ZIP_BYTES, 0);
-    walk(source, |path, meta| {
-        count += 1;
-        if count > MAX_ZIP_ENTRIES || (meta.is_file() && meta.len() > remaining) {
-            return Err(archive_limit());
-        }
-        let relative = path.strip_prefix(source).expect("walked save directory");
-        let name = relative
-            .to_str()
-            .ok_or_else(|| DmcError::invalid_params("Invalid save ZIP name"))?;
-        if !relative
-            .iter()
-            .all(|part| part.to_str().is_some_and(portable_component))
-        {
-            return Err(DmcError::invalid_params("Invalid save ZIP name"));
-        }
-        resolve_in_sandbox(source, relative, CoreInternal)?;
-        let name = name.replace(std::path::MAIN_SEPARATOR, "/");
-        if meta.is_dir() {
-            zip.add_directory(name, options).map_err(archive_error)?;
-        } else {
-            zip.start_file(name, options).map_err(archive_error)?;
-            copy_bounded(File::open(path)?, &mut zip, &mut remaining)?;
-        }
-        Ok(())
-    })?;
-    zip.finish().map_err(archive_error)
-}
-
 /// 验证并暂存 ZIP 后还原存档，覆盖前保留备份；正式存档由调用方在桌面审批和实例锁内调用。
 pub fn restore_save(
     instance_root: &Path,
     backup_zip_path: &Path,
     target_save_name: &str,
 ) -> DmcResult<SaveRestoreOutcome> {
+    recover_pending_save_restore(instance_root)?;
     let target = managed_dir(instance_root, &save_relative(target_save_name)?)?;
     let saves = target.parent().expect("save has a parent");
     let mut archive = open_backup_zip(File::open(backup_zip_path)?)?;
     fs::create_dir_all(saves)?;
     let id = Ulid::new();
-    let staging = saves.join(format!("{RESTORE_PREFIX}staging-{id}"));
-    fs::create_dir(&staging)?;
+    let restore = recovery::SaveRestoreJournal::new(target_save_name, id);
+    let staging = saves.join(&restore.staged_name);
+    let journal = restore.begin(instance_root)?;
+    let mut extracting = true;
     (|| {
+        fs::create_dir(&staging)?;
         extract_backup(&mut archive, &staging)?;
         let previous_backup = is_directory(&target)?
             .then(|| backup_save(instance_root, target_save_name, None))
             .transpose()?;
-        let previous = saves.join(format!("{RESTORE_PREFIX}previous-{id}"));
-        replace_save(&target, &staging, &previous, previous_backup.is_some())?;
+        recovery::sync_staged(saves, &staging)?;
+        restore.publish(saves, &journal, previous_backup.is_some(), &mut extracting)?;
         Ok(SaveRestoreOutcome {
             save_name: target_save_name.to_owned(),
             save_path: target.clone(),
@@ -314,69 +310,10 @@ pub fn restore_save(
         })
     })()
     .inspect_err(|_| {
-        let _ = fs::remove_dir_all(staging);
+        if extracting {
+            let _ = recover_pending_save_restore(instance_root);
+        }
     })
-}
-
-fn open_backup_zip(file: File) -> DmcResult<ZipArchive<File>> {
-    let mut central = file.try_clone()?;
-    let archive = ZipArchive::new(file).map_err(archive_error)?;
-    if archive.len() > MAX_ZIP_ENTRIES {
-        return Err(archive_limit());
-    }
-    // zip 的索引会折叠同名条目，逐条走过中央目录以拒绝被折叠的条目。
-    central.seek(SeekFrom::Start(archive.central_directory_start()))?;
-    let mut header = [0; 46];
-    for _ in 0..archive.len() {
-        central.read_exact(&mut header)?;
-        let lengths =
-            [28, 30, 32].map(|offset| u16::from_le_bytes([header[offset], header[offset + 1]]));
-        central.seek_relative(lengths.into_iter().map(i64::from).sum())?;
-    }
-    central.read_exact(&mut header[..4])?;
-    if header.starts_with(b"PK\x01\x02") {
-        return Err(DmcError::invalid_params("Duplicate ZIP entry names"));
-    }
-    Ok(archive)
-}
-
-fn extract_backup(archive: &mut ZipArchive<File>, staging: &Path) -> DmcResult<()> {
-    let mut remaining = MAX_ZIP_BYTES;
-    for idx in 0..archive.len() {
-        let entry = archive.by_index(idx).map_err(archive_error)?;
-        let invalid = || DmcError::sandbox_violation("Unsafe save ZIP entry");
-        let name = std::str::from_utf8(entry.name_raw()).map_err(|_| invalid())?;
-        let path = name.strip_suffix('/').unwrap_or(name);
-        if entry.is_symlink() || !path.split('/').all(portable_component) {
-            return Err(invalid());
-        }
-        let path = resolve_in_sandbox(staging, path, CoreInternal)?;
-        let (is_dir, size) = (entry.is_dir(), entry.size());
-        if size > remaining || (is_dir && size != 0) {
-            return Err(archive_limit());
-        }
-        if is_dir {
-            fs::create_dir_all(path)?;
-        } else {
-            fs::create_dir_all(path.parent().expect("ZIP parent"))?;
-            copy_bounded(entry, &mut File::create_new(path)?, &mut remaining)?;
-        }
-    }
-    Ok(())
-}
-
-fn replace_save(target: &Path, staging: &Path, previous: &Path, had_save: bool) -> DmcResult<()> {
-    if !had_save {
-        return fs::rename(staging, target).map_err(Into::into);
-    }
-    fs::rename(target, previous)?;
-    let publish = fs::rename(staging, target);
-    if publish.is_ok() {
-        let _ = fs::remove_dir_all(previous);
-    } else if fs::rename(previous, target).is_err() {
-        return Err(DmcError::internal("Old save and backup retained"));
-    }
-    publish.map_err(Into::into)
 }
 
 /// 在 L3 桌面审批后删除真实存档目录；调用方持有正式实例写锁。

@@ -11,6 +11,7 @@ use crate::undo::{actual_fingerprint, TurnUndoTracker};
 
 /// 归属一次正式实例改动的撤回记录。
 pub(crate) struct Receipt {
+    /// 正式实例标识。
     pub(super) instance_id: String,
     snapshot_id: String,
     before_rev: u64,
@@ -21,6 +22,7 @@ pub(crate) struct Receipt {
 }
 
 impl Receipt {
+    /// 构造带有前置快照及写后指纹的提交凭据。
     pub(super) fn new(
         instance: &str,
         snapshot: String,
@@ -39,6 +41,7 @@ impl Receipt {
         }
     }
 
+    /// 从副本应用事务的提交结果构造凭据。
     pub(super) fn from_apply(instance: &str, change: &CloneApplyOutcome) -> Self {
         Self::new(
             instance,
@@ -49,6 +52,7 @@ impl Receipt {
         )
     }
 
+    /// 从正式实例模组事务的提交结果构造凭据。
     pub(super) fn from_mod(
         instance: &str,
         change: &ModMutationResult,
@@ -66,18 +70,45 @@ impl Receipt {
             .changed_paths
             .iter()
             .any(|path| !receipt.fingerprints.contains_key(path));
-        Some(receipt)
+        Some(receipt.with_before(change.before_fingerprints.clone()))
     }
 
-    pub(crate) fn record(self, tracker: &mut TurnUndoTracker) {
-        let external_edit = tracker.turn_ref(&self.instance_id).is_some_and(|anchor| {
-            self.before.iter().any(|(path, previous)| {
-                anchor
-                    .target_fingerprints
-                    .get(path)
-                    .is_some_and(|known| known != previous)
-            })
-        });
+    /// 判断提交是否推进正式实例修订号。
+    pub(super) fn advanced_revision(&self) -> bool {
+        self.after_rev > self.before_rev
+    }
+
+    /// 将提交合并进本轮锚点，并复核每个目标的写前状态。
+    pub(crate) async fn record(self, core: &AppCore, tracker: &mut TurnUndoTracker) {
+        let mut external_edit = false;
+        if let Some(anchor) = tracker.turn_ref(&self.instance_id) {
+            if !anchor.interrupted_by_external_write {
+                for path in self.fingerprints.keys() {
+                    let Some(previous) = self.before.get(path) else {
+                        external_edit = true;
+                        break;
+                    };
+                    let expected = match anchor.target_fingerprints.get(path) {
+                        Some(known) => Ok(known.clone()),
+                        None => {
+                            core.snapshot_entry_fingerprint(
+                                &self.instance_id,
+                                &anchor.snapshot_id,
+                                path,
+                            )
+                            .await
+                        }
+                    };
+                    if !expected.is_ok_and(|known| known == *previous) {
+                        external_edit = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if external_edit {
+            tracker.interrupt(&self.instance_id);
+        }
         let outside_snapshot = self.fingerprints.keys().any(|path| {
             !matches!(
                 path.as_str(),
@@ -101,16 +132,18 @@ impl Receipt {
             self.after_rev,
             self.fingerprints,
         );
-        if self.interrupted || external_edit || outside_snapshot {
+        if self.interrupted || outside_snapshot {
             tracker.interrupt(&self.instance_id);
         }
     }
 
+    /// 附上目标的写前状态，包含原本不存在的路径。
     pub(super) fn with_before(mut self, before: BTreeMap<String, Option<String>>) -> Self {
         self.before = before;
         self
     }
 
+    /// 将不能安全归属的凭据标为已中断。
     pub(super) fn interrupted(mut self) -> Self {
         self.interrupted = true;
         self
@@ -124,6 +157,7 @@ pub(super) struct WorkspaceBefore {
 }
 
 impl WorkspaceBefore {
+    /// 记录工作区编辑前的修订号和快照集合。
     pub(super) async fn capture(core: &AppCore, instance: &str) -> DmcResult<Self> {
         Ok(Self {
             revision: core.load_instance(instance)?.mutation_rev,
@@ -136,6 +170,7 @@ impl WorkspaceBefore {
         })
     }
 
+    /// 根据实际编辑结果归属这次事务的快照。
     pub(super) async fn receipt(
         self,
         core: &AppCore,

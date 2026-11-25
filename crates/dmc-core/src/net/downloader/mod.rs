@@ -6,9 +6,15 @@
 
 mod failover;
 mod progress;
+/// 共享下载目标锁及安全暂存。
+pub(crate) mod staging;
+/// 单镜像下载传输兼容接口。
 pub mod transfer;
+/// 下载续传路径与文件校验接口。
 pub mod verify;
 
+#[cfg(test)]
+mod staging_tests;
 #[cfg(test)]
 mod tests;
 
@@ -29,6 +35,7 @@ use crate::net::downloader::progress::{
 use crate::net::mirrors::{MirrorRegistry, DEFAULT_BMCLAPI_429_BASE_BACKOFF};
 use crate::types::{DownloadItem, DownloadReport, NetworkSettings};
 
+/// 下载检查点路径与完整性校验接口。
 pub use verify::{part_path_for, verify_file_hash};
 
 /// 下载进度的默认节流聚合周期（100ms，遵循 `INV-08` 防高频卡顿）。
@@ -67,11 +74,16 @@ impl Default for DownloaderConfig {
 /// 支持多源故障转移、`.part` 断点续传、`SHA-1`/`SHA-256` 强校验与 100ms 进度聚合的并发下载器。
 #[derive(Debug, Clone)]
 pub struct MultiSourceDownloader {
+    /// 负责请求、代理和带宽限制的共享客户端。
     pub(crate) client: NetClient,
+    /// 可热取消的镜像注册表。
     pub(crate) mirrors: Arc<MirrorRegistry>,
+    /// 下载进度的共享事件总线。
     pub(crate) events: Option<EventBus>,
+    /// 并发、分片及重试配置。
     pub(crate) config: DownloaderConfig,
     global_max_concurrency: Arc<AtomicUsize>,
+    /// 当前所有镜像共享的并发信号量。
     pub(crate) global_semaphore: Arc<RwLock<Arc<Semaphore>>>,
 }
 
@@ -135,6 +147,7 @@ impl MultiSourceDownloader {
             .unwrap_or_else(|e| e.into_inner()) = Arc::new(Semaphore::new(clamped));
     }
 
+    /// 获取当前有效的共享并发信号量。
     pub(crate) fn current_global_semaphore(&self) -> Arc<Semaphore> {
         self.global_semaphore
             .read()

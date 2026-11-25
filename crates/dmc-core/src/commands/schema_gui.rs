@@ -51,21 +51,18 @@ pub(super) struct SetProxyCredentials {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct MicrosoftBrowserLoginParams {
-    /// 可选显式指定的微软 Azure 应用 `Client ID`（留空则读取环境变量 `DMC_MS_CLIENT_ID`）。
+    /// 可选显式指定的微软 Azure 应用 `Client ID`（省略则读取环境变量 `DMC_MS_CLIENT_ID`）。
     pub(super) client_id: Option<String>,
     /// 登录成功后是否将该账号设为全局默认账号。
     #[serde(default)]
     pub(super) set_as_default: bool,
-    /// 是否自动调用系统默认浏览器打开微软授权页（默认开启；无头测试可传 `false`）。
-    #[serde(default = "default_true")]
-    pub(super) open_browser: bool,
 }
 
 /// 启动 8 位微软设备码登录会话的参数。
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct StartMicrosoftDeviceParams {
-    /// 可选显式指定的微软 Azure 应用 `Client ID`（留空则读取环境变量 `DMC_MS_CLIENT_ID`）。
+    /// 可选显式指定的微软 Azure 应用 `Client ID`（省略则读取环境变量 `DMC_MS_CLIENT_ID`）。
     pub(super) client_id: Option<String>,
 }
 
@@ -99,6 +96,8 @@ pub(super) struct YggdrasilLoginParams {
     /// 皮肤站地址或 `authlib-injector:yggdrasil-server:...` 快捷链接。
     #[serde(alias = "api_url")]
     pub(super) server_url: String,
+    /// 用户明确确认的跨源 API 地址，仅接受探测返回的 `resolved_origin` 值。
+    pub(super) confirmed_api_origin: Option<String>,
     /// 皮肤站登录邮箱或角色名。
     pub(super) username: String,
     /// 登录密码（仅用于本次请求并即时注册到 `Redactor`，绝不持久化明文）。

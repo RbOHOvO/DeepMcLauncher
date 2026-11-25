@@ -424,6 +424,7 @@ async fn yggdrasil_enforces_204_validate_bounded_json_and_8kib_prefetched_budget
         kind: AccountKind::Yggdrasil,
         username: "YggUser".into(),
         uuid: PROFILE_UUID.into(),
+        ms_client_id: None,
         yggdrasil_api_url: Some(api_url.to_string()),
         cred_key: Some("  auth:ygg200  ".into()),
         skin_url: None,

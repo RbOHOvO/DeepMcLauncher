@@ -291,6 +291,10 @@ async fn only_a_desktop_decision_can_allow_a_critical_delete() {
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].channel, DispatchChannel::LocalHttpApi);
         assert_eq!(requests[0].fixed_timeout_secs, 60);
+        assert_eq!(
+            requests[0].safety_timeout(),
+            std::time::Duration::from_secs(65)
+        );
         assert!(requests[0].target_summary.contains("sample"));
         assert_eq!(
             dispatcher.core().list_instances().unwrap().len(),
@@ -559,3 +563,181 @@ async fn launch_l3_displays_extra_jvm_args_and_version_validation_accepts_plus()
 
 #[path = "tests_gui.rs"]
 mod tests_gui;
+
+#[test]
+fn l3_decision_uses_frontend_variant_names() {
+    for (decision, name) in [
+        (L3Decision::Approved, "Approved"),
+        (L3Decision::Denied, "Denied"),
+        (L3Decision::Timeout, "Timeout"),
+    ] {
+        let value = serde_json::to_value(decision).unwrap();
+        assert_eq!(value, name);
+        assert_eq!(
+            serde_json::from_value::<L3Decision>(value).unwrap(),
+            decision
+        );
+    }
+}
+
+#[tokio::test]
+async fn mc_commands_pause_when_all_mirrors_are_disabled() {
+    let (_tmp, dispatcher) = fixture(DispatchChannel::DesktopUi);
+    for mirror in ["bmclapi", "mojang"] {
+        assert!(dispatcher
+            .core()
+            .mirrors()
+            .set_mirror_enabled(mirror, false));
+    }
+    for (command, params) in [
+        ("mc.list_versions", json!({})),
+        (
+            "mc.list_loader_versions",
+            json!({"mc_version":"1.21.1", "loader":"vanilla"}),
+        ),
+        (
+            "mc.list_loader_versions",
+            json!({"mc_version":"1.21.1", "loader":"fabric"}),
+        ),
+        (
+            "mc.list_loader_versions",
+            json!({"mc_version":"1.21.1", "loader":"neoforge"}),
+        ),
+        (
+            "mc.list_loader_versions",
+            json!({"mc_version":"1.21.1", "loader":"forge"}),
+        ),
+        (
+            "mc.list_loader_versions",
+            json!({"mc_version":"1.21.1", "loader":"quilt"}),
+        ),
+    ] {
+        let err = call(&dispatcher, command, params).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::PausedNoMirror, "{command}");
+    }
+    create(&dispatcher).await;
+    for loader in [crate::LoaderKind::Vanilla, crate::LoaderKind::Fabric] {
+        let mut instance = dispatcher.core().load_instance("sample").unwrap();
+        instance.game.loader = loader;
+        instance.game.loader_version = "0.16.10".into();
+        dispatcher
+            .core()
+            .save_instance(&mut instance)
+            .await
+            .unwrap();
+        for command in ["mc.install_instance", "mc.launch"] {
+            let err = call(&dispatcher, command, json!({"instance_id":"sample"}))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::PausedNoMirror, "{command}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn mc_install_rejects_unsafe_cached_version_and_asset_index_before_download() {
+    let (_tmp, dispatcher) = fixture(DispatchChannel::DesktopUi);
+    create(&dispatcher).await;
+
+    let pool = crate::mc::SharedPool::from_data_root(&dispatcher.core().paths().unwrap().data_root);
+    let version_path = pool.version_json_path("1.21.1").unwrap();
+    std::fs::create_dir_all(version_path.parent().unwrap()).unwrap();
+    let mut manifest = json!({"id":"1.21.1","mainClass":"Main"});
+    let artifact = |path: &str| {
+        json!({
+            "url": "https://example.invalid/lib.jar",
+            "size": 1,
+            "sha1": "0000000000000000000000000000000000000000",
+            "path": path
+        })
+    };
+    let index = |id: &str| {
+        json!({
+            "id": id,
+            "url": "https://example.invalid/assets.json",
+            "size": 1,
+            "sha1": "0000000000000000000000000000000000000000"
+        })
+    };
+    let malicious = [
+        json!({"assetIndex":index("../../evil")}),
+        json!({"libraries":[{"name":"g:a:v","downloads":{"artifact":artifact("../../../outside.jar")}}]}),
+        json!({"libraries":[{"name":"g:a:v","downloads":{"artifact":artifact(r"C:\evil.jar")}}]}),
+        json!({"libraries":[{"name":"g:a:v","downloads":{"classifiers":{"natives-windows":artifact("NUL.jar")}}}]}),
+        json!({"assetIndex":index("safe-index")}),
+    ];
+    let index_path = pool.asset_index_path("safe-index").unwrap();
+    std::fs::create_dir_all(index_path.parent().unwrap()).unwrap();
+    let index_bytes = br#"{"objects":{"unsafe":{"hash":"../../escape","size":1}}}"#;
+    std::fs::write(&index_path, index_bytes).unwrap();
+    for entry in malicious {
+        manifest.as_object_mut().unwrap().remove("assetIndex");
+        manifest.as_object_mut().unwrap().remove("libraries");
+        manifest
+            .as_object_mut()
+            .unwrap()
+            .extend(entry.as_object().unwrap().clone());
+        let bytes = serde_json::to_vec(&manifest).unwrap();
+        std::fs::write(&version_path, &bytes).unwrap();
+        let err = call(
+            &dispatcher,
+            "mc.install_instance",
+            json!({"instance_id":"sample","download_assets":false}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidParams, "{manifest}");
+        assert_eq!(std::fs::read(&version_path).unwrap(), bytes);
+        assert_eq!(std::fs::read(&index_path).unwrap(), index_bytes);
+        for directory in [version_path.parent().unwrap(), index_path.parent().unwrap()] {
+            assert_eq!(std::fs::read_dir(directory).unwrap().count(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn log_read_decodes_utf16le_and_removes_secrets() {
+    let temp = tempfile::tempdir().unwrap();
+    let paths =
+        crate::storage::FsPaths::from_roots(temp.path().join("app"), temp.path().join("data"));
+    let core = crate::AppCore::open(paths).unwrap();
+    let dispatcher =
+        crate::commands::CommandDispatcher::new(core, crate::commands::DispatchChannel::DesktopUi);
+    let invoke = |command: &str, params| {
+        dispatcher.dispatch(
+            crate::CallRequest {
+                command: command.to_owned(),
+                params,
+                confirm_token: None,
+            },
+            tokio_util::sync::CancellationToken::new(),
+        )
+    };
+    invoke(
+        "instance.create",
+        serde_json::json!({"id":"utf16-log","name":"Log","mc_version":"1.21.1"}),
+    )
+    .await
+    .unwrap();
+    let root = dispatcher.core().instance_dir("utf16-log").unwrap();
+    let log_dir = root.join(".dmc/game_logs");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    let text = "游戏启动\r\nAuthorization: Bearer game-log-private-value\r\n";
+    let bytes: Vec<_> = std::iter::once(0xfeff)
+        .chain(text.encode_utf16())
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    std::fs::write(log_dir.join("test.log"), bytes).unwrap();
+    let params = serde_json::json!({"instance_id":"utf16-log","run_id":"test","tail_lines":2});
+    let response = invoke("log.read", params.clone()).await.unwrap();
+    assert_eq!(
+        response["lines"],
+        serde_json::json!(["游戏启动", "Authorization: Bearer <REDACTED:token>"])
+    );
+    std::fs::write(log_dir.join("test.log"), b"private\0\x96").unwrap();
+    let response = invoke("log.read", params).await.unwrap();
+    assert_eq!(
+        response["lines"],
+        serde_json::json!(["<REDACTED:binary_or_unrecognized_encoding_omitted>"])
+    );
+}

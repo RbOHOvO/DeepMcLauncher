@@ -1,5 +1,7 @@
 //! 独立脚本的脱敏、转义和落盘测试。
 
+use std::fs;
+
 use super::*;
 use crate::error::ErrorCode;
 
@@ -217,4 +219,39 @@ fn short_benign_env_values_preserve_script_and_namespaced_secret_flags_redact() 
             assert!(!script.contains(secret), "secret leaked: {secret}");
         }
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn bound_script_refuses_a_directory_replaced_after_binding() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("approved");
+    fs::create_dir(&path).unwrap();
+    let target = BoundScriptTarget::bind(&path.join("launch.sh")).unwrap();
+    let original = temp.path().join("original");
+    fs::rename(&path, &original).unwrap();
+    fs::create_dir(&path).unwrap();
+    fs::write(path.join("launch.sh"), b"untouched attacker file").unwrap();
+    let spec = LaunchCommandSpec {
+        program: "java".into(),
+        working_dir: ".".into(),
+        args: vec![],
+        env: Default::default(),
+    };
+    assert_eq!(
+        write_launch_script_bound(
+            &target,
+            &spec,
+            ScriptPlatform::PosixSh,
+            &Redactor::default()
+        )
+        .unwrap_err()
+        .code,
+        ErrorCode::Conflict
+    );
+    assert_eq!(
+        fs::read(path.join("launch.sh")).unwrap(),
+        b"untouched attacker file"
+    );
+    assert!(!original.join("launch.sh").exists());
 }

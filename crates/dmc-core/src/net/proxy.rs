@@ -8,7 +8,7 @@ use std::fmt;
 use reqwest::Proxy;
 
 use crate::error::{DmcError, DmcResult};
-use crate::security::redact_urls_in_text;
+use crate::security::{redact_single_url, redact_urls_in_text};
 use crate::types::{ProxyKind, RedactedSecret};
 
 /// 默认礼貌 `User-Agent` 前缀，满足 BMCLAPI 与上游源对客户端身份标识的要求。
@@ -51,6 +51,19 @@ pub fn redact_url_userinfo(input: &str) -> String {
     redact_urls_in_text(input)
 }
 
+/// 生成单条 URL 的诊断显示值，遮蔽用户信息并移除查询串和片段。
+pub fn redact_url_for_diagnostics(url: &str) -> String {
+    let Ok(mut url) = url::Url::parse(url) else {
+        return "<REDACTED:invalid_url>".into();
+    };
+    if !url.has_host() {
+        return "<REDACTED:invalid_url>".into();
+    }
+    url.set_query(None);
+    url.set_fragment(None);
+    redact_single_url(url.as_str())
+}
+
 /// 规范化 `User-Agent`：剔除控制字符防头注入，并强制保留 `DeepMinecraft/<version>` 前缀。
 pub fn normalize_polite_user_agent(configured: &str) -> String {
     let trimmed: String = configured
@@ -87,7 +100,7 @@ pub fn sanitize_reqwest_error(context: &str, err: &reqwest::Error) -> DmcError {
 
     let safe_url = err
         .url()
-        .map(|u| redact_url_userinfo(u.as_str()))
+        .map(|u| redact_url_for_diagnostics(u.as_str()))
         .unwrap_or_default();
 
     let msg = if safe_url.is_empty() {
@@ -98,6 +111,7 @@ pub fn sanitize_reqwest_error(context: &str, err: &reqwest::Error) -> DmcError {
     DmcError::network(redact_url_userinfo(&msg))
 }
 
+/// 基于主机、端口及可选保险箱凭据构造代理。
 pub(crate) fn build_reqwest_proxy(
     kind: ProxyKind,
     host: Option<&str>,

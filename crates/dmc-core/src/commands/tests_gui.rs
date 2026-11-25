@@ -59,6 +59,25 @@ fn all_21_gui_commands_are_registered_and_deterministic_in_schema_export() {
 }
 
 #[tokio::test]
+async fn microsoft_browser_login_rejects_the_removed_open_browser_option() {
+    let (_tmp, dispatcher) = fixture(DispatchChannel::DesktopUi);
+    let schemas = export_command_schemas(Some("auth.login_microsoft_browser")).unwrap();
+    assert!(
+        schemas["auth.login_microsoft_browser"]["params_schema"]["properties"]
+            .get("open_browser")
+            .is_none()
+    );
+    let err = call(
+        &dispatcher,
+        "auth.login_microsoft_browser",
+        json!({"open_browser": false}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidParams);
+}
+
+#[tokio::test]
 async fn system_disk_space_and_trash_list_evict_preserve_irreplaceable_local_mods() {
     let (_tmp, dispatcher) = fixture(DispatchChannel::DesktopUi);
     create(&dispatcher).await;
@@ -219,6 +238,7 @@ async fn auth_remove_cleans_vault_maintains_default_and_yggdrasil_helpers_work_o
         username: "MsPlayer".into(),
         uuid: ms_uuid.simple().to_string(),
         cred_key: Some("auth:ms-1".into()),
+        ms_client_id: None,
         yggdrasil_api_url: None,
         skin_url: None,
         updated_at: Utc::now().to_rfc3339(),
@@ -294,6 +314,9 @@ async fn auth_remove_cleans_vault_maintains_default_and_yggdrasil_helpers_work_o
     .unwrap();
     assert_eq!(parsed["api_url"], "https://littleskin.cn/api/yggdrasil");
     assert_eq!(parsed["discovered"], false);
+    assert_eq!(parsed["resolved_origin"], "https://littleskin.cn");
+    assert_eq!(parsed["cross_origin_redirect"], false);
+    assert!(parsed.get("prefetched_base64").is_none());
 
     assert_eq!(
         call(
@@ -320,6 +343,113 @@ async fn auth_remove_cleans_vault_maintains_default_and_yggdrasil_helpers_work_o
 }
 
 #[tokio::test]
+async fn yggdrasil_discovery_command_minimizes_metadata_and_requires_cross_origin_consent() {
+    use std::{
+        future::IntoFuture,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    use axum::{
+        http::{header, StatusCode},
+        routing::post,
+        Json,
+    };
+
+    let posted = Arc::new(AtomicUsize::new(0));
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_origin = format!("http://{}", target.local_addr().unwrap());
+    let api_url = format!("{target_origin}/api");
+    let target_task = tokio::spawn(
+        axum::serve(
+            target,
+            Router::new()
+                .route(
+                    "/api",
+                    get(|| async {
+                        Json(json!({
+                            "meta": { "serverName": "Skin Server", "implementationName": "Mock" },
+                            "skinDomains": ["skins.example.org"],
+                            "rawUnknownField": "opaque-metadata-private-value",
+                        }))
+                    }),
+                )
+                .route(
+                    "/api/authserver/authenticate",
+                    post({
+                        let posted = posted.clone();
+                        move || async move {
+                            posted.fetch_add(1, Ordering::Relaxed);
+                            StatusCode::UNAUTHORIZED
+                        }
+                    }),
+                ),
+        )
+        .into_future(),
+    );
+
+    let entry = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let shortcut_url = format!("http://{}/entry", entry.local_addr().unwrap());
+    let entry_task = tokio::spawn(
+        axum::serve(
+            entry,
+            Router::new().route(
+                "/entry",
+                get({
+                    let api_url = api_url.clone();
+                    move || async move {
+                        (
+                            StatusCode::TEMPORARY_REDIRECT,
+                            [(header::LOCATION, api_url)],
+                        )
+                    }
+                }),
+            ),
+        )
+        .into_future(),
+    );
+
+    let (_tmp, dispatcher) = fixture(DispatchChannel::DesktopUi);
+    let discovered = call(
+        &dispatcher,
+        "auth.parse_yggdrasil_shortcut",
+        json!({"shortcut_url": shortcut_url, "discover": true}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(discovered["api_url"], api_url);
+    assert_eq!(discovered["resolved_origin"], target_origin);
+    assert_eq!(discovered["cross_origin_redirect"], true);
+    assert_eq!(discovered["server_name"], "Skin Server");
+    assert_eq!(discovered["implementation_name"], "Mock");
+    assert_eq!(discovered["skin_domains"], json!(["skins.example.org"]));
+    assert!(discovered.get("prefetched_base64").is_none());
+    assert!(!discovered
+        .to_string()
+        .contains("opaque-metadata-private-value"));
+
+    let mut credentials = json!({
+        "server_url": shortcut_url,
+        "username": "test-user",
+        "password": "test-password",
+    });
+    let err = call(&dispatcher, "auth.login_yggdrasil", credentials.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(err.hint, Some(format!("resolved_origin={target_origin}")));
+    assert_eq!(posted.load(Ordering::Relaxed), 0);
+
+    credentials["confirmed_api_origin"] = json!(target_origin);
+    let err = call(&dispatcher, "auth.login_yggdrasil", credentials)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::AuthFailed);
+    assert_eq!(posted.load(Ordering::Relaxed), 1);
+
+    target_task.abort();
+    entry_task.abort();
+}
+
+#[tokio::test]
 async fn java_match_is_metadata_driven_up_to_java_25_and_export_script_enforces_l3_and_redaction() {
     let (tmp, dispatcher) = fixture(DispatchChannel::OfflineCli);
     create(&dispatcher).await;
@@ -331,7 +461,7 @@ async fn java_match_is_metadata_driven_up_to_java_25_and_export_script_enforces_
     assert!(m26["rosetta"]["state"].is_string());
 
     let pool = SharedPool::from_data_root(&dispatcher.core().paths().unwrap().data_root);
-    let vjson_path = pool.version_json_path("1.21.1");
+    let vjson_path = pool.version_json_path("1.21.1").unwrap();
     std::fs::create_dir_all(vjson_path.parent().unwrap()).unwrap();
     std::fs::write(
         &vjson_path,
@@ -362,6 +492,7 @@ async fn java_match_is_metadata_driven_up_to_java_25_and_export_script_enforces_
                 username: "Builder".into(),
                 uuid: ms_uuid.simple().to_string(),
                 cred_key: Some("auth:ms-script".into()),
+                ms_client_id: None,
                 yggdrasil_api_url: None,
                 skin_url: None,
                 updated_at: Utc::now().to_rfc3339(),

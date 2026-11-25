@@ -4,10 +4,12 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use tokio_util::sync::CancellationToken;
+
 use super::*;
 use crate::app::AppCore;
 use crate::content::inspector::VersionRange;
-use crate::content::search::{ModrinthClient, ModrinthVersion};
+use crate::content::search::{ModrinthClient, ModrinthFile, ModrinthVersion};
 use crate::content::{Change, Mutation, Replacement};
 use crate::error::ErrorCode;
 use crate::storage::{compute_toml_fingerprint, FsPaths};
@@ -183,6 +185,59 @@ fn update_plan_keeps_local_only_and_requires_current_file_hash_and_project() {
     assert_eq!(plan.updatable[0].installed, installed[0]);
     assert_eq!(plan.up_to_date, ["same.jar.disabled"]);
     assert_eq!(plan.unmatched_local, ["local.jar.disabled"]);
+}
+
+#[test]
+fn newer_mod_with_multiple_non_primary_jars_needs_manual_selection() {
+    let installed_sha = "a".repeat(128);
+    let installed = InstalledModEntry {
+        file_name: "old.jar".into(),
+        rel_path: "mods/old.jar".into(),
+        enabled: true,
+        size_bytes: 1,
+        sha256: String::new(),
+        sha1: String::new(),
+        sha512: installed_sha.clone(),
+        modified_at: None,
+    };
+    let current = version(
+        "project",
+        "old",
+        "1.0.0",
+        "2025-01-01T00:00:00Z",
+        file("old.jar", &installed_sha),
+    );
+    let mut latest = version(
+        "project",
+        "latest",
+        "2.0.0",
+        "2025-02-01T00:00:00Z",
+        file("first.jar", &"b".repeat(128)),
+    );
+    latest.files.push(file("second.jar", &"c".repeat(128)));
+    for file in &mut latest.files {
+        file.primary = false;
+    }
+    let current_by_hash = BTreeMap::from([(installed_sha.clone(), current)]);
+    let plan = |latest| {
+        compute_batch_update_plan(
+            std::slice::from_ref(&installed),
+            &current_by_hash,
+            &BTreeMap::from([(installed_sha.clone(), latest)]),
+        )
+    };
+    let ambiguous = plan(latest.clone());
+    assert_eq!(ambiguous.needs_manual_selection, ["old.jar"]);
+    assert!(ambiguous.updatable.is_empty());
+    assert!(ambiguous.up_to_date.is_empty());
+
+    latest.files.push(file("old.jar", &installed_sha));
+    assert_eq!(plan(latest).up_to_date, ["old.jar"]);
+    let legacy = serde_json::json!({"updatable": [], "unmatched_local": [], "up_to_date": []});
+    assert!(serde_json::from_value::<BatchUpdatePlan>(legacy)
+        .unwrap()
+        .needs_manual_selection
+        .is_empty());
 }
 
 async fn fixture() -> (tempfile::TempDir, AppCore, PathBuf) {
@@ -579,4 +634,57 @@ async fn kubejs_and_project_md_commits_keep_trash_clean_and_mod_source_survives_
         core.list_instance_snapshots(ID).await.unwrap().len(),
         before_count
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn mutation_commit_rejects_symlinked_subdirectory() {
+    let (temp, core, root) = fixture().await;
+    let outside = temp.path().join("outside");
+    fs::create_dir_all(root.join("config")).unwrap();
+    fs::create_dir(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, root.join("config/linked")).unwrap();
+    let snapshots = core.snapshot_manager();
+    let trash = core.trash_store().unwrap();
+    let context = Mutation {
+        root: &root,
+        id: ID,
+        snapshots: &snapshots,
+        trash: &trash,
+        db: core.db().unwrap(),
+    };
+    let err = context
+        .commit(
+            "test",
+            vec![Change {
+                rel: "config/linked/added.toml".into(),
+                old: None,
+                new: Some(Replacement::Bytes(b"never written".to_vec())),
+                remote: None,
+            }],
+        )
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::SandboxViolation);
+    assert_eq!(fs::read_dir(outside).unwrap().count(), 0);
+    assert_eq!(core.load_instance(ID).unwrap().mutation_rev, 0);
+}
+
+#[tokio::test]
+async fn mod_mutation_reports_lock_verified_before_fingerprints() {
+    let (_temp, core, root) = fixture().await;
+    let rel = "mods/a.jar";
+    put(&root, rel, b"old");
+    let first = core.toggle_instance_mod(ID, "a.jar", false).await.unwrap();
+    assert_eq!(
+        first.before_fingerprints,
+        BTreeMap::from([
+            (rel.to_owned(), Some(compute_toml_fingerprint(b"old"))),
+            ("mods/a.jar.disabled".to_owned(), None),
+        ]),
+    );
+    let no_change = core
+        .toggle_instance_mod(ID, "a.jar.disabled", false)
+        .await
+        .unwrap();
+    assert!(no_change.before_fingerprints.is_empty());
 }

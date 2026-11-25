@@ -1,4 +1,4 @@
-//! Axum local mock HTTP server tests for `MultiSourceDownloader`.
+//! 多源下载器的本机 HTTP 模拟服务器测试。
 
 use std::net::SocketAddr;
 use std::path::Path;
@@ -353,6 +353,7 @@ async fn part_file_resumes_with_http_206_partial_content() {
     let dest = tmp.path().join("resume.bin");
     let part = part_path_for(&dest);
 
+    fs::create_dir(part.parent().unwrap()).await.unwrap();
     fs::write(&part, &full_data[..split_offset])
         .await
         .expect("write initial .part");
@@ -452,7 +453,6 @@ async fn hot_disabling_bmclapi_mid_download_switches_to_official_without_droppin
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let dest = tmp.path().join("stream.jar");
-    let part = part_path_for(&dest);
     let item = DownloadItem {
         url: format!("{off_base}/stream.jar"),
         asset_kind: AssetKind::Library,
@@ -470,7 +470,7 @@ async fn hot_disabling_bmclapi_mid_download_switches_to_official_without_droppin
     });
 
     entered_bmcl_rx.await.expect("BMCLAPI stream started");
-    wait_for_part_bytes(&part, chunk_size as u64).await;
+    wait_for_part_bytes(&dest, chunk_size as u64).await;
     assert!(downloader.set_mirror_enabled("bmclapi", false));
 
     let report = dl_task
@@ -546,7 +546,7 @@ async fn disabling_all_mirrors_pauses_with_part_preserved_and_reenabling_resumes
     });
 
     started_rx.await.expect("initial chunks written");
-    wait_for_part_bytes(&part, chunk_size as u64).await;
+    wait_for_part_bytes(&dest, (chunk_size * 2) as u64).await;
     assert!(downloader.set_mirror_enabled("mojang", false));
 
     let err = first_run
@@ -720,6 +720,7 @@ async fn bogus_206_content_range_never_corrupts_part_and_fails_over_to_official(
     let tmp = tempfile::tempdir().expect("tempdir");
     let dest = tmp.path().join("range_bug.bin");
     let part = part_path_for(&dest);
+    fs::create_dir(part.parent().unwrap()).await.unwrap();
     fs::write(&part, &full_data[..resume_at])
         .await
         .expect("seed .part");
@@ -807,11 +808,23 @@ async fn allow_mirrors_false_never_uses_bmclapi_even_when_official_fails() {
     off_srv.abort();
 }
 
-async fn wait_for_part_bytes(part_path: &Path, min_bytes: u64) {
+async fn wait_for_part_bytes(destination: &Path, min_bytes: u64) {
+    let checkpoint = part_path_for(destination);
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
-        if let Ok(meta) = fs::metadata(part_path).await {
-            if meta.len() >= min_bytes {
+        let Ok(mut entries) = fs::read_dir(checkpoint.parent().unwrap()).await else {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            continue;
+        };
+        while let Some(entry) = entries.next_entry().await.unwrap() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.ends_with(".part")
+                && entry
+                    .metadata()
+                    .await
+                    .is_ok_and(|meta| meta.len() >= min_bytes)
+            {
                 return;
             }
         }
@@ -819,7 +832,7 @@ async fn wait_for_part_bytes(part_path: &Path, min_bytes: u64) {
     }
     panic!(
         "timed out waiting for {} to reach {} bytes",
-        part_path.display(),
+        destination.display(),
         min_bytes
     );
 }

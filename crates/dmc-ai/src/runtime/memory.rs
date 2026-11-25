@@ -71,8 +71,9 @@ pub(crate) fn batch_failure(
             }
             DiaryEvent::ToolResult {
                 status: ToolResultStatus::Ok,
+                content,
                 ..
-            } if is_mutating_call(call) => {
+            } if is_mutating_call(call) && reports_write_progress(call, content) => {
                 return Ok(None);
             }
             _ => {}
@@ -82,6 +83,35 @@ pub(crate) fn batch_failure(
         return Ok(None);
     }
     ToolFailure::new("batch", Value::Array(errors), "TOOL_FAILURE").map(Some)
+}
+
+fn reports_write_progress(call: &StreamToolCall, content: &Value) -> bool {
+    if content.get("changed") == Some(&Value::Bool(false))
+        || content.get("applied") == Some(&Value::Bool(false))
+        || content.get("unchanged") == Some(&Value::Bool(true))
+        || content.get("status").and_then(Value::as_str) == Some("unchanged")
+        || content.as_str() == Some("unchanged")
+    {
+        return false;
+    }
+
+    let changed_flag = ["changed", "applied"]
+        .iter()
+        .any(|flag| content[*flag] == true);
+    let changed_files = ["changed_paths", "applied_paths"].iter().any(|key| {
+        content[*key]
+            .as_array()
+            .is_some_and(|paths| !paths.is_empty())
+    });
+    let changed_hash =
+        content["after_sha256"].is_string() && content["after_sha256"] != content["before_sha256"];
+    let created_resource = match crate::tools::decode_tool_name(&call.name).as_deref() {
+        Some("instance.clone") => content["clone_id"].is_string(),
+        Some("mc.launch") => content["run_id"].is_string(),
+        Some("instance.discard_clone" | "mc.stop") => content.is_null(),
+        _ => false,
+    };
+    changed_flag || changed_files || changed_hash || created_resource
 }
 
 /// 当上下文越过阈值时构造闭合检查点。

@@ -36,6 +36,8 @@ pub enum ErrorCode {
     InstanceBusy,
     /// 应用副本或启动准备期间，正式实例配置已被其他写者并发修改。
     CloneBaseConflict,
+    /// 已审批的具体内容与当前状态不一致。
+    Conflict,
     /// 快照回滚预检发现所需本地绝版文件已缺失，已中止以防半残。
     RollbackMissingFiles,
     /// Mod 依赖版本冲突或加载顺序存在环。
@@ -74,6 +76,7 @@ impl ErrorCode {
             Self::CredentialsInsecurePermissions => "CREDENTIALS_INSECURE_PERMISSIONS",
             Self::InstanceBusy => "INSTANCE_BUSY",
             Self::CloneBaseConflict => "CLONE_BASE_CONFLICT",
+            Self::Conflict => "CONFLICT",
             Self::RollbackMissingFiles => "ROLLBACK_MISSING_FILES",
             Self::DepConflict => "DEP_CONFLICT",
             Self::PausedNoMirror => "PAUSED_NO_MIRROR",
@@ -195,6 +198,11 @@ impl DmcError {
     /// 构造可重试的 `INSTANCE_BUSY` 实例占用或未完成恢复错误。
     pub fn instance_busy(message: impl Into<String>) -> Self {
         Self::retryable(ErrorCode::InstanceBusy, message)
+    }
+
+    /// 构造已审批内容变更的 `CONFLICT` 错误。
+    pub fn conflict(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Conflict, message)
     }
 
     /// 构造 `SANDBOX_VIOLATION` 沙盒越界硬拒错误。

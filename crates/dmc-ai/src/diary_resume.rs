@@ -1,18 +1,16 @@
 //! 从闭合检查点恢复会话，按原序补齐中断事件并支持历史分叉。
 
 use std::collections::BTreeMap;
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 
 use dmc_core::security::Redactor;
-use dmc_core::storage::{validate_id, FsPaths};
 use dmc_core::{DmcError, DmcResult};
 use serde_json::json;
 
 use crate::diary::{
-    now, session_path, DiaryEvent, FeedbackDecision, ForkOrigin, SessionDiary, ToolResultStatus,
-    DISCARDED_TAIL,
+    now, DiaryEvent, FeedbackDecision, SessionDiary, ToolResultStatus, DISCARDED_TAIL,
 };
 
 /// 已恢复的日记写者、完整历史及最近检查点的位置。
@@ -38,10 +36,30 @@ pub fn read_session(path: &Path) -> DmcResult<Vec<DiaryEvent>> {
     Ok(read(File::open(path)?)?.0)
 }
 
+/// 只读取不可变的首行，以核对既有会话封面。
+pub(crate) fn read_session_meta(path: &Path) -> DmcResult<DiaryEvent> {
+    let mut line = Vec::new();
+    BufReader::new(File::open(path)?.take(64 * 1024)).read_until(b'\n', &mut line)?;
+    if !line.ends_with(b"\n") {
+        return Err(DmcError::sandbox_violation("会话封面缺失或不完整"));
+    }
+    serde_json::from_slice(&line).map_err(|_| DmcError::sandbox_violation("会话封面格式无效"))
+}
+
 /// 打开日记并为悬空卡片和调用补写中断结账，每条记录完成后立即刷新。
 pub fn resume_session(path: &Path, redactor: &Redactor) -> DmcResult<ResumedSession> {
+    resume_session_checked(path, redactor, |_| Ok(()))
+}
+
+/// 持日记写者锁核对封面后再补写恢复事件。
+pub(crate) fn resume_session_checked(
+    path: &Path,
+    redactor: &Redactor,
+    check_meta: impl FnOnce(&DiaryEvent) -> DmcResult<()>,
+) -> DmcResult<ResumedSession> {
     let mut diary = SessionDiary::open(path, redactor, false)?;
     let (mut events, torn_tail) = read(diary.file())?;
+    check_meta(&events[0])?;
     let compaction_index = events
         .iter()
         .rposition(|e| matches!(e, DiaryEvent::Compaction { .. }));
@@ -62,50 +80,9 @@ pub fn resume_session(path: &Path, redactor: &Redactor) -> DmcResult<ResumedSess
     })
 }
 
-/// 复制历史至指定节点（含）并在同作用域创建独立日记。
-pub fn fork_session(
-    src_path: &Path,
-    from_seq: u64,
-    new_session_id: &str,
-    paths: &FsPaths,
-    redactor: &Redactor,
-) -> DmcResult<SessionDiary> {
-    validate_id(new_session_id)?;
-    let events = read_session(src_path)?;
-    let Some(DiaryEvent::SessionMeta {
-        session_id, scope, ..
-    }) = events.first()
-    else {
-        return Err(DmcError::invalid_params("会话封面缺失"));
-    };
-    let end = usize::try_from(from_seq)
-        .ok()
-        .filter(|index| *index < events.len())
-        .ok_or_else(|| DmcError::invalid_params("分叉节点不存在"))?;
-    let dest = session_path(paths, scope, new_session_id)?;
-    let mut diary = SessionDiary::create_at(&dest, redactor)?;
-    let copy = (|| {
-        diary.append(&DiaryEvent::SessionMeta {
-            session_id: new_session_id.to_owned(),
-            scope: scope.clone(),
-            forked_from: Some(ForkOrigin {
-                session_id: session_id.clone(),
-                from_seq,
-            }),
-            created_at: now(),
-        })?;
-        for event in &events[1..=end] {
-            diary.append(event)?;
-        }
-        Ok(())
-    })();
-    if let Err(error) = copy {
-        drop(diary);
-        let _ = fs::remove_file(dest);
-        return Err(error);
-    }
-    Ok(diary)
-}
+mod fork;
+/// 复制历史与所引用的产物，并原子发布分叉日记。
+pub use fork::fork_session;
 
 fn read(input: impl Read) -> DmcResult<(Vec<DiaryEvent>, bool)> {
     let mut reader = BufReader::new(input);

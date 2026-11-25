@@ -4,6 +4,8 @@
 
 mod apply;
 mod copy;
+mod diff;
+mod trial;
 
 #[cfg(test)]
 mod tests;
@@ -20,10 +22,17 @@ use crate::content::inspector::InspectInstanceRequest;
 use crate::mc::SharedPool;
 use crate::storage::{clone_io, validate_id, AppDb, InstanceLockManager};
 use crate::InstanceConfig;
-use crate::{DmcError, DmcResult, RunState};
+use crate::{DmcError, DmcResult};
 
 /// 比较、选择和应用副本所需的公开接口。
+/// 副本应用请求、审批预期和提交结果。
 pub use apply::*;
+/// 副本差异与试跑覆盖状态。
+pub use diff::*;
+/// 根据预先落盘的启动指纹验证已退出的副本试跑。
+pub use trial::mark_trial_verified;
+/// 副本启动前后的配对登记。
+pub(crate) use trial::{cancel_pending_trial, record_pending_trial, snapshot_clone_fingerprints};
 
 /// 副本文件实际使用的隔离策略。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -148,140 +157,6 @@ pub fn clone_root_for_instance(
         return Err(DmcError::sandbox_violation("副本不属于指定实例。"));
     }
     Ok(root)
-}
-
-/// 判断指定副本目录是否为托管 M3 副本（规范 `clone_<ULID>` 且含 `clone_meta.json`）。
-pub(crate) fn has_managed_clone_meta(data_root: &Path, clone_id: &str) -> bool {
-    validate_clone_id(clone_id).is_ok()
-        && data_root.join("clones").join(clone_id).join(META).is_file()
-}
-
-/// 在副本试启动前采样玩家文件与配置指纹，供进程退出时验真是否事后篡改。
-pub(crate) fn snapshot_clone_fingerprints(
-    data_root: &Path,
-    clone_id: &str,
-) -> DmcResult<Option<BTreeMap<String, String>>> {
-    if !has_managed_clone_meta(data_root, clone_id) {
-        return Ok(None);
-    }
-    let (root, _) = load_state(data_root, clone_id)?;
-    Ok(Some(copy::fingerprints(&root, true)?))
-}
-
-/// 在副本锁内登记本次试启动的 `run_id` 与启动时刻文件指纹，清除旧验证标。
-pub(crate) fn record_pending_trial(
-    data_root: &Path,
-    clone_id: &str,
-    run_id: &str,
-    launch_fingerprints: BTreeMap<String, String>,
-) -> DmcResult<()> {
-    validate_id(run_id)?;
-    let (root, mut state) = load_state(data_root, clone_id)?;
-    state.pending_trial_run_id = Some(run_id.to_owned());
-    state.launch_fingerprints = Some(launch_fingerprints);
-    state.verified_fingerprints = None;
-    state.meta.trial_verified = false;
-    save_state(&root, &state)
-}
-
-/// 在副本锁内将全部文件哈希与持久化放入阻塞池，严验退出码/受控停机、防旧运行重放与启动时刻指纹一致。
-pub async fn mark_trial_verified(
-    data_root: &Path,
-    clone_id: &str,
-    run_id: &str,
-    db: &AppDb,
-) -> DmcResult<CloneMeta> {
-    validate_id(run_id)?;
-    validate_clone_id(clone_id)?;
-    let guard = InstanceLockManager.acquire_for_clone(clone_id, db).await?;
-    let run = db.get_run(run_id)?;
-    let latest_run_id = db.latest_clone_run_id(clone_id)?;
-    let (data_root, clone_id, run_id) =
-        (data_root.to_owned(), clone_id.to_owned(), run_id.to_owned());
-    blocking(move || {
-        let _guard = guard;
-        let (root, mut state) = load_state(&data_root, &clone_id)?;
-        let run = run
-            .filter(|run| {
-                run.is_clone
-                    && run.clone_id.as_deref() == Some(clone_id.as_str())
-                    && run.instance_id == state.meta.source_instance_id
-                    && run.state == RunState::Exited
-                    && run.pid.is_some()
-            })
-            .ok_or_else(|| DmcError::invalid_params("运行记录不是此副本已结束的试启动。"))?;
-        let passed_exit = run.exit_code == Some(0) || run.stopped_by_user;
-        if !passed_exit {
-            if state.pending_trial_run_id.as_deref() == Some(run_id.as_str()) {
-                clear_trial_state(&mut state, Some(run_id));
-                save_state(&root, &state)?;
-            }
-            return Err(DmcError::invalid_params(
-                "副本试启动非正常退出，无法标记为已验证。",
-            ));
-        }
-        let current = copy::fingerprints(&root, true)?;
-        if state.consumed_trial_run_ids.contains(&run_id)
-            || state.meta.last_trial_run_id.as_deref() == Some(run_id.as_str())
-        {
-            if state.meta.last_trial_run_id.as_deref() != Some(run_id.as_str())
-                || latest_run_id.as_deref() != Some(run_id.as_str())
-            {
-                return Err(DmcError::invalid_params(
-                    "不能复用已消费的历史试启动记录验证后续改动。",
-                ));
-            }
-            let still_valid = state.verified_fingerprints.as_ref() == Some(&current);
-            if state.meta.trial_verified != still_valid {
-                state.meta.trial_verified = still_valid;
-                if !still_valid {
-                    state.verified_fingerprints = None;
-                }
-                save_state(&root, &state)?;
-            }
-            return Ok(state.meta);
-        }
-        if let Some(pending) = state.pending_trial_run_id.as_deref() {
-            if pending != run_id {
-                return Err(DmcError::invalid_params(
-                    "运行记录与最近一次待验证试启动不匹配。",
-                ));
-            }
-            let matches_launch = state.launch_fingerprints.as_ref() == Some(&current);
-            clear_trial_state(&mut state, Some(run_id.clone()));
-            if matches_launch {
-                stamp_verified(&mut state, run_id, current);
-            }
-            save_state(&root, &state)?;
-            return Ok(state.meta);
-        }
-        if latest_run_id.as_deref() != Some(run_id.as_str()) {
-            return Err(DmcError::invalid_params(
-                "只能使用该副本最近一次试启动记录进行验证。",
-            ));
-        }
-        state.consumed_trial_run_ids.insert(run_id.clone());
-        stamp_verified(&mut state, run_id, current);
-        save_state(&root, &state)?;
-        Ok(state.meta)
-    })
-    .await
-}
-
-fn clear_trial_state(state: &mut CloneState, consumed: Option<String>) {
-    state.pending_trial_run_id = None;
-    state.launch_fingerprints = None;
-    state.verified_fingerprints = None;
-    state.meta.trial_verified = false;
-    if let Some(run_id) = consumed {
-        state.consumed_trial_run_ids.insert(run_id);
-    }
-}
-
-fn stamp_verified(state: &mut CloneState, run_id: String, current: BTreeMap<String, String>) {
-    state.verified_fingerprints = Some(current);
-    state.meta.trial_verified = true;
-    state.meta.last_trial_run_id = Some(run_id);
 }
 
 /// 在副本锁内删除闲置副本及其试跑文件。

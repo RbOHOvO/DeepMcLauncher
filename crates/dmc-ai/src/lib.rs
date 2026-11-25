@@ -29,19 +29,26 @@ mod desktop_ai_ops;
 pub mod desktop_bridge;
 /// 桌面端 `ai.*` 指令参数 Schema 与全量指令契约聚合。
 pub mod desktop_schema;
+mod profile_credentials;
 /// 只追加会话与流式智能体运行循环。
 pub mod runtime;
 /// 目标隔离的工具批次调度。
 pub mod scheduler;
+mod stream_events;
 
 /// 桌面端总控门面、审批/反馈中心与全量 Schema 导出。
 pub use desktop_bridge::{
-    DesktopApprovalHub, DesktopBridge, DesktopFeedbackHub, DesktopL3ApprovalEvent,
-    TOPIC_AI_FEEDBACK_REQUESTED, TOPIC_DESKTOP_L3_APPROVAL_REQUESTED,
+    DesktopAiFeedbackEvent, DesktopApprovalHub, DesktopBridge, DesktopFeedbackHub,
+    DesktopL3ApprovalEvent, TOPIC_AI_FEEDBACK_REQUESTED, TOPIC_DESKTOP_L3_APPROVAL_REQUESTED,
 };
+/// 桌面端 AI 指令契约导出。
 pub use desktop_schema::{export_ai_command_schemas, export_desktop_command_schemas};
+/// AI 交互卡片的玩家决议。
+pub use diary::FeedbackDecision;
 /// 内置 AI 工作台门面。
 pub use runtime::AiWorkbench;
+/// 统一流式事件及其判别类型。
+pub use stream_events::{AiStreamDelta, AiStreamDeltaEvent};
 
 #[cfg(test)]
 mod tests;

@@ -27,7 +27,9 @@ mod browser;
 mod device_code;
 mod token_chain;
 
+/// 微软浏览器授权会话。
 pub use browser::MicrosoftBrowserLogin;
+/// 微软设备描述与设备码授权会话。
 pub use device_code::{MicrosoftDeviceCode, MicrosoftDeviceLogin};
 use token_chain::OAuthError;
 
@@ -165,6 +167,9 @@ impl MicrosoftAuthProvider {
             ));
         }
 
+        let client_id = client_id
+            .map(super::normalize_microsoft_client_id)
+            .transpose()?;
         let configured = std::env::var("DMC_MS_CLIENT_ID").ok();
         let client_id = [
             client_id,
@@ -173,8 +178,7 @@ impl MicrosoftAuthProvider {
         ]
         .into_iter()
         .flatten()
-        .map(str::trim)
-        .find(|id| !id.is_empty())
+        .find_map(|id| super::normalize_microsoft_client_id(id).ok())
         .map(str::to_owned);
 
         Ok(Self {
@@ -187,6 +191,7 @@ impl MicrosoftAuthProvider {
         })
     }
 
+    /// 获取当前微软鉴权客户端快照。
     pub(super) fn http_client(&self) -> Client {
         self.client
             .read()
@@ -209,7 +214,8 @@ impl MicrosoftAuthProvider {
         Ok(())
     }
 
-    fn client_id(&self) -> DmcResult<&str> {
+    /// 返回该提供方用于登录与刷新令牌的公开 OAuth 客户端 ID。
+    pub(crate) fn client_id(&self) -> DmcResult<&str> {
         self.client_id.as_deref().ok_or_else(|| {
             DmcError::auth_failed("未配置微软登录 Client ID。")
                 .with_hint("请在高级设置填写已获准使用 Minecraft API 的 Client ID，或设置 DMC_MS_CLIENT_ID 后重启。")

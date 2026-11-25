@@ -1,6 +1,10 @@
 //! 通过本机 Axum 双模型端点验证真实 SSE、Thinking 回放、异常续聊与产物分页。
 
 mod common;
+#[path = "desktop_bridge/online.rs"]
+mod desktop_bridge;
+#[path = "common/llm_transport.rs"]
+mod llm_transport;
 
 use std::{
     collections::BTreeMap,
@@ -67,7 +71,12 @@ fn answer(model: &str, step: usize, request: &Value) -> Result<Value, &'static s
     }
     let user_turns = messages
         .iter()
-        .filter(|message| message["role"] == "user")
+        .filter(|message| {
+            message["role"] == "user"
+                && !message["content"]
+                    .as_str()
+                    .is_some_and(|text| text.starts_with("当前目标进度\n"))
+        })
         .count();
     if user_turns != if step >= 3 { 2 } else { 1 } {
         return Err("用户轮次历史有误");
@@ -169,6 +178,14 @@ fn answer(model: &str, step: usize, request: &Value) -> Result<Value, &'static s
         4 => {
             if result(messages, "provider_4")?["progress"] != "已完成" {
                 return Err("重启后工具结果缺失");
+            }
+            if !messages.last().is_some_and(|message| {
+                message["role"] == "user"
+                    && message["content"].as_str().is_some_and(|text| {
+                        text.starts_with("当前目标进度\n") && text.contains("已完成")
+                    })
+            }) {
+                return Err("目标进度没有在工具批次闭合后单独追加");
             }
             json!({"content": "第二轮完成"})
         }
@@ -293,7 +310,7 @@ async fn run_model(base: &str, model: &str) {
         .unwrap();
     drop(session);
     drop(wb);
-    let Fixture { temp, core } = f;
+    let Fixture { _temp: temp, core } = f;
     drop(core);
 
     let core = Arc::new(AppCore::open(Fixture::paths(&temp)).unwrap());

@@ -2,8 +2,8 @@
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
-use std::fs::{self, File, Metadata};
-use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use toml::{Table, Value};
@@ -11,9 +11,12 @@ use uuid::Uuid;
 use zip::{result::ZipError, write::SimpleFileOptions, CompressionMethod, ZipWriter};
 
 use crate::error::{DmcError, DmcResult};
-use crate::security::{RedactionExit, Redactor, MAX_STREAM_LINE_BYTES};
+use crate::security::{RedactionExit, Redactor};
 
-use super::{instance_metadata, open_instance_file, sources, CrashAnalysisReport, Source};
+use super::log_text::{redact_lines, write_redacted_lines};
+use super::sources::{instance_metadata, instance_root, open_instance_file, sources, Source};
+use super::CrashAnalysisReport;
+use crate::types::ActiveRunRecord;
 
 const EXPORT_LIMIT: u64 = 4 * 1024 * 1024;
 const ZIP_EXIT: RedactionExit = RedactionExit::CrashExport;
@@ -49,8 +52,17 @@ pub fn export_redacted_crash_bundle(
     req: &CrashBundleRequest,
     redactor: &Redactor,
 ) -> DmcResult<CrashBundleExportResult> {
+    export_crash_bundle_for_run(req, redactor, None)
+}
+
+/// 使用已校验归属的运行记录筛选导出的日志与崩溃报告。
+pub(crate) fn export_crash_bundle_for_run(
+    req: &CrashBundleRequest,
+    redactor: &Redactor,
+    run: Option<&ActiveRunRecord>,
+) -> DmcResult<CrashBundleExportResult> {
     let root = instance_root(&req.instance_root)?;
-    let sources = sources(&root, req.run_id.as_deref(), 3, 2)?;
+    let sources = sources(&root, req.run_id.as_deref(), run, 3, 2)?;
     if req.output_zip_path.file_name().is_none() {
         return Err(DmcError::invalid_params("Missing crash ZIP file name"));
     }
@@ -95,7 +107,7 @@ fn write_bundle(
     let mut used = BTreeSet::new();
     let mut file_count = 3;
     for (index, source) in sources.iter().enumerate() {
-        if let Some(file) = open_instance_file(root, &source.path)? {
+        if let Some(file) = source.open(root)? {
             let name = log_entry_name(source, index, redactor);
             let name = if used.insert(name.to_lowercase()) {
                 name
@@ -205,12 +217,13 @@ fn safe_config(root: &Path, redactor: &Redactor) -> DmcResult<String> {
     if bytes.len() > EXPORT_LIMIT as usize {
         return Ok("# instance.toml 超过导出上限，已省略。\n".to_owned());
     }
-    let text = String::from_utf8_lossy(&bytes);
     let Some(mut config) = std::str::from_utf8(&bytes)
         .ok()
         .and_then(|text| text.parse::<Table>().ok())
     else {
-        return Ok(config_fallback(&text));
+        return Ok(
+            "# instance.toml failed to parse cleanly; raw content omitted for safety\n".into(),
+        );
     };
     config.remove("hooks");
     if let Some(account) = config.get_mut("account") {
@@ -251,149 +264,6 @@ fn redact_value(value: Value, redactor: &Redactor) -> Value {
     }
 }
 
-fn config_fallback(text: &str) -> String {
-    let mut output = String::from("# instance.toml 解析失败。以下为可辨识的原始内容。\n");
-    for line in text.lines() {
-        let key = line.trim_start();
-        let fields = if key.starts_with('[') {
-            key.parse::<Table>().ok()
-        } else if let Some((key, _)) = key.split_once('=') {
-            format!("{key}=0").parse::<Table>().ok()
-        } else {
-            Some(Table::new())
-        };
-        // 损坏的 TOML 无法确定表或多行值边界，从敏感或无法辨识的键起省略后续内容。
-        if fields.is_none_or(|fields| {
-            [
-                "hooks",
-                "account",
-                "pre_launch",
-                "post_exit",
-                "override_account_id",
-            ]
-            .iter()
-            .any(|key| fields.contains_key(*key))
-        }) {
-            output.push_str("# 存在敏感或无法辨识的配置段，已省略后续内容。\n");
-            break;
-        }
-        let _ = writeln!(output, "# {line}");
-    }
-    output
-}
-
 fn write_text(writer: &mut impl Write, text: &str, redactor: &Redactor) -> io::Result<()> {
     redact_lines(text.as_bytes(), writer, true, redactor, ZIP_EXIT)
-}
-
-/// 校验根目录并生成规范路径。
-pub(super) fn instance_root(path: &Path) -> DmcResult<PathBuf> {
-    let metadata = fs::symlink_metadata(path)?;
-    if !metadata.is_dir() || is_link(&metadata) {
-        return Err(DmcError::sandbox_violation("Invalid crash evidence root"));
-    }
-    Ok(path.canonicalize()?)
-}
-
-/// 识别软链和 Windows 重解析点。
-pub(super) fn is_link(metadata: &Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        metadata.file_attributes() & 0x400 != 0
-    }
-    #[cfg(not(windows))]
-    metadata.file_type().is_symlink()
-}
-
-/// 设置 macOS 的不跟随软链和非阻塞标记。
-#[cfg(target_os = "macos")]
-pub(super) const fn read_flags() -> i32 {
-    0x100 | 4
-}
-
-/// 设置各 Linux 架构的不跟随软链和非阻塞标记。
-#[cfg(target_os = "linux")]
-pub(super) const fn read_flags() -> i32 {
-    let nofollow = if cfg!(any(
-        target_arch = "arm",
-        target_arch = "aarch64",
-        target_arch = "powerpc",
-        target_arch = "powerpc64"
-    )) {
-        0x8000
-    } else {
-        0x20000
-    };
-    let nonblock = if cfg!(any(
-        target_arch = "mips",
-        target_arch = "mips64",
-        target_arch = "mips32r6",
-        target_arch = "mips64r6"
-    )) {
-        0x80
-    } else if cfg!(any(target_arch = "sparc", target_arch = "sparc64")) {
-        0x4000
-    } else {
-        0x800
-    };
-    nofollow | nonblock
-}
-
-/// 根据源类型选择文件头或尾，再逐行脱敏。
-pub(super) fn write_redacted_lines(
-    mut file: File,
-    writer: &mut impl Write,
-    limit: u64,
-    tail: bool,
-    redactor: &Redactor,
-    exit: RedactionExit,
-) -> io::Result<()> {
-    let size = file.metadata()?.len();
-    let from_tail = tail && size > limit;
-    if from_tail {
-        file.seek(SeekFrom::Start(size - limit))?;
-    }
-    let mut reader = BufReader::new(file.take(size.min(limit)));
-    if from_tail {
-        reader.skip_until(b'\n')?;
-    }
-    redact_lines(reader, writer, size <= limit || from_tail, redactor, exit)
-}
-
-/// 脱敏并写出完整行，替换超长行并丢弃文件截断处的残行。
-pub(super) fn redact_lines(
-    mut reader: impl BufRead,
-    writer: &mut impl Write,
-    keep_last: bool,
-    redactor: &Redactor,
-    exit: RedactionExit,
-) -> io::Result<()> {
-    let mut bytes = Vec::new();
-    loop {
-        bytes.clear();
-        if reader
-            .by_ref()
-            .take(MAX_STREAM_LINE_BYTES as u64 + 1)
-            .read_until(b'\n', &mut bytes)?
-            == 0
-        {
-            return Ok(());
-        }
-        let complete = if bytes.len() > MAX_STREAM_LINE_BYTES {
-            let complete = bytes.ends_with(b"\n") || reader.skip_until(b'\n')? != 0;
-            bytes.clear();
-            bytes.extend_from_slice(b"<REDACTED:oversized_line>\n");
-            complete
-        } else {
-            bytes.ends_with(b"\n")
-        };
-        if complete || keep_last {
-            writer.write_all(
-                redactor
-                    .redact_for_exit(exit, &String::from_utf8_lossy(&bytes))
-                    .as_bytes(),
-            )?;
-        }
-    }
 }

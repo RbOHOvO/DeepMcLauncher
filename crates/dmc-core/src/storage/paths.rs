@@ -110,6 +110,7 @@ impl FsPaths {
     }
 }
 
+/// 创建标准目录树并收紧已绑定目录的权限。
 pub(super) fn ensure_tree(root: &Path, children: &[&str]) -> DmcResult<()> {
     if !root.exists() {
         let mut builder = fs::DirBuilder::new();
@@ -132,6 +133,7 @@ pub(super) fn ensure_tree(root: &Path, children: &[&str]) -> DmcResult<()> {
     Ok(())
 }
 
+/// 判断是否为 Unix 软链或 Windows 重解析点。
 pub(super) fn is_link(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
@@ -204,6 +206,20 @@ fn probe_rename(from: &Path, to: &Path) -> io::Result<()> {
     fs::remove_file(dest)
 }
 
+/// 原子发布同目录且已刷盘的文件，并持久化目录名称变更。
+pub(crate) fn atomic_replace_file(from: &Path, to: &Path) -> DmcResult<()> {
+    let parent = to
+        .parent()
+        .filter(|parent| from.parent() == Some(*parent))
+        .ok_or_else(|| DmcError::invalid_params("Atomic replacement needs the same directory"))?;
+    #[cfg(unix)]
+    fs::rename(from, to)?;
+    #[cfg(windows)]
+    super::metadata_dir::move_file_write_through(from, to, true)?;
+    sync_dir(parent)
+}
+
+/// 同步 Unix 目录的名称变更，Windows 由写穿改名保证持久性。
 pub(super) fn sync_dir(path: &Path) -> DmcResult<()> {
     #[cfg(unix)]
     File::open(path)?.sync_all()?;
@@ -297,8 +313,8 @@ fn set_writable(path: &Path, meta: &fs::Metadata) {
     }
 }
 
-// O_NOFOLLOW differs between the supported Unix targets.
 #[cfg(target_os = "macos")]
+/// 此平台上禁止跟随软链的打开标志。
 pub(super) const NOFOLLOW: i32 = 0x100;
 #[cfg(all(
     target_os = "linux",
@@ -309,6 +325,7 @@ pub(super) const NOFOLLOW: i32 = 0x100;
         target_arch = "powerpc64"
     )
 ))]
+/// 此平台上禁止跟随软链的打开标志。
 pub(super) const NOFOLLOW: i32 = 0x8000;
 #[cfg(all(
     target_os = "linux",
@@ -319,6 +336,7 @@ pub(super) const NOFOLLOW: i32 = 0x8000;
         target_arch = "powerpc64"
     ))
 ))]
+/// 此平台上禁止跟随软链的打开标志。
 pub(super) const NOFOLLOW: i32 = 0x20000;
 
 #[cfg(test)]

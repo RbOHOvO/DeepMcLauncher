@@ -15,6 +15,8 @@ use serde::Serialize;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
+mod auth;
+
 #[derive(Debug, Parser)]
 #[command(name = "dmc", version, about = "DeepMinecraft 命令行工具")]
 struct Cli {
@@ -94,6 +96,9 @@ enum Command {
     /// 管理正式存档。
     #[command(subcommand)]
     Saves(shortcuts::Saves),
+    /// 登录游戏账号。
+    #[command(subcommand)]
+    Auth(auth::Auth),
 }
 
 #[tokio::main]
@@ -152,12 +157,14 @@ async fn run(cli: Cli, cancel: CancellationToken) -> DmcResult<Option<Value>> {
         }
         Command::Status => Operation::Status,
         Command::Events { topic } => Operation::Events(topic),
+        Command::Auth(command) => Operation::Auth(command),
         command => Operation::Call(command.into_request()?),
     };
     let paths = resolve_paths(cli.app_dir, cli.data_root)?;
     let client = DmcClient::connect(paths, &cancel).await?;
     match operation {
         Operation::Call(request) => client.call(request, cancel).await.map(Some),
+        Operation::Auth(command) => command.run(&client, cancel).await.map(Some),
         Operation::Status => client.status(cancel).await.map(Some),
         Operation::Events(topics) => {
             client
@@ -170,6 +177,7 @@ async fn run(cli: Cli, cancel: CancellationToken) -> DmcResult<Option<Value>> {
 
 enum Operation {
     Call(CallRequest),
+    Auth(auth::Auth),
     Status,
     Events(Option<String>),
 }
@@ -216,7 +224,9 @@ impl Command {
                 limit,
             } => shortcuts::search(query, local_only, limit),
             Self::Saves(command) => command.request(),
-            Self::Schema { .. } | Self::Status | Self::Events { .. } => unreachable!(),
+            Self::Schema { .. } | Self::Status | Self::Events { .. } | Self::Auth(_) => {
+                unreachable!()
+            }
         })
     }
 }

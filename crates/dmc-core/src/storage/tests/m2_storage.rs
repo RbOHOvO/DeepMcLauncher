@@ -656,6 +656,7 @@ async fn snapshot_rolls_back_kubejs_project_md_and_packs_completely() {
     write_rel("shaderpacks/shader.zip", b"sp-v1");
 
     let snap = f.snapshot(&manager);
+    assert_eq!(snap.schema_version, 2);
     let targets = BTreeMap::from([
         (
             ".dmc/PROJECT.md".to_owned(),
@@ -692,4 +693,127 @@ async fn snapshot_rolls_back_kubejs_project_md_and_packs_completely() {
     assert_eq!(f.read("shaderpacks/shader.zip"), b"sp-v1");
     assert!(!f.root.join("kubejs/startup_scripts/bad.js").exists());
     assert!(!f.root.join("shaderpacks/extra.zip").exists());
+}
+
+#[tokio::test]
+async fn legacy_v1_rollback_preserves_untracked_packs_and_scripts() {
+    use serde_json::json;
+
+    let f = Fixture::new();
+    let manager = SnapshotManager::new();
+    f.write("mods/base.jar", b"old mod");
+    let old = f.trash("mods/base.jar", false);
+    f.write("mods/base.jar", b"new mod");
+    f.write("mods/added.jar", b"added mod");
+    f.write("config/a.toml", b"edited");
+    let id = "snap_pre_scope_expansion";
+    let dir = f.root.join(".dmc/snapshots").join(id);
+    fs::create_dir_all(&dir).unwrap();
+    let config_bytes = f.read("instance.toml");
+    let encoder =
+        zstd::Encoder::new(fs::File::create(dir.join("configs.tar.zst")).unwrap(), 1).unwrap();
+    let mut tar = tar::Builder::new(encoder);
+    let mut configs = Vec::new();
+    for (path, data) in [
+        ("instance.toml", config_bytes.as_slice()),
+        ("config/a.toml", b"original"),
+    ] {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(data.len() as u64);
+        header.set_mode(0o600);
+        tar.append_data(&mut header, path, data).unwrap();
+        configs.push(json!({
+            "rel_path": path,
+            "size_bytes": data.len(),
+            "sha256": compute_toml_fingerprint(data),
+        }));
+    }
+    tar.into_inner().unwrap().finish().unwrap();
+    fs::write(
+        dir.join("manifest.json"),
+        serde_json::to_vec(&json!({
+            "schema_version": 1,
+            "snapshot_id": id,
+            "created_at": 1,
+            "base_rev": 0,
+            "op_kind": "legacy",
+            "mods": [{
+                "rel_path": "mods/base.jar",
+                "sha256": old.sha256,
+                "size_bytes": 7,
+                "has_remote_source": false,
+                "remote_url": null,
+            }],
+            "configs": configs,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let untracked = [
+        "resourcepacks/rp.zip",
+        "shaderpacks/sh.zip",
+        "datapacks/dp.zip",
+        "kubejs/init.js",
+        ".dmc/PROJECT.md",
+    ];
+    for path in untracked {
+        let file = f.root.join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, path).unwrap();
+    }
+    let targets = ["mods/base.jar", "mods/added.jar", "config/a.toml"]
+        .into_iter()
+        .map(|path| (path.to_owned(), None))
+        .collect();
+    assert!(manager
+        .untouched_snapshot_matches(&f.root, "lane-s2", id, &targets)
+        .unwrap());
+    assert!(!manager
+        .untouched_snapshot_matches(
+            &f.root,
+            "lane-s2",
+            id,
+            &BTreeMap::from([("resourcepacks/rp.zip".to_owned(), None)])
+        )
+        .unwrap());
+    manager
+        .rollback_snapshot(&f.root, "lane-s2", id, &f.trash, false)
+        .await
+        .unwrap();
+    assert_eq!(f.read("mods/base.jar"), b"old mod");
+    assert!(!f.root.join("mods/added.jar").exists());
+    assert_eq!(f.read("config/a.toml"), b"original");
+    for path in untracked {
+        assert_eq!(f.read(path), path.as_bytes());
+    }
+}
+
+#[tokio::test]
+async fn snapshot_entry_fingerprints_cover_mod_packs_and_raw_configs() {
+    let f = Fixture::new();
+    f.write("mods/a.jar", b"mod");
+    f.write("config/a.toml", b"config");
+    fs::create_dir(f.root.join("resourcepacks")).unwrap();
+    f.write("resourcepacks/a.zip", b"pack");
+    let core = crate::AppCore::open(f.paths.clone()).unwrap();
+    let snapshot = core.create_instance_snapshot("lane-s2").await.unwrap();
+    for path in [
+        "mods/a.jar",
+        "resourcepacks/a.zip",
+        "config/a.toml",
+        "instance.toml",
+    ] {
+        assert_eq!(
+            core.snapshot_entry_fingerprint("lane-s2", &snapshot.snapshot_id, path)
+                .await
+                .unwrap(),
+            Some(compute_toml_fingerprint(&f.read(path))),
+        );
+    }
+    assert_eq!(
+        core.snapshot_entry_fingerprint("lane-s2", &snapshot.snapshot_id, "mods/missing.jar")
+            .await
+            .unwrap(),
+        None
+    );
 }

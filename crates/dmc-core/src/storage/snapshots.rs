@@ -7,34 +7,39 @@ use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use ulid::Ulid;
-
 use super::api_endpoint::{copy_verified, digest_stream};
+/// 快照清单及事务恢复日志。
 pub use super::snapshots_io::{
     clear_pending_op, write_pending_op, PendingOpItem, PendingOpJournal, PendingOpRecoveryOutcome,
     SnapshotConfigEntry, SnapshotManifest, SnapshotModEntry,
 };
 use super::snapshots_io::{
-    fingerprint, instance_config, metadata, publish_snapshot, read_configs, read_manifest, recover,
-    require_idle, snapshot_dir, validate_configs, ARCHIVE, MAX_CONFIG_BYTES,
+    fingerprint, instance_config, metadata, read_configs, read_manifest, recover, require_idle,
+    snapshot_dir, validate_configs, ARCHIVE, MAX_CONFIG_BYTES,
 };
+/// 回滚所需文件的来源预检结果。
 pub use super::trash::RollbackPreflight;
 use super::trash::{lookup_mod_source, public_download_url, DownloadStage};
 
+#[path = "snapshots_create.rs"]
+mod snapshots_create;
 #[path = "snapshots_guard.rs"]
 mod snapshots_guard;
+use super::dir_handle::BoundDir;
 use super::workspace::{
-    current_sha, instance_id_at, mod_path, open_target, pack_path, safe_path, scan_files, target,
+    current_sha, instance_id_at, mod_path, open_target, open_target_bound, pack_path, safe_path,
+    scan_files, scan_files_bound, target,
 };
 use super::{AppDb, InstanceLockManager, TrashStore};
 use crate::error::{DmcError, DmcResult, ErrorCode};
 use crate::net::MultiSourceDownloader;
+use snapshots_guard::tracks_absence;
+/// 带锁回滚与快照列表的结果类型。
 pub use snapshots_guard::{GuardedRollbackOutcome, SnapshotSummary};
 
-const INSTANCE: &str = "instance.toml";
-const CONFIG_DIRS: &[&str] = &["config", "defaultconfigs", "kubejs"];
-const CONFIG_FILES: &[&str] = &[INSTANCE, "options.txt", ".dmc/PROJECT.md"];
+use super::snapshot_budget::{CONFIG_DIRS, CONFIG_FILES, INSTANCE};
 const PACK_DIRS: &[&str] = &["datapacks", "resourcepacks", "shaderpacks"];
+
 type Configs = BTreeMap<String, Vec<u8>>;
 
 /// 管理实例的轻量快照和可恢复回滚。
@@ -70,35 +75,6 @@ impl SnapshotManager {
     pub fn with_db(mut self, db: Arc<AppDb>) -> Self {
         self.db = Some(db);
         self
-    }
-
-    /// 拍摄轻快照。与其他正式实例写操作组合时，调用方持有实例写锁。
-    pub fn create_snapshot(
-        &self,
-        root: &Path,
-        base_rev: u64,
-        op_kind: &str,
-        remote_hints: &BTreeMap<String, Option<String>>,
-    ) -> DmcResult<SnapshotManifest> {
-        let db = self.db.as_deref();
-        let mods = scan_blob_entries(root, &["mods"], mod_path, remote_hints, db)?;
-        let packs = scan_blob_entries(root, PACK_DIRS, pack_path, remote_hints, db)?;
-        let paths = scan_files(root, CONFIG_DIRS, CONFIG_FILES)?;
-        if !paths.iter().any(|p| p == INSTANCE) {
-            return Err(DmcError::not_found("Snapshot requires instance.toml"));
-        }
-        let mut manifest = SnapshotManifest {
-            schema_version: 1,
-            snapshot_id: format!("snap_{}", Ulid::new()),
-            created_at: chrono::Utc::now().timestamp(),
-            base_rev,
-            op_kind: op_kind.to_owned(),
-            mods,
-            configs: Vec::new(),
-            packs,
-        };
-        publish_snapshot(root, &mut manifest, &paths)?;
-        Ok(manifest)
     }
 
     /// 按生成时间降序列出具备有效清单及配置归档的轻快照。
@@ -246,7 +222,9 @@ impl SnapshotManager {
             .filter(|p| *p != INSTANCE)
             .chain([INSTANCE])
         {
-            if plan.missing_local_files.iter().any(|p| p == rel) {
+            if (!tracks_absence(desired.schema_version, rel) && !new.contains_key(rel))
+                || plan.missing_local_files.iter().any(|p| p == rel)
+            {
                 continue;
             }
             let old_sha256 = old.get(rel).map(|sha| (*sha).clone());
@@ -301,19 +279,19 @@ impl SnapshotManager {
     }
 }
 
-fn scan_blob_entries(
-    root: &Path,
+fn scan_blob_entries_bound(
+    bound: &BoundDir,
     dirs: &[&str],
     valid: fn(&str) -> bool,
     remote_hints: &BTreeMap<String, Option<String>>,
     db: Option<&AppDb>,
 ) -> DmcResult<Vec<SnapshotModEntry>> {
     let mut entries = Vec::new();
-    for rel in scan_files(root, dirs, &[])?
+    for rel in scan_files_bound(bound, dirs, &[])?
         .into_iter()
         .filter(|r| valid(r))
     {
-        let (file, _) = open_target(root, &rel)?
+        let (file, _) = open_target_bound(bound, &rel)?
             .ok_or_else(|| DmcError::not_found("Instance file changed during snapshot"))?;
         let (sha256, size_bytes) = digest_stream(file, io::sink())?;
         let hinted = remote_hints.get(&rel);

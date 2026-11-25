@@ -13,6 +13,7 @@ use std::sync::Arc;
 use chrono::Utc;
 use uuid::Uuid;
 
+/// 实例扫描结果与损坏诊断。
 pub use self::listing::{BrokenInstanceDiagnostic, InstanceListOutcome};
 
 use self::journal::{
@@ -32,7 +33,9 @@ pub fn compute_toml_fingerprint(bytes: &[u8]) -> String {
 /// 负责正式实例创建、双重乐观并发保存、中断恢复与可恢复 L3 删除的持久化仓库。
 #[derive(Debug, Clone)]
 pub struct InstanceStore {
+    /// 持久化实例所在的双根目录。
     pub(super) paths: FsPaths,
+    /// 用于核实实例运行状态的数据库。
     pub(super) db: Arc<AppDb>,
 }
 
@@ -43,14 +46,33 @@ impl InstanceStore {
         Ok(Self { paths, db })
     }
 
+    /// 从绑定的数据根打开正式实例目录。
     pub(super) fn base(&self) -> DmcResult<Rc<MetadataDir>> {
         let data = Rc::new(MetadataDir::open(&self.paths.data_root)?);
         Ok(Rc::new(data.child("instances")?))
     }
 
+    /// 在正式实例目录中打开指定实例。
     pub(super) fn dir(&self, id: &str) -> DmcResult<Rc<MetadataDir>> {
         validate_id(id)?;
         Ok(Rc::new(self.base()?.child(id)?))
+    }
+
+    /// 持实例写锁时，从正式目录绑定同一个配置读取与写入目标。
+    pub(crate) fn bind_instance(
+        &self,
+        id: &str,
+    ) -> DmcResult<(super::dir_handle::BoundDir, InstanceConfig, String)> {
+        validate_id(id)?;
+        let dir = super::dir_handle::BoundDir::from_metadata(
+            self.dir(id)?.duplicate()?,
+            self.paths.instances_dir().canonicalize()?.join(id),
+        )?;
+        dir.verify()?;
+        let bytes = dir
+            .target(std::path::Path::new(CONFIG), false)?
+            .read_bounded(MAX_INSTANCE_TOML_BYTES)?;
+        Ok((dir, decode(&bytes, id)?, fingerprint(&bytes)))
     }
 
     /// 检查 `<DataRoot>/instances/<id>/.dmc/pending_op.json` 是否存在未收尾的事务日志。
@@ -254,6 +276,7 @@ impl InstanceStore {
 
     fn recover_instance_config_sync(&self, id: &str) -> DmcResult<bool> {
         let instance = self.dir(id)?;
+        crate::mc::saves::recover_pending_save_restore(&self.paths.instances_dir().join(id))?;
         let meta = instance.ensure_child(".dmc")?;
         let Some(bytes) = optional_read_journal(&meta, PENDING)? else {
             return Ok(false);

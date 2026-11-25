@@ -222,6 +222,9 @@ pub fn session_path(paths: &FsPaths, scope: &SessionScope, session_id: &str) -> 
     Ok(physical)
 }
 
+/// 串行化普通会话创建及分叉发布。
+pub(crate) static SESSION_CREATION_LOCK: Mutex<()> = Mutex::new(());
+
 static WRITERS: LazyLock<Mutex<BTreeSet<PathBuf>>> = LazyLock::new(Mutex::default);
 
 /// 单写者会话日记。进程内写者登记随句柄释放。
@@ -243,6 +246,9 @@ impl SessionDiary {
         redactor: &Redactor,
     ) -> DmcResult<Self> {
         let path = session_path(paths, &scope, session_id)?;
+        let _creation = SESSION_CREATION_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut diary = Self::create_at(&path, redactor)?;
         diary.append(&DiaryEvent::SessionMeta {
             session_id: session_id.to_owned(),
@@ -274,6 +280,7 @@ impl SessionDiary {
         Ok(seq)
     }
 
+    /// 排他创建指定路径的会话日记。
     pub(crate) fn create_at(path: &Path, redactor: &Redactor) -> DmcResult<Self> {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent)?;
@@ -281,6 +288,7 @@ impl SessionDiary {
         Self::open(path, redactor, true)
     }
 
+    /// 打开日记并登记唯一写者。
     pub(crate) fn open(path: &Path, redactor: &Redactor, create: bool) -> DmcResult<Self> {
         if !create && !fs::symlink_metadata(path)?.is_file() {
             return Err(DmcError::sandbox_violation("会话日记必须是普通文件"));
@@ -306,10 +314,18 @@ impl SessionDiary {
         })
     }
 
+    /// 将日记已追加的关键状态同步到存储设备。
+    pub(crate) fn sync_data(&self) -> DmcResult<()> {
+        self.file.sync_data()?;
+        Ok(())
+    }
+
+    /// 提供读取已登记日记句柄的入口。
     pub(crate) fn file(&mut self) -> &mut File {
         &mut self.file
     }
 
+    /// 恢复日记序号，必要时封存末尾半行。
     pub(crate) fn resume_at(&mut self, seq: u64, torn_tail: bool) -> DmcResult<()> {
         self.next_seq = seq;
         if torn_tail {
@@ -331,14 +347,16 @@ impl Drop for SessionDiary {
     }
 }
 
-// 原始控制字符不能出现在合法 JSON 行中。用追加标记封存半行并保留原字节。
+/// 封存半行所用的记录终止标记，合法 JSON 字符串不会包含该原始控制字符。
 pub(crate) const DISCARDED_TAIL: &[u8] = b"\x1e\n";
 
+/// 返回当前 Unix 毫秒时间。
 pub(crate) fn now() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-fn redact_event(redactor: &Redactor, event: &DiaryEvent) -> DmcResult<Value> {
+/// 在保留日记协议结构的前提下脱敏事件。
+pub(crate) fn redact_event(redactor: &Redactor, event: &DiaryEvent) -> DmcResult<Value> {
     let mut tree = serde_json::to_value(event)?;
     // 字段名和枚举标签属于固定协议，递归只清洗载荷及载荷的自定义键。
     if let Some(fields) = tree.as_object_mut() {

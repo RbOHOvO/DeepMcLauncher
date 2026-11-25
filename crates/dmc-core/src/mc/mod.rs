@@ -11,27 +11,38 @@
 
 /// 物理隔离副本的创建、试跑标记与合并。
 pub mod clones;
+/// 启动命令、进程生命周期和日志。
 pub mod launcher;
+/// 各模组加载器的安装与配置。
 pub mod loaders;
+/// 官方版本清单与库坐标。
 pub mod manifest;
+/// 共享公共池与文件完整性检查。
 pub mod pool;
+/// 版本清单的运行规则求值。
 pub mod rules;
+/// 实例快捷目录与存档管理。
 pub mod saves;
 
 #[cfg(test)]
 mod manifest_pool_tests;
 
+/// 副本应用审批绑定的文件预期。
+pub use clones::ExpectedCloneApplyEntry;
+/// 游戏进程和启动脚本的统一入口。
 pub use launcher::{
     build_launch_command, compute_auto_memory_mb, export_launch_script, query_proc_start_time_ns,
     supports_modern_quick_play, write_launch_script_file, LaunchBuildInput, LaunchCommandSpec,
     LogRedactorFn, NoopRunLifecycleHook, ProcessLauncher, RunLifecycleHook, ScriptPlatform,
 };
+/// 加载器实现与版本匹配函数。
 pub use loaders::{
     forge_matches_mc_version, neoforge_matches_mc_version, parse_forge_promotions_versions,
     parse_maven_metadata_versions, FabricLoader, ForgeLoader, NeoForgeLoader, QuiltLoader,
     VanillaLoader, FABRIC_MAVEN_BASE_URL, FABRIC_META_BASE_URL, FORGE_MAVEN_BASE_URL,
     FORGE_PROMOTIONS_URL, NEOFORGE_MAVEN_BASE_URL, QUILT_MAVEN_BASE_URL, QUILT_META_BASE_URL,
 };
+/// 版本清单模型与解析辅助。
 pub use manifest::{
     evaluate_rules, maven_coord_to_rel_path, ArgumentSpec, ArgumentValue, ArtifactDownload,
     AssetIndexJson, AssetIndexRef, AssetObject, JavaVersionSpec, LatestVersions, LibraryDownloads,
@@ -39,7 +50,9 @@ pub use manifest::{
     VersionLibrary, VersionManifestEntry, VersionManifestV2, MOJANG_LIBRARIES_BASE_URL,
     MOJANG_RESOURCES_BASE_URL, MOJANG_VERSION_MANIFEST_V2_URL,
 };
+/// 共享公共池和完整性检查。
 pub use pool::{compute_file_sha1, verify_file_integrity, SharedPool};
+/// 存档操作和快捷目录类型。
 pub use saves::{
     backup_save, delete_save, list_saves, resolve_instance_subdir, restore_save,
     InstanceSubdirKind, SaveBackupRecord, SaveRestoreOutcome, SaveSummary,

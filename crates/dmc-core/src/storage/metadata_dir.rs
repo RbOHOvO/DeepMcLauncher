@@ -5,32 +5,46 @@
 
 #[cfg(unix)]
 mod relative_io;
+mod remove_tree;
+pub(super) use remove_tree::BoundEntry;
+#[cfg(windows)]
+mod windows_io;
+#[cfg(windows)]
+/// 通过绑定目录或同卷路径原子发布文件。
+pub(super) use windows_io::move_file_write_through;
+#[cfg(windows)]
+use windows_io::{atomic_write, windows_open};
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+#[cfg(unix)]
+use std::io::Write;
+use std::io::{self, Read};
 use std::path::Path;
 #[cfg(windows)]
 use std::path::PathBuf;
 
+#[cfg(unix)]
 use uuid::Uuid;
 
 use super::paths::is_link;
-#[cfg(windows)]
-use super::paths::sync_dir;
 #[cfg(unix)]
 use super::paths::NOFOLLOW;
 use crate::error::{DmcError, DmcResult, ErrorCode};
 
-/// Unix binds lookups to a descriptor. Windows holds the parent chain open to prevent renames.
+/// Unix 绑定目录描述符，Windows 持有祖先句柄以阻止目录改名。
 pub(super) struct MetadataDir {
+    #[cfg(unix)]
     file: File,
+    #[cfg(windows)]
+    file: std::sync::Arc<File>,
     #[cfg(windows)]
     path: PathBuf,
     #[cfg(windows)]
-    _parent: Option<std::rc::Rc<MetadataDir>>,
+    ancestors: Vec<std::sync::Arc<File>>,
 }
 
 impl MetadataDir {
+    /// 打开目录句柄并拒绝软链和重解析点。
     pub(super) fn open(path: &Path) -> DmcResult<Self> {
         let mut options = OpenOptions::new();
         options.read(true);
@@ -43,14 +57,18 @@ impl MetadataDir {
         windows_open(&mut options);
         let file = options.open(path)?;
         Self::checked(Self {
+            #[cfg(unix)]
             file,
+            #[cfg(windows)]
+            file: file.into(),
             #[cfg(windows)]
             path: path.to_owned(),
             #[cfg(windows)]
-            _parent: None,
+            ancestors: Vec::new(),
         })
     }
 
+    /// 在 Unix 将目录收紧到当前用户权限。
     pub(super) fn tighten_permissions(&self) -> DmcResult<()> {
         #[cfg(unix)]
         {
@@ -70,6 +88,7 @@ impl MetadataDir {
     }
 
     #[cfg(unix)]
+    /// 通过现有绑定打开一层真实子目录。
     pub(super) fn child(&self, name: &str) -> DmcResult<Self> {
         Self::checked(Self {
             file: relative_io::open(&self.file, name, false)?,
@@ -77,9 +96,11 @@ impl MetadataDir {
     }
 
     #[cfg(windows)]
-    pub(super) fn child(self: &std::rc::Rc<Self>, name: &str) -> DmcResult<Self> {
+    /// 通过现有绑定打开一层真实子目录。
+    pub(super) fn child(&self, name: &str) -> DmcResult<Self> {
         let mut child = Self::open(&self.path.join(name))?;
-        child._parent = Some(self.clone());
+        child.ancestors.clone_from(&self.ancestors);
+        child.ancestors.push(self.file.clone());
         Ok(child)
     }
 
@@ -94,41 +115,48 @@ impl MetadataDir {
         }
     }
 
+    /// 创建单层目录并同步父目录。
     pub(super) fn mkdir(&self, name: &str) -> DmcResult<()> {
         self.create_child(name)?;
         self.sync()
     }
 
+    /// 确保受控子目录存在并返回共享句柄。
     pub(super) fn ensure_child(
         self: &std::rc::Rc<Self>,
         name: &str,
     ) -> DmcResult<std::rc::Rc<Self>> {
+        Ok(std::rc::Rc::new(self.ensure_directory(name)?))
+    }
+
+    /// 创建并打开真实子目录，拒绝跟随链接。
+    pub(super) fn ensure_directory(&self, name: &str) -> DmcResult<Self> {
         match self.create_child(name) {
             Ok(()) => self.sync()?,
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e.into()),
         }
-        Ok(std::rc::Rc::new(self.child(name)?))
+        self.child(name)
     }
 
-    fn sync(&self) -> DmcResult<()> {
+    /// 同步已打开目录。
+    pub(super) fn sync(&self) -> DmcResult<()> {
         #[cfg(unix)]
         self.file.sync_all()?;
         Ok(())
     }
 
+    /// 打开绑定目录中的普通文件及其大小。
     pub(super) fn open_file(&self, name: &str) -> DmcResult<(File, u64)> {
         #[cfg(unix)]
         let f = relative_io::open(&self.file, name, false)?;
         #[cfg(windows)]
         let f = windows_open(OpenOptions::new().read(true)).open(self.path.join(name))?;
-        let meta = f.metadata()?;
-        if !meta.is_file() || is_link(&meta) {
-            return Err(DmcError::sandbox_violation("Invalid metadata file"));
-        }
-        Ok((f, meta.len()))
+        let len = regular_file_len(&f)?;
+        Ok((f, len))
     }
 
+    /// 判断绑定目录是否有该普通文件。
     pub(super) fn has_file(&self, name: &str) -> DmcResult<bool> {
         match self.open_file(name) {
             Ok(_) => Ok(true),
@@ -137,6 +165,7 @@ impl MetadataDir {
         }
     }
 
+    /// 在硬字节预算内完整读取普通文件。
     pub(super) fn read_bounded(&self, name: &str, max_bytes: u64) -> DmcResult<Vec<u8>> {
         let (mut f, len) = self.open_file(name)?;
         if len > max_bytes {
@@ -156,6 +185,7 @@ impl MetadataDir {
         Ok(bytes)
     }
 
+    /// 将字节刷盘后原子替换文件。
     pub(super) fn replace(&self, name: &str, bytes: &[u8]) -> DmcResult<()> {
         #[cfg(windows)]
         {
@@ -192,8 +222,10 @@ impl MetadataDir {
                 return Err(DmcError::sandbox_violation("Invalid temporary filename"));
             }
             let f = OpenOptions::new()
+                .read(true)
                 .write(true)
                 .create_new(true)
+                .share_mode(7) // 核验及改名时允许同一暂存文件的第二个句柄。
                 .custom_flags(0x0020_0000) // FILE_FLAG_OPEN_REPARSE_POINT
                 .open(self.path.join(name))?;
             let meta = f.metadata()?;
@@ -204,6 +236,7 @@ impl MetadataDir {
         }
     }
 
+    /// 从绑定目录移除一个文件并同步。
     pub(super) fn unlink(&self, name: &str) -> DmcResult<()> {
         #[cfg(unix)]
         relative_io::unlink(&self.file, name)?;
@@ -221,74 +254,136 @@ impl MetadataDir {
         self.sync()
     }
 
+    /// 在同一个绑定目录内替换文件。
     pub(super) fn rename(&self, from: &str, to: &str) -> DmcResult<()> {
+        self.rename_to(from, self, to)
+    }
+
+    /// 在两个绑定目录之间原子改名并同步目录。
+    pub(super) fn rename_to(&self, from: &str, dest: &Self, to: &str) -> DmcResult<()> {
         #[cfg(unix)]
-        relative_io::rename(&self.file, from, to)?;
+        relative_io::rename_to(&self.file, from, &dest.file, to)?;
         #[cfg(windows)]
-        move_file_write_through(&self.path.join(from), &self.path.join(to), true)?;
+        move_file_write_through(&self.path.join(from), &dest.path.join(to), true)?;
+        dest.sync()?;
         self.sync()
     }
-}
 
-#[cfg(windows)]
-fn windows_open(options: &mut OpenOptions) -> &mut OpenOptions {
-    use std::os::windows::fs::OpenOptionsExt;
-    options.share_mode(1).custom_flags(0x02200000) // BACKUP_SEMANTICS | OPEN_REPARSE_POINT
-}
-
-#[cfg(windows)]
-pub(super) fn move_file_write_through(
-    from: &Path,
-    to: &Path,
-    replace_existing: bool,
-) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-
-    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
-    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn MoveFileExW(src: *const u16, dst: *const u16, flags: u32) -> i32;
-    }
-
-    let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
-    let (src, dst) = (wide(from), wide(to));
-    // Never set MOVEFILE_COPY_ALLOWED: strictly atomic same-volume rename with metadata write-through.
-    let flags = MOVEFILE_WRITE_THROUGH
-        | if replace_existing {
-            MOVEFILE_REPLACE_EXISTING
-        } else {
-            0
+    #[cfg(unix)]
+    /// 捕获暂存条目的 inode，核实后通过目录描述符原子发布。
+    pub(super) fn rename_verified(
+        &self,
+        from: &str,
+        dest: &Self,
+        to: &str,
+        expected: (u64, u64),
+    ) -> DmcResult<()> {
+        let matches = |name| -> DmcResult<bool> {
+            let (file, _) = self.open_file(name)?;
+            Ok(file_identity(&file)? == expected)
         };
-    if unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), flags) } == 0 {
-        return Err(io::Error::last_os_error());
+        let publish = |name| {
+            if !matches(name)? {
+                return Err(DmcError::conflict(
+                    "Staged file identity changed before publication",
+                ));
+            }
+            self.rename_to(name, dest, to)
+        };
+        // 核实捕获的 inode，随后发布只使用独占名称。
+        let captured = format!(".publish-{}.tmp", Uuid::new_v4());
+        match relative_io::link(&self.file, from, &captured) {
+            Ok(()) => {}
+            // FAT 等文件系统不支持硬链接；直接在同一描述符内打开、复核并紧接着改名。
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::Unsupported | io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                return publish(from);
+            }
+            Err(error) => return Err(error.into()),
+        }
+        let result = publish(&captured);
+        match relative_io::unlink(&self.file, &captured) {
+            Ok(()) => self.sync()?,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) if result.is_ok() => return Err(err.into()),
+            Err(_) => {}
+        }
+        result?;
+        if matches(from).unwrap_or(false) {
+            self.unlink(from)?;
+        }
+        Ok(())
     }
-    Ok(())
+
+    /// 复制绑定句柄并保留 Windows 祖先保护。
+    pub(super) fn duplicate(&self) -> DmcResult<Self> {
+        Ok(Self {
+            #[cfg(unix)]
+            file: self.file.try_clone()?,
+            #[cfg(windows)]
+            file: self.file.clone(),
+            #[cfg(windows)]
+            path: self.path.clone(),
+            #[cfg(windows)]
+            ancestors: self.ancestors.clone(),
+        })
+    }
+
+    /// 读取用于比对同一目录的卷与文件标识。
+    pub(super) fn identity(&self) -> DmcResult<(u64, u64)> {
+        file_identity(&self.file)
+    }
 }
 
-#[cfg(windows)]
-fn atomic_write(path: &Path, bytes: &[u8]) -> DmcResult<()> {
-    use std::os::windows::fs::OpenOptionsExt;
-    let dir = path
-        .parent()
-        .ok_or_else(|| DmcError::invalid_params("Missing target directory"))?;
-    let tmp = dir.join(format!(".{}.tmp", Uuid::new_v4()));
-    let mut options = OpenOptions::new();
-    options
-        .write(true)
-        .create_new(true)
-        .custom_flags(0x0020_0000);
-    let mut file = options.open(&tmp)?;
-    let result = (|| -> io::Result<()> {
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        move_file_write_through(&tmp, path, true)
-    })();
-    if let Err(error) = result {
-        let _ = fs::remove_file(tmp);
-        return Err(error.into());
+/// 读取已打开文件的设备与 inode，或 Windows 卷序列号与文件索引。
+pub(super) fn file_identity(file: &File) -> DmcResult<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata()?;
+        Ok((meta.dev(), meta.ino()))
     }
-    sync_dir(dir)
+    #[cfg(windows)]
+    {
+        use std::{mem::MaybeUninit, os::windows::io::AsRawHandle};
+        use windows_sys::Win32::Storage::FileSystem::GetFileInformationByHandle;
+        let mut info = MaybeUninit::uninit();
+        // 句柄保持打开，API 成功时初始化整个输出结构。
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        let info = unsafe { info.assume_init() };
+        Ok((
+            u64::from(info.dwVolumeSerialNumber),
+            (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+        ))
+    }
+}
+
+fn regular_file_len(file: &File) -> DmcResult<u64> {
+    let meta = file.metadata()?;
+    if !meta.is_file() || is_link(&meta) {
+        return Err(DmcError::sandbox_violation("Invalid metadata file"));
+    }
+    Ok(meta.len())
+}
+
+/// 打开普通文件并从实际句柄核验类型，拒绝链接与重解析点。
+pub(crate) fn open_regular_nofollow(path: &Path) -> DmcResult<(File, u64)> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(NOFOLLOW | relative_io::FLAGS.0);
+    }
+    #[cfg(windows)]
+    windows_open(&mut options);
+    let file = options.open(path)?;
+    let len = regular_file_len(&file)?;
+    Ok((file, len))
 }

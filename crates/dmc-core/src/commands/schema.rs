@@ -80,7 +80,7 @@ macro_rules! schema_type {
 
 commands! {
     "app.status", "读取应用能力快照", "safe", true, Empty => status;
-    "artifact.read", "读取当前会话内的脱敏产物", "safe", true, ReadArtifact => read_artifact;
+    "artifact.read", "读取当前会话内的脱敏产物", "safe", false, ReadArtifact => read_artifact;
     "auth.create_offline", "创建离线账号", "safe", true, OfflineAccount => create_offline;
     "auth.list", "列出账号和默认账号", "safe", true, Empty => list_accounts;
     "auth.login_microsoft_browser", "微软正版 PKCE 浏览器回环登录", "safe", true, MicrosoftBrowserLoginParams => login_microsoft_browser;
@@ -171,51 +171,63 @@ fn unknown(command: &str) -> DmcError {
     DmcError::not_found(format!("未知命令 {command}。"))
 }
 
+/// 将命令结果转换为统一的 JSON 值。
 pub(super) fn result(value: impl Serialize) -> DmcResult<Value> {
     serde_json::to_value(value).map_err(|_| DmcError::internal("无法序列化命令结果。"))
 }
 
+/// 无参数命令使用的空对象。
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Empty {}
-
+/// 单实例命令的目标标识。
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct InstanceId {
+    /// 目标实例 ID。
     #[serde(alias = "id")]
     pub(super) instance_id: String,
 }
-
+/// 单次启动的运行标识。
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RunId {
+    /// 游戏运行 ID。
     pub(super) run_id: String,
 }
-
+/// 创建离线账号的参数。
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct OfflineAccount {
+    /// 离线玩家名。
     pub(super) username: String,
+    /// 可选玩家 UUID。
     pub(super) custom_uuid: Option<String>,
+    /// 登录后是否选为全局默认。
     #[serde(default)]
     pub(super) set_as_default: bool,
 }
-
+/// 账号操作的目标标识。
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct AccountId {
+    /// 目标账号 ID。
     pub(super) account_id: String,
 }
-
 /// 全局配置增量补丁（显式排除 `accounts`/`default_account_id`/`ai_profiles`，防止越权批量覆写）。
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ConfigUpdate {
+    /// 可选的新数据目录，显式空值恢复默认目录。
     #[serde(default, deserialize_with = "present")]
     pub(super) data_root: Option<Option<PathBuf>>,
+    /// 新的镜像开关及优先级。
     pub(super) mirrors: Option<MirrorSettings>,
+    /// 新的全局网络设置。
     pub(super) network: Option<NetworkSettings>,
+    /// 是否启用可选 AI 工作台。
     pub(super) ai_enabled: Option<bool>,
+    /// 新的窗口及界面设置。
     pub(super) ui: Option<UiSettings>,
 }
 
@@ -226,60 +238,84 @@ where
 {
     T::deserialize(deserializer).map(Some)
 }
-
+/// 支持简写、完整配置及兼容封装的实例创建请求。
 #[derive(Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub(super) enum CreateInstance {
+    /// 兼容的外层配置对象。
     Wrapped(WrappedInstance),
+    /// 完整实例配置。
     Full(InstanceConfig),
+    /// 简写创建字段。
     Basic(BasicInstance),
 }
-
+/// 封装在 config 字段中的完整配置。
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct WrappedInstance {
+    /// 完整实例配置。
     pub(super) config: InstanceConfig,
 }
-
+/// 通过常用字段创建实例的简写配置。
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct BasicInstance {
+    /// 新实例 ID。
     #[serde(alias = "instance_id")]
     pub(super) id: String,
+    /// 界面显示名称。
     pub(super) name: String,
+    /// Minecraft 游戏版本。
     pub(super) mc_version: String,
+    /// 模组加载器类型。
     pub(super) loader: Option<LoaderKind>,
+    /// 选定的加载器版本。
     #[serde(default)]
     pub(super) loader_version: String,
+    /// 启动前及退出后的命令钩子。
     #[serde(default)]
     pub(super) hooks: HooksSpec,
 }
-
+/// 对正式实例的增量更新。
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct InstancePatch {
+    /// 目标实例 ID。
     #[serde(alias = "id")]
     pub(super) instance_id: String,
+    /// 界面显示名称。
     pub(super) name: Option<String>,
+    /// 存放实例的分组。
     pub(super) group: Option<String>,
+    /// 是否收藏实例。
     pub(super) starred: Option<bool>,
+    /// 用于界面显示的图标。
     pub(super) icon: Option<String>,
+    /// 版本与加载器配置。
     pub(super) game: Option<GameSpec>,
+    /// Java 及启动设置。
     pub(super) runtime: Option<RuntimeSpec>,
+    /// 启动所用账号的覆盖配置。
     pub(super) account: Option<InstanceAccountSpec>,
+    /// 启动前及退出后的命令钩子。
     pub(super) hooks: Option<HooksSpec>,
+    /// 可选的预期实例修订号。
     pub(super) mutation_rev: Option<u64>,
 }
-
+/// 支持增量字段及完整配置的实例更新请求。
 #[derive(Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub(super) enum UpdateInstance {
+    /// 兼容的外层配置对象。
     Wrapped(WrappedInstance),
+    /// 完整实例配置。
     Full(InstanceConfig),
+    /// 逐字段的增量补丁。
     Patch(InstancePatch),
 }
 
 impl UpdateInstance {
+    /// 归一化请求为逐字段更新。
     pub(super) fn into_patch(self) -> InstancePatch {
         let config = match self {
             Self::Wrapped(p) => p.config,
@@ -300,50 +336,64 @@ impl UpdateInstance {
         }
     }
 }
-
+/// 启动正式实例的请求。
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Launch {
+    /// 目标实例 ID。
     pub(super) instance_id: String,
+    /// 是否允许此实例多开。
     #[serde(alias = "force", default)]
     pub(super) force_multi_launch: bool,
 }
-
+/// 实例下的目标快照。
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct SnapshotId {
+    /// 目标实例 ID。
     pub(super) instance_id: String,
+    /// 目标快照 ID。
     pub(super) snapshot_id: String,
 }
-
+/// 回滚至选定实例快照的请求。
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Rollback {
+    /// 目标实例 ID。
     pub(super) instance_id: String,
+    /// 目标快照 ID。
     pub(super) snapshot_id: String,
+    /// 是否跳过快照中已不可用的文件。
     #[serde(default)]
     pub(super) skip_missing: bool,
 }
-
+/// 实例内的单个存档。
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct SaveName {
+    /// 目标实例 ID。
     pub(super) instance_id: String,
+    /// 目标存档目录名。
     pub(super) save_name: String,
 }
-
+/// 从指定宿主机归档还原存档。
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RestoreSave {
+    /// 目标实例 ID。
     pub(super) instance_id: String,
+    /// 用户明确选定的备份 ZIP 路径。
     pub(super) backup_zip_path: PathBuf,
+    /// 还原后的存档目录名。
     #[serde(alias = "save_name")]
     pub(super) target_save_name: String,
 }
-
+/// 定位实例内的快捷目录。
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Subdir {
+    /// 目标实例 ID。
     pub(super) instance_id: String,
+    /// 快捷目录类型。
     pub(super) kind: InstanceSubdirKind,
 }

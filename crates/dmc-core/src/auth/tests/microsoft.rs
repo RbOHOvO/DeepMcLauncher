@@ -258,6 +258,7 @@ async fn browser_authorization_code_uses_pkce_and_runs_the_full_chain() {
     assert_eq!(response, StatusCode::OK);
     let outcome = outcome.unwrap();
     assert_eq!(outcome.account.kind, AccountKind::Microsoft);
+    assert_eq!(outcome.account.ms_client_id.as_deref(), Some(CLIENT_ID));
     assert_eq!(outcome.account.uuid, PROFILE_UUID);
     assert_eq!(outcome.tokens.username, "MockPlayer");
     assert_eq!(outcome.tokens.user_type, "msa");
@@ -342,6 +343,7 @@ async fn device_code_waits_for_pending_and_increases_interval_on_slow_down() {
     assert_eq!(device.code().interval, 1);
     let started = Instant::now();
     let outcome = device.complete(CancellationToken::new()).await.unwrap();
+    assert_eq!(outcome.account.ms_client_id.as_deref(), Some(CLIENT_ID));
     assert_eq!(outcome.tokens.access_token, MC_TOKEN);
 
     let polls = state.polls.lock().unwrap();
@@ -390,6 +392,7 @@ fn stored_account() -> AccountRecord {
         kind: AccountKind::Microsoft,
         username: "OldPlayerName".to_owned(),
         uuid: PROFILE_UUID.to_owned(),
+        ms_client_id: None,
         yggdrasil_api_url: None,
         cred_key: Some("test:microsoft-account".to_owned()),
         skin_url: None,

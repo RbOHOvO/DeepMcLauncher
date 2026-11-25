@@ -8,13 +8,24 @@ pub mod api_endpoint;
 
 /// 按会话隔离并分页读取脱敏产物。
 pub mod artifacts;
+/// 全局配置持久化。
 pub mod config;
+/// 运行态与索引数据库。
 pub mod db;
+/// 父目录句柄约束的跨平台文件提交。
+pub(crate) mod dir_handle;
+/// 文件指纹与校验。
 pub mod hash;
+/// 正式实例及其配置事务。
 pub mod instances;
+/// 应用写者与实例锁。
 pub mod locks;
-mod metadata_dir;
+/// 绑定目录句柄和安全文件打开。
+pub(crate) mod metadata_dir;
+/// 双根目录和持久化路径。
 pub mod paths;
+/// 轻快照配置的归档预算。
+pub(crate) mod snapshot_budget;
 /// 轻快照、回滚预检与防半残恢复。
 pub mod snapshots;
 mod snapshots_io;
@@ -23,27 +34,37 @@ pub mod trash;
 /// 实例沙盒工作区的安全文件操作。
 pub mod workspace;
 
+/// 本机 API 端点文件读写。
 pub use api_endpoint::*;
 /// 脱敏产物存储、摘要与分页类型。
 pub use artifacts::*;
+/// 全局配置仓库。
 pub use config::ConfigStore;
+/// 状态数据库和索引记录。
 pub use db::{AppDb, TrashEntryRecord, ZhModRecord, ZhModSearchHit};
+/// 流式文件指纹与完整性校验。
 pub use hash::{
     hash_file, hash_file_sync, sha1_file_sync, sha256_file_sync, verify_file_hash,
     verify_file_hash_sync, HASH_BUFFER_BYTES,
 };
+/// 实例配置仓库与诊断。
 pub use instances::{
     compute_toml_fingerprint, BrokenInstanceDiagnostic, InstanceListOutcome, InstanceStore,
 };
+/// 应用写者和实例锁接口。
 pub use locks::{validate_id, AppLock, InstanceLockManager};
+/// 应用目录与数据根路径。
 pub use paths::FsPaths;
 
+/// 实例快照和可恢复事务类型。
 pub use snapshots::{
     clear_pending_op, write_pending_op, GuardedRollbackOutcome, PendingOpItem, PendingOpJournal,
     PendingOpRecoveryOutcome, SnapshotConfigEntry, SnapshotManager, SnapshotManifest,
     SnapshotModEntry, SnapshotSummary,
 };
+/// 回收区与回滚预检。
 pub use trash::*;
+/// 玩家工作区读写和检索。
 pub use workspace::*;
 
 #[cfg(test)]

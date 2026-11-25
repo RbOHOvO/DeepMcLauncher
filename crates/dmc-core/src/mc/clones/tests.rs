@@ -9,6 +9,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::*;
 use crate::storage::{sha256_file_sync, FsPaths};
+use crate::RunState;
 use crate::{AppCore, CallRequest, CommandDispatcher, DispatchChannel, ErrorCode};
 
 struct Fixture {
@@ -67,6 +68,12 @@ impl Fixture {
     }
 
     fn finished_trial(&self, id: &str, run: &str) {
+        let fingerprints = snapshot_clone_fingerprints(&self.data, id).unwrap();
+        record_pending_trial(&self.data, "source", id, run, fingerprints).unwrap();
+        self.exited_trial_record(id, run);
+    }
+
+    fn exited_trial_record(&self, id: &str, run: &str) {
         let db = self.core().db().unwrap();
         db.insert_run_starting(run, "source", Some(id)).unwrap();
         db.record_run_starting_pid(run, 4242).unwrap();
@@ -90,6 +97,10 @@ fn request(meta: &CloneMeta) -> CloneApplyRequest {
         clone_id: meta.clone_id.clone(),
         selected_paths: None,
         force_overwrite_conflicts: false,
+        expected_entries: None,
+        expected_trial_verified: None,
+        expected_source_instance_id: None,
+        expected_all_diff_paths: None,
     }
 }
 
@@ -529,8 +540,8 @@ async fn trial_verification_rejects_crash_stale_replay_and_post_launch_edits_and
     );
 
     // 2. 主动停机（`stopped_by_user = true`，即便 Unix SIGTERM 退出码为 None）应验真通过。
-    let fps = snapshot_clone_fingerprints(&f.data, id).unwrap().unwrap();
-    record_pending_trial(&f.data, id, "run_stop", fps).unwrap();
+    let fps = snapshot_clone_fingerprints(&f.data, id).unwrap();
+    record_pending_trial(&f.data, "source", id, "run_stop", fps).unwrap();
     db.insert_run_starting("run_stop", "source", Some(id))
         .unwrap();
     db.record_run_starting_pid("run_stop", 4243).unwrap();
@@ -544,8 +555,8 @@ async fn trial_verification_rejects_crash_stale_replay_and_post_launch_edits_and
     assert!(verified.trial_verified);
 
     // 3. 试跑启动后改文件再调验真，不得将未测试修改盖章为 `VerifiedFull`。
-    let fps2 = snapshot_clone_fingerprints(&f.data, id).unwrap().unwrap();
-    record_pending_trial(&f.data, id, "run_tamper", fps2).unwrap();
+    let fps2 = snapshot_clone_fingerprints(&f.data, id).unwrap();
+    record_pending_trial(&f.data, "source", id, "run_tamper", fps2).unwrap();
     db.insert_run_starting("run_tamper", "source", Some(id))
         .unwrap();
     db.record_run_starting_pid("run_tamper", 4244).unwrap();
@@ -744,4 +755,180 @@ async fn real_clone_launch_auto_verifies_on_clean_exit_and_stop_but_not_on_crash
         after_stop.verification_status,
         CloneVerificationStatus::VerifiedFull
     );
+}
+
+#[tokio::test]
+async fn approved_clone_diff_rejects_rewritten_clone_bytes_and_changed_trial_status() {
+    let f = Fixture::new().await;
+    write(&f.formal, "config/base", "formal original");
+    let (meta, clone) = f.clone().await;
+    write(&clone, "config/base", "approved");
+    let diff = f.core().diff_instance_clone(&meta.clone_id).await.unwrap();
+    let mut req = request(&meta);
+    req.expected_entries = Some(
+        diff.entries
+            .iter()
+            .map(|entry| (entry.rel_path.clone(), ExpectedCloneApplyEntry::from(entry)))
+            .collect(),
+    );
+    req.expected_trial_verified = Some(true);
+    assert_eq!(
+        f.core()
+            .apply_instance_clone(req.clone())
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Conflict
+    );
+    req.expected_trial_verified = Some(diff.trial_verified);
+    let mut missing = req.clone();
+    missing.expected_entries = Some(Default::default());
+    assert_eq!(
+        f.core()
+            .apply_instance_clone(missing)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Conflict
+    );
+    write(&f.formal, "config/base", "formal edited");
+    req.force_overwrite_conflicts = true;
+    assert_eq!(
+        f.core()
+            .apply_instance_clone(req.clone())
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Conflict
+    );
+    assert_eq!(read(&f.formal, "config/base"), "formal edited");
+    write(&f.formal, "config/base", "formal original");
+    write(&clone, "config/base", "rewritten after approval");
+    assert_eq!(
+        f.core().apply_instance_clone(req).await.unwrap_err().code,
+        ErrorCode::Conflict
+    );
+    assert_eq!(read(&f.formal, "config/base"), "formal original");
+    assert_eq!(f.core().load_instance("source").unwrap().mutation_rev, 0);
+    assert!(!f.formal.join(".dmc/pending_op.json").exists());
+}
+
+#[tokio::test]
+async fn trial_exit_requires_matching_persisted_launch_fingerprints() {
+    let f = Fixture::new().await;
+    let (meta, clone) = f.clone().await;
+    let id = &meta.clone_id;
+    write(&clone, "config/changed", "before exit");
+    f.exited_trial_record(id, "unrecorded");
+    assert!(f
+        .core()
+        .mark_clone_trial_verified(id, "unrecorded")
+        .await
+        .is_err());
+    let (_, state) = load_state(&f.data, id).unwrap();
+    assert!(!state.meta.trial_verified);
+    assert!(state.verified_fingerprints.is_none());
+    f.finished_trial(id, "recorded");
+    assert!(
+        f.core()
+            .mark_clone_trial_verified(id, "recorded")
+            .await
+            .unwrap()
+            .trial_verified
+    );
+}
+
+#[tokio::test]
+async fn full_post_merge_snapshot_budget_rejects_retained_plus_added_configs() {
+    let f = Fixture::new().await;
+    let (meta, clone) = f.clone().await;
+    fs::create_dir_all(f.formal.join("config")).unwrap();
+    // Four files keep each entry below the 4 MiB per-file cap while consuming 14 MiB total.
+    for index in 0..4 {
+        fs::File::create(f.formal.join(format!("config/retained-{index}")))
+            .unwrap()
+            .set_len(3_670_016)
+            .unwrap();
+    }
+    fs::create_dir_all(clone.join("config")).unwrap();
+    fs::File::create(clone.join("config/addition"))
+        .unwrap()
+        .set_len(3 * 1024 * 1024)
+        .unwrap();
+    let err = f
+        .core()
+        .apply_instance_clone(request(&meta))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidParams);
+    assert_eq!(fs::read_dir(f.formal.join("config")).unwrap().count(), 4);
+    assert!(!f.formal.join("config/addition").exists());
+    assert!(!f.formal.join(".dmc/pending_op.json").exists());
+    assert_eq!(f.core().load_instance("source").unwrap().mutation_rev, 0);
+}
+
+#[tokio::test]
+async fn failed_clone_spawn_clears_pending_trial_registration() {
+    let f = Fixture::new().await;
+    let (meta, clone) = f.clone().await;
+    let spec = crate::mc::LaunchCommandSpec {
+        program: clone.join("nonexistent-fixture-program"),
+        working_dir: clone,
+        args: vec![],
+        env: Default::default(),
+    };
+    assert!(f
+        .core()
+        .launch_custom_command_for_instance("source", Some(&meta.clone_id), &spec, vec![], false,)
+        .await
+        .is_err());
+    let (_, state) = load_state(&f.data, &meta.clone_id).unwrap();
+    assert!(state.pending_trial_run_id.is_none());
+    assert!(state.launch_fingerprints.is_none());
+    assert!(!state.meta.trial_verified);
+    let db = f.core().db().unwrap();
+    let run_id = db.latest_clone_run_id(&meta.clone_id).unwrap().unwrap();
+    assert_eq!(
+        db.get_run(&run_id).unwrap().unwrap().state,
+        RunState::Exited
+    );
+}
+
+#[tokio::test]
+async fn clone_apply_rejects_wrong_source_and_new_unapproved_diff_paths() {
+    let fixture = Fixture::new().await;
+    let (meta, clone) = fixture.clone().await;
+    write(&clone, "config/approved.txt", "approved");
+    let report = fixture
+        .core()
+        .diff_instance_clone(&meta.clone_id)
+        .await
+        .unwrap();
+    let mut req = request(&meta);
+    req.selected_paths = Some(vec!["config/approved.txt".into()]);
+    req.expected_all_diff_paths = Some(report.entries.iter().map(|e| e.rel_path.clone()).collect());
+    req.expected_source_instance_id = Some("wrong-source".into());
+    assert_eq!(
+        fixture
+            .core()
+            .apply_instance_clone(req.clone())
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Conflict,
+    );
+
+    req.expected_source_instance_id = Some(report.source_instance_id);
+    write(&clone, "config/unapproved.txt", "new unapproved file");
+    assert_eq!(
+        fixture
+            .core()
+            .apply_instance_clone(req)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Conflict,
+    );
+    assert!(!fixture.formal.join("config/approved.txt").exists());
+    assert_eq!(read(&clone, "config/unapproved.txt"), "new unapproved file");
 }

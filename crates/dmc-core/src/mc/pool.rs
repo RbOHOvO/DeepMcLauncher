@@ -4,8 +4,14 @@
 //! 缺失或损坏项，必要时通过受控多线程并发核验 SHA-1，避免阻塞异步运行时。
 
 use std::collections::BTreeSet;
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+#[path = "pool_paths.rs"]
+mod paths;
+
+use paths::normalize_asset_hash;
 
 use crate::error::{DmcError, DmcResult};
 use crate::mc::manifest::{
@@ -13,6 +19,7 @@ use crate::mc::manifest::{
     MOJANG_RESOURCES_BASE_URL,
 };
 use crate::net::downloader::verify::compute_file_sha1_sync;
+use crate::storage::dir_handle::BoundDir;
 use crate::types::{AssetKind, DownloadItem, HashSpec, LoaderLibrary};
 
 /// 位于 `<DataRoot>/pool/` 下的全局共享只读资源/依赖库/版本/运行时公共池。
@@ -37,69 +44,6 @@ impl SharedPool {
     /// 返回公共池根目录 `<DataRoot>/pool/`。
     pub fn pool_root(&self) -> &Path {
         &self.pool_root
-    }
-
-    /// 返回共享游戏资源根目录 `<DataRoot>/pool/assets/`。
-    pub fn assets_dir(&self) -> PathBuf {
-        self.pool_root.join("assets")
-    }
-
-    /// 返回资源索引目录 `<DataRoot>/pool/assets/indexes/`。
-    pub fn asset_indexes_dir(&self) -> PathBuf {
-        self.assets_dir().join("indexes")
-    }
-
-    /// 返回指定资源索引 JSON 文件路径（`<id>.json`）。
-    pub fn asset_index_path(&self, index_id: &str) -> PathBuf {
-        self.asset_indexes_dir().join(format!("{index_id}.json"))
-    }
-
-    /// 按 SHA-1 前两位分桶返回散列资源对象路径（`assets/objects/<hh>/<hash>`）。
-    pub fn asset_object_path(&self, sha1_hash: &str) -> PathBuf {
-        let prefix = sha1_hash.get(0..2).unwrap_or("00");
-        self.assets_dir()
-            .join("objects")
-            .join(prefix)
-            .join(sha1_hash)
-    }
-
-    /// 返回 Maven 依赖库共享目录 `<DataRoot>/pool/libraries/`。
-    pub fn libraries_dir(&self) -> PathBuf {
-        self.pool_root.join("libraries")
-    }
-
-    /// 将 Maven 相对路径拼接为公共池内绝对依赖库文件路径。
-    pub fn library_path(&self, rel_path: &str) -> PathBuf {
-        self.libraries_dir().join(rel_path)
-    }
-
-    /// 返回原版版本目录 `<DataRoot>/pool/versions/`。
-    pub fn versions_dir(&self) -> PathBuf {
-        self.pool_root.join("versions")
-    }
-
-    /// 返回指定版本客户端主程序 JAR 路径（`versions/<id>/<id>.jar`）。
-    pub fn client_jar_path(&self, version_id: &str) -> PathBuf {
-        self.versions_dir()
-            .join(version_id)
-            .join(format!("{version_id}.jar"))
-    }
-
-    /// 返回指定版本详情清单路径（`versions/<id>/<id>.json`）。
-    pub fn version_json_path(&self, version_id: &str) -> PathBuf {
-        self.versions_dir()
-            .join(version_id)
-            .join(format!("{version_id}.json"))
-    }
-
-    /// 返回 DMC 受管 Java 运行时公共目录 `<DataRoot>/pool/runtimes/`。
-    pub fn runtimes_dir(&self) -> PathBuf {
-        self.pool_root.join("runtimes")
-    }
-
-    /// 返回公共辅助工具目录 `<DataRoot>/pool/tools/`（如 `authlib-injector.jar`）。
-    pub fn tools_dir(&self) -> PathBuf {
-        self.pool_root.join("tools")
     }
 
     /// [`Self::collect_missing_files`] 的异步包装：放入 `spawn_blocking` 执行，避免扫描 3,500+ 资源卡死 Tokio 线程。
@@ -136,6 +80,25 @@ impl SharedPool {
     ) -> DmcResult<Vec<DownloadItem>> {
         let candidates =
             self.enumerate_expected_files(version, extra_libraries, asset_index, rule_ctx)?;
+        let Ok(root) = BoundDir::open(&self.pool_root) else {
+            return Ok(candidates);
+        };
+        let verify = |item: &DownloadItem| {
+            let expected_sha1 = match &item.hash {
+                Some(HashSpec::Sha1(hash)) => Some(hash.as_str()),
+                _ => None,
+            };
+            let Ok(relative) = item.dest_path.strip_prefix(&self.pool_root) else {
+                return false;
+            };
+            verify_pool_file(
+                &root,
+                relative,
+                item.expected_size,
+                expected_sha1,
+                verify_hashes,
+            )
+        };
 
         if verify_hashes && candidates.len() >= 16 {
             let worker_count = std::thread::available_parallelism()
@@ -158,18 +121,7 @@ impl SharedPool {
                             if idx >= items_ref.len() {
                                 break;
                             }
-                            let item = &items_ref[idx];
-                            let expected_sha1 = match &item.hash {
-                                Some(HashSpec::Sha1(h)) => Some(h.as_str()),
-                                _ => None,
-                            };
-                            let ok = verify_file_integrity(
-                                &item.dest_path,
-                                item.expected_size,
-                                expected_sha1,
-                                true,
-                            );
-                            local.push((idx, ok));
+                            local.push((idx, verify(&items_ref[idx])));
                         }
                         local
                     }));
@@ -193,18 +145,7 @@ impl SharedPool {
 
         Ok(candidates
             .into_iter()
-            .filter(|item| {
-                let expected_sha1 = match &item.hash {
-                    Some(HashSpec::Sha1(h)) => Some(h.as_str()),
-                    _ => None,
-                };
-                !verify_file_integrity(
-                    &item.dest_path,
-                    item.expected_size,
-                    expected_sha1,
-                    verify_hashes,
-                )
-            })
+            .filter(|item| !verify(item))
             .collect())
     }
 
@@ -215,6 +156,7 @@ impl SharedPool {
         asset_index: Option<&AssetIndexJson>,
         rule_ctx: &RuleContext,
     ) -> DmcResult<Vec<DownloadItem>> {
+        self.validate_version(version)?;
         let mut items = Vec::new();
         let mut seen_dests: BTreeSet<PathBuf> = BTreeSet::new();
         let mut push_unique = |item: DownloadItem| {
@@ -228,7 +170,7 @@ impl SharedPool {
             push_unique(DownloadItem {
                 url: client.url.clone(),
                 asset_kind: AssetKind::ClientJar,
-                dest_path: self.client_jar_path(&version.id),
+                dest_path: self.client_jar_path(&version.id)?,
                 hash: Some(HashSpec::Sha1(client.sha1.clone())),
                 expected_size: Some(client.size),
                 allow_mirrors: true,
@@ -241,13 +183,13 @@ impl SharedPool {
                 Some(downloads) => {
                     if let Some(ref artifact) = downloads.artifact {
                         let rel = match &artifact.path {
-                            Some(p) if !p.is_empty() => p.clone(),
+                            Some(p) => p.clone(),
                             _ => maven_coord_to_rel_path(&lib.name)?,
                         };
                         push_unique(DownloadItem {
                             url: artifact.url.clone(),
                             asset_kind: AssetKind::Library,
-                            dest_path: self.library_path(&rel),
+                            dest_path: self.library_path(&rel)?,
                             hash: Some(HashSpec::Sha1(artifact.sha1.clone())),
                             expected_size: Some(artifact.size),
                             allow_mirrors: true,
@@ -264,7 +206,7 @@ impl SharedPool {
                         push_unique(DownloadItem {
                             url: format!("{base}/{rel}"),
                             asset_kind: AssetKind::Library,
-                            dest_path: self.library_path(&rel),
+                            dest_path: self.library_path(&rel)?,
                             hash: None,
                             expected_size: None,
                             allow_mirrors: true,
@@ -281,7 +223,7 @@ impl SharedPool {
                     push_unique(DownloadItem {
                         url: format!("{base}/{rel}"),
                         asset_kind: AssetKind::Library,
-                        dest_path: self.library_path(&rel),
+                        dest_path: self.library_path(&rel)?,
                         hash: None,
                         expected_size: None,
                         allow_mirrors: true,
@@ -295,13 +237,13 @@ impl SharedPool {
                 rule_ctx.platform.arch,
             ) {
                 let rel = match &native.path {
-                    Some(p) if !p.is_empty() => p.clone(),
+                    Some(p) => p.clone(),
                     _ => maven_coord_to_rel_path(&format!("{}:{classifier}", lib.name))?,
                 };
                 push_unique(DownloadItem {
                     url: native.url.clone(),
                     asset_kind: AssetKind::Library,
-                    dest_path: self.library_path(&rel),
+                    dest_path: self.library_path(&rel)?,
                     hash: Some(HashSpec::Sha1(native.sha1.clone())),
                     expected_size: Some(native.size),
                     allow_mirrors: true,
@@ -311,12 +253,8 @@ impl SharedPool {
 
         // 3. ModLoader extra libraries (Fabric / NeoForge / Forge / Quilt).
         for lib in extra_libraries {
+            let dest = self.loader_library_path(&lib.path)?;
             if let Some(ref url) = lib.url {
-                let dest = if lib.path.is_absolute() {
-                    lib.path.clone()
-                } else {
-                    self.libraries_dir().join(&lib.path)
-                };
                 push_unique(DownloadItem {
                     url: url.clone(),
                     asset_kind: AssetKind::Library,
@@ -333,7 +271,7 @@ impl SharedPool {
             push_unique(DownloadItem {
                 url: idx_ref.url.clone(),
                 asset_kind: AssetKind::Manifest,
-                dest_path: self.asset_index_path(&idx_ref.id),
+                dest_path: self.asset_index_path(&idx_ref.id)?,
                 hash: Some(HashSpec::Sha1(idx_ref.sha1.clone())),
                 expected_size: Some(idx_ref.size),
                 allow_mirrors: true,
@@ -343,12 +281,13 @@ impl SharedPool {
         // 5. Asset objects inside the resolved asset index.
         if let Some(index) = asset_index {
             for obj in index.objects.values() {
-                let prefix = obj.hash.get(0..2).unwrap_or("00");
+                let hash = normalize_asset_hash(&obj.hash)?;
+                let prefix = &hash[..2];
                 push_unique(DownloadItem {
-                    url: format!("{MOJANG_RESOURCES_BASE_URL}/{prefix}/{}", obj.hash),
+                    url: format!("{MOJANG_RESOURCES_BASE_URL}/{prefix}/{hash}"),
                     asset_kind: AssetKind::Asset,
-                    dest_path: self.asset_object_path(&obj.hash),
-                    hash: Some(HashSpec::Sha1(obj.hash.clone())),
+                    dest_path: self.asset_object_path(&hash)?,
+                    hash: Some(HashSpec::Sha1(hash)),
                     expected_size: Some(obj.size),
                     allow_mirrors: true,
                 });
@@ -366,28 +305,58 @@ pub fn verify_file_integrity(
     expected_sha1: Option<&str>,
     verify_hash: bool,
 ) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
+    let Some((parent, filename)) = path.parent().zip(path.file_name()) else {
         return false;
     };
-    if !meta.is_file() {
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    BoundDir::open(parent).is_ok_and(|root| {
+        verify_pool_file(
+            &root,
+            Path::new(filename),
+            expected_size,
+            expected_sha1,
+            verify_hash,
+        )
+    })
+}
+
+/// 在已绑定的公共池根下逐段打开目标，并核验同一个普通文件句柄。
+pub(super) fn verify_pool_file(
+    root: &BoundDir,
+    relative: &Path,
+    expected_size: Option<u64>,
+    expected_sha1: Option<&str>,
+    verify_hash: bool,
+) -> bool {
+    let Ok(Some((file, len))) = root
+        .target(relative, false)
+        .and_then(|target| target.open())
+    else {
+        return false;
+    };
+    matches_integrity(file, len, expected_size, expected_sha1, verify_hash)
+}
+
+fn matches_integrity(
+    mut file: File,
+    len: u64,
+    expected_size: Option<u64>,
+    expected_sha1: Option<&str>,
+    verify_hash: bool,
+) -> bool {
+    use sha1::{Digest, Sha1};
+
+    if expected_size.is_some_and(|size| len != size) {
         return false;
     }
-    if let Some(size) = expected_size {
-        if meta.len() != size {
-            return false;
-        }
-    }
-    if verify_hash {
-        if let Some(sha1_expected) = expected_sha1 {
-            match compute_file_sha1(path) {
-                Ok(actual) => {
-                    if !actual.eq_ignore_ascii_case(sha1_expected) {
-                        return false;
-                    }
-                }
-                Err(_) => return false,
-            }
-        }
+    if let Some(expected) = expected_sha1.filter(|_| verify_hash) {
+        let mut sha = Sha1::new();
+        return std::io::copy(&mut file, &mut sha).is_ok()
+            && hex::encode(sha.finalize()).eq_ignore_ascii_case(expected);
     }
     true
 }

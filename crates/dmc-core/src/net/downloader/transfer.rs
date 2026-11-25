@@ -3,40 +3,50 @@
 //! 负责单个文件在选定镜像源上的具体落盘过程：支持 `Range` 断点续传、全量下载时边写盘边做内存流式哈希、
 //! 25ms 空闲自动刷盘（保证慢连接被热切源时 `.part` 字节已落盘可供下一源续传）以及 `429` 睡眠前主动归还并发信号量。
 
-use std::path::Path;
+use std::io::SeekFrom;
 use std::sync::atomic::Ordering;
 
 use futures_util::StreamExt;
 use reqwest::header::{RANGE, RETRY_AFTER};
 use reqwest::StatusCode;
-use tokio::fs::{self, OpenOptions};
-use tokio::io::{AsyncWriteExt, BufWriter};
+use tokio::fs::File;
+use tokio::io::{AsyncSeekExt, AsyncWriteExt, BufWriter};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{DmcError, ErrorCode};
-use crate::net::client::{redact_url_userinfo, sanitize_reqwest_error};
 use crate::net::downloader::progress::SharedBatchMetrics;
-use crate::net::downloader::verify::{validate_206_content_range, StreamingHasher};
+use crate::net::downloader::verify::{
+    validate_206_content_range, verify_staged_file, StreamingHasher,
+};
 use crate::net::downloader::MultiSourceDownloader;
 use crate::net::mirrors::{ActiveMirrorSnapshot, BmclapiMirror};
+use crate::net::{redact_url_for_diagnostics, sanitize_reqwest_error};
 use crate::types::DownloadItem;
 
+/// 下载检查点路径与完整性校验接口。
 pub use crate::net::downloader::verify::{part_path_for, verify_file_hash};
 
+/// 单个镜像尝试可能达到的传输状态。
 pub(crate) enum AttemptOutcome {
+    /// 文件已完整接收并通过校验。
     Downloaded,
+    /// 本次尝试使用的镜像已关闭。
     MirrorDisabled,
+    /// 调用者已取消下载。
     GlobalCancelled,
+    /// 当前下载批次已停止。
     BatchStopped,
+    /// 镜像或传输过程出错，可以尝试下一个来源。
     UpstreamFailed(DmcError),
 }
 
 impl MultiSourceDownloader {
     #[allow(clippy::too_many_arguments)]
+    /// 从一个镜像续传到已绑定的暂存句柄，并检查最终内容。
     pub(crate) async fn attempt_on_mirror(
         &self,
         item: &DownloadItem,
-        part_path: &Path,
+        staged: &mut File,
         target_url: &str,
         mirror_snap: &ActiveMirrorSnapshot,
         metrics: &SharedBatchMetrics,
@@ -72,12 +82,10 @@ impl MultiSourceDownloader {
                 },
             };
 
-            let resume_offset = fs::metadata(part_path)
-                .await
-                .ok()
-                .filter(|m| m.is_file())
-                .map(|m| m.len())
-                .unwrap_or(0);
+            let resume_offset = match staged.metadata().await {
+                Ok(meta) => meta.len(),
+                Err(err) => return AttemptOutcome::UpstreamFailed(err.into()),
+            };
 
             if resume_offset != *accounted_bytes {
                 if resume_offset > *accounted_bytes {
@@ -113,7 +121,7 @@ impl MultiSourceDownloader {
                 Err(_) => {
                     return AttemptOutcome::UpstreamFailed(DmcError::network(format!(
                         "Mirror HTTP request timed out ({})",
-                        redact_url_userinfo(target_url)
+                        redact_url_for_diagnostics(target_url)
                     )));
                 }
             };
@@ -158,13 +166,12 @@ impl MultiSourceDownloader {
                 && !retried_after_416
             {
                 retried_after_416 = true;
-                if let Ok(true) = self
-                    .verify_part_and_commit(item, part_path, resume_offset, None)
-                    .await
-                {
+                if let Ok(true) = verify_staged_file(item, staged, resume_offset, None).await {
                     return AttemptOutcome::Downloaded;
                 }
-                let _ = fs::remove_file(part_path).await;
+                if let Err(err) = staged.set_len(0).await {
+                    return AttemptOutcome::UpstreamFailed(err.into());
+                }
                 metrics.sub_completed_bytes(*accounted_bytes);
                 *accounted_bytes = 0;
                 continue;
@@ -175,7 +182,7 @@ impl MultiSourceDownloader {
                     "Mirror {} returned HTTP {} for {}",
                     mirror_snap.mirror.id(),
                     status.as_u16(),
-                    redact_url_userinfo(target_url)
+                    redact_url_for_diagnostics(target_url)
                 )));
             }
 
@@ -187,7 +194,7 @@ impl MultiSourceDownloader {
                     return AttemptOutcome::UpstreamFailed(DmcError::network(format!(
                         "Mirror {} returned invalid HTTP 206 Content-Range ({reason}) for {}",
                         mirror_snap.mirror.id(),
-                        redact_url_userinfo(target_url)
+                        redact_url_for_diagnostics(target_url)
                     )));
                 }
             }
@@ -206,26 +213,16 @@ impl MultiSourceDownloader {
                 }
             }
 
-            let file_res = if is_append {
-                OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(part_path)
-                    .await
-            } else {
-                OpenOptions::new()
-                    .create(true)
-                    .write(true)
-                    .truncate(true)
-                    .open(part_path)
-                    .await
-            };
-
-            let raw_file = match file_res {
-                Ok(f) => f,
-                Err(err) => return AttemptOutcome::UpstreamFailed(DmcError::from(err)),
-            };
-            let mut writer = BufWriter::with_capacity(64 * 1024, raw_file);
+            if !is_append {
+                if let Err(err) = staged.set_len(0).await {
+                    return AttemptOutcome::UpstreamFailed(err.into());
+                }
+            }
+            let write_offset = if is_append { resume_offset } else { 0 };
+            if let Err(err) = staged.seek(SeekFrom::Start(write_offset)).await {
+                return AttemptOutcome::UpstreamFailed(err.into());
+            }
+            let mut writer = BufWriter::with_capacity(64 * 1024, &mut *staged);
             let mut streaming_hasher = if !is_append {
                 item.hash.as_ref().map(StreamingHasher::from_spec)
             } else {
@@ -333,13 +330,12 @@ impl MultiSourceDownloader {
             };
             let computed_hex = streaming_hasher.map(StreamingHasher::finalize_hex);
 
-            match self
-                .verify_part_and_commit(item, part_path, final_len, computed_hex.as_deref())
-                .await
-            {
+            match verify_staged_file(item, staged, final_len, computed_hex.as_deref()).await {
                 Ok(true) => return AttemptOutcome::Downloaded,
                 Ok(false) => {
-                    let _ = fs::remove_file(part_path).await;
+                    if let Err(err) = staged.set_len(0).await {
+                        return AttemptOutcome::UpstreamFailed(err.into());
+                    }
                     metrics.sub_completed_bytes(*accounted_bytes);
                     *accounted_bytes = 0;
                     return AttemptOutcome::UpstreamFailed(DmcError::hash_mismatch(format!(

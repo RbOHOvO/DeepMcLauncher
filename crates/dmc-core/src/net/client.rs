@@ -16,11 +16,14 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::{DmcError, DmcResult};
 use crate::net::doh::{proxy_bypass_host, DohResolverState};
-use crate::net::proxy::build_reqwest_proxy;
+use crate::net::proxy::{build_reqwest_proxy, redact_url_for_diagnostics};
 use crate::types::{NetworkSettings, ProxyKind};
 
+/// DNS-over-HTTPS 配置与默认端点。
 pub use crate::net::doh::{DohConfig, DEFAULT_DOH_JSON_ENDPOINT};
+/// 客户端共享的带宽限制器。
 pub use crate::net::limiter::BandwidthLimiter;
+/// 代理配置及网络诊断脱敏接口。
 pub use crate::net::proxy::{
     normalize_polite_user_agent, redact_url_userinfo, sanitize_reqwest_error, ProxyCredentials,
     DEFAULT_USER_AGENT_PREFIX,
@@ -361,7 +364,7 @@ impl NetClient {
         if !resp.status().is_success() {
             return Err(DmcError::network(format!(
                 "HTTP GET ({}) returned status {}",
-                redact_url_userinfo(url),
+                redact_url_for_diagnostics(url),
                 resp.status().as_u16()
             )));
         }

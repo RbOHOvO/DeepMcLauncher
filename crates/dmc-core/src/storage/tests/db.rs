@@ -151,8 +151,8 @@ fn reconciliation_distinguishes_live_reused_and_unverifiable_identities() -> Dmc
         db.mark_run_running(id, pid, 100_000_000_000)?;
     }
     db.reconcile_observations(db.list_non_exited_runs()?, |pid| match pid {
-        11 => ProcessIdentity::Started(100),
-        12 => ProcessIdentity::Started(105),
+        11 => ProcessIdentity::Started(100_000_000_000),
+        12 => ProcessIdentity::Started(105_000_000_000),
         13 => ProcessIdentity::Unknown,
         _ => unreachable!(),
     })?;
@@ -235,4 +235,66 @@ fn unverified_starting_pid_stays_busy_until_exited_and_get_run_queries_by_id() -
     assert_eq!(finished.state, RunState::Exited);
     assert!(db.get_run("missing_run")?.is_none());
     Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn detached_stop_rejects_subsecond_mismatch_without_signaling() {
+    use crate::mc::launcher::process_identity::query_proc_start_time_ns;
+    use std::process::Command;
+    use std::time::Duration;
+
+    let temp = tempfile::tempdir().unwrap();
+    let db = AppDb::open(temp.path().join("app.db")).unwrap();
+    let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+    let start = query_proc_start_time_ns(child.id()).unwrap();
+    let near = if start % 1_000_000_000 == 999_000_000 {
+        start - 1_000_000
+    } else {
+        start + 1_000_000
+    };
+    db.insert_run_starting("wrong-time", "inst", None).unwrap();
+    db.mark_run_running("wrong-time", child.id(), near).unwrap();
+    let result = db.stop_detached_run("wrong-time", Duration::ZERO);
+    let alive = child.try_wait().unwrap().is_none();
+    if alive {
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+    assert!(result.is_err());
+    assert!(alive, "subsecond mismatch signaled the wrong process");
+}
+
+#[cfg(unix)]
+#[test]
+fn detached_stop_signals_exact_native_process_identity() {
+    use crate::mc::launcher::process_identity::query_proc_start_time_ns;
+    use std::process::Command;
+    use std::time::Duration;
+
+    let temp = tempfile::tempdir().unwrap();
+    let db = AppDb::open(temp.path().join("app.db")).unwrap();
+    let (mut child, start) = loop {
+        let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let start = query_proc_start_time_ns(child.id()).unwrap();
+        if start % 1_000_000_000 != 0 {
+            break (child, start);
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    db.insert_run_starting("detached-stop", "inst", None)
+        .unwrap();
+    db.mark_run_running("detached-stop", child.id(), start)
+        .unwrap();
+    let result = db.stop_detached_run("detached-stop", Duration::from_secs(1));
+    if result.is_err() {
+        let _ = child.kill();
+    }
+    child.wait().unwrap();
+    result.unwrap();
+    let run = db.get_run("detached-stop").unwrap().unwrap();
+    assert_eq!(run.state, RunState::Exited);
+    assert!(run.stopped_by_user);
 }

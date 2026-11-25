@@ -2,96 +2,27 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+
+#[path = "apply_files.rs"]
+mod files;
 use std::sync::Arc;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use self::files::{check_post_merge_budget, prepare_files, require_sha};
 use crate::storage::{
-    clear_pending_op, clone_io, compute_toml_fingerprint, write_pending_op, AppDb,
-    InstanceLockManager, PendingOpItem, PendingOpJournal, SnapshotManager, TrashStore,
+    clone_io, compute_toml_fingerprint, AppDb, InstanceLockManager, PendingOpItem,
+    PendingOpJournal, SnapshotManager, TrashStore,
 };
-use crate::{DmcError, DmcResult, ErrorCode, InstanceConfig};
+use crate::{DmcError, DmcResult, ErrorCode};
 
 use super::{
-    blocking, checked_root, copy, destroy, full_status, load_state, require_idle,
-    validate_clone_id, CloneState, INSTANCE,
+    blocking, checked_root, copy, destroy, load_state, require_idle, validate_clone_id,
+    CloneDiffEntry, CloneDiffKind, CloneDiffReport, CloneVerificationStatus, INSTANCE,
 };
 
-/// 副本相对创建基线的文件变化。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum CloneDiffKind {
-    /// 新增文件。
-    Added,
-    /// 替换原有文件。
-    Modified,
-    /// 移除原有文件。
-    Deleted,
-}
-
-/// 一项可选的玩家文件变更及三个版本的指纹。
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct CloneDiffEntry {
-    /// 文件在实例中的相对路径。
-    pub rel_path: String,
-    /// 相对副本基线的变更种类。
-    pub kind: CloneDiffKind,
-    /// 创建副本时的正式文件指纹。
-    pub base_sha256: Option<String>,
-    /// 副本当前文件指纹。
-    pub clone_sha256: Option<String>,
-    /// 正式实例当前文件指纹。
-    pub current_formal_sha256: Option<String>,
-    /// 正式与副本分别改成了不同内容。
-    pub conflicts_with_formal: bool,
-}
-
-/// 所选变更适用的试跑验证状态。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum CloneVerificationStatus {
-    /// 全量变更与已验证副本一致。
-    VerifiedFull,
-    /// 当前只选择了一部分变更。
-    UnverifiedPartialSelection,
-    /// 当前副本文件没有匹配的试跑验证。
-    NotTrialVerified,
-}
-
-/// 用于展示与应用的副本变化报告。
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct CloneDiffReport {
-    /// 副本标识。
-    pub clone_id: String,
-    /// 源正式实例标识。
-    pub source_instance_id: String,
-    /// 创建副本时的修订号。
-    pub base_mutation_rev: u64,
-    /// 正式实例当前修订号。
-    pub current_formal_rev: u64,
-    /// 任意变更是否存在三方冲突。
-    pub has_conflicts: bool,
-    /// 当前完整副本是否经过试跑验证。
-    pub trial_verified: bool,
-    /// 全量变更的试跑验证状态。
-    pub verification_status: CloneVerificationStatus,
-    /// 对应状态的中文警示。
-    pub warning_zh: Option<String>,
-    /// 按相对路径排序的玩家文件变更。
-    pub entries: Vec<CloneDiffEntry>,
-}
-
-/// 勾选项对应的应用范围和验证结果。
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct SelectionEvaluation {
-    /// 实际勾选的差异路径。
-    pub selected_paths: Vec<String>,
-    /// 勾选状态的试跑验证等级。
-    pub verification_status: CloneVerificationStatus,
-    /// 界面可作为黄色警示展示的文案。
-    pub warning_zh: Option<String>,
-}
+use super::diff::{build_diff, evaluate_partial_selection};
 
 /// 应用整份副本或指定勾选范围。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -105,6 +36,39 @@ pub struct CloneApplyRequest {
     /// 已确认覆盖正式实例的冲突文件。
     #[serde(default)]
     pub force_overwrite_conflicts: bool,
+    /// 审批时逐项确认的差异内容，缺省时兼容原有调用方。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_entries: Option<BTreeMap<String, ExpectedCloneApplyEntry>>,
+    /// 审批时全量差异的试跑验证状态。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_trial_verified: Option<bool>,
+    /// 审批时确认的正式实例标识。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_source_instance_id: Option<String>,
+    /// 审批时展示的完整差异路径，包括未勾选的文件。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_all_diff_paths: Option<BTreeSet<String>>,
+}
+
+/// 一项已审批差异的类型与两侧文件指纹。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ExpectedCloneApplyEntry {
+    /// 副本文件的 SHA-256，缺失时为空。
+    pub clone_sha256: Option<String>,
+    /// 正式文件的 SHA-256，缺失时为空。
+    pub formal_sha256: Option<String>,
+    /// 相对副本基线的变更种类。
+    pub change_kind: CloneDiffKind,
+}
+
+impl From<&CloneDiffEntry> for ExpectedCloneApplyEntry {
+    fn from(entry: &CloneDiffEntry) -> Self {
+        Self {
+            clone_sha256: entry.clone_sha256.clone(),
+            formal_sha256: entry.current_formal_sha256.clone(),
+            change_kind: entry.kind,
+        }
+    }
 }
 
 /// 正式实例应用成功后的撤回锚点和变更结果。
@@ -126,108 +90,6 @@ pub struct CloneApplyOutcome {
     pub warning_zh: Option<String>,
 }
 
-/// 对比已存在副本与基线及当前正式实例的白名单文件。
-pub fn diff_clone(data_root: &Path, clone_id: &str) -> DmcResult<CloneDiffReport> {
-    let (root, state) = load_state(data_root, clone_id)?;
-    let formal = checked_root(data_root, "instances", &state.meta.source_instance_id)?;
-    let config = clone_io::read_config(&formal)?;
-    build_diff(&root, &state, &formal, &config)
-}
-
-/// 计算勾选范围。只要少选一项就降低验证等级。
-pub fn evaluate_partial_selection(
-    diff: &CloneDiffReport,
-    selected_paths: Option<&[String]>,
-) -> SelectionEvaluation {
-    let selected = selected_paths.map(|paths| paths.iter().collect::<BTreeSet<_>>());
-    let paths: Vec<_> = diff
-        .entries
-        .iter()
-        .filter(|entry| {
-            selected
-                .as_ref()
-                .is_none_or(|set| set.contains(&entry.rel_path))
-        })
-        .map(|entry| entry.rel_path.clone())
-        .collect();
-    let (verification_status, warning_zh) = if paths.len() != diff.entries.len() {
-        (
-            CloneVerificationStatus::UnverifiedPartialSelection,
-            Some("当前部分选择未经试启动验证".into()),
-        )
-    } else {
-        full_status(diff.trial_verified)
-    };
-    SelectionEvaluation {
-        selected_paths: paths,
-        verification_status,
-        warning_zh,
-    }
-}
-
-fn build_diff(
-    clone: &Path,
-    state: &CloneState,
-    formal: &Path,
-    config: &[u8],
-) -> DmcResult<CloneDiffReport> {
-    let meta = &state.meta;
-    let current = copy::fingerprints(clone, true)?;
-    let formal_hashes = copy::fingerprints(formal, false)?;
-    let trial_verified =
-        meta.trial_verified && state.verified_fingerprints.as_ref() == Some(&current);
-    let (verification_status, warning_zh) = full_status(trial_verified);
-    let base = &meta.baseline_fingerprints;
-    let paths: BTreeSet<_> = base
-        .keys()
-        .chain(current.keys())
-        .filter(|p| *p != INSTANCE)
-        .collect();
-    let entries: Vec<_> = paths
-        .into_iter()
-        .filter_map(|rel| {
-            let old = base.get(rel);
-            let new = current.get(rel);
-            if old == new {
-                return None;
-            }
-            let formal = formal_hashes.get(rel);
-            Some(CloneDiffEntry {
-                rel_path: rel.clone(),
-                kind: match (old, new) {
-                    (None, _) => CloneDiffKind::Added,
-                    (_, None) => CloneDiffKind::Deleted,
-                    _ => CloneDiffKind::Modified,
-                },
-                base_sha256: old.cloned(),
-                clone_sha256: new.cloned(),
-                current_formal_sha256: formal.cloned(),
-                conflicts_with_formal: formal != old && formal != new,
-            })
-        })
-        .collect();
-    let text = std::str::from_utf8(config)
-        .map_err(|_| DmcError::invalid_params("版本配置必须为 UTF-8。"))?;
-    let config: InstanceConfig = toml::from_str(text)?;
-    config.validate()?;
-    if config.id != meta.source_instance_id {
-        return Err(DmcError::sandbox_violation(
-            "正式实例配置与副本来源不匹配。",
-        ));
-    }
-    Ok(CloneDiffReport {
-        clone_id: meta.clone_id.clone(),
-        source_instance_id: meta.source_instance_id.clone(),
-        base_mutation_rev: meta.base_mutation_rev,
-        current_formal_rev: config.mutation_rev,
-        has_conflicts: entries.iter().any(|entry| entry.conflicts_with_formal),
-        trial_verified,
-        verification_status,
-        warning_zh,
-        entries,
-    })
-}
-
 /// 在副本和正式实例写锁内提交，并在成功后销毁副本。
 pub async fn apply_clone(
     data_root: &Path,
@@ -240,17 +102,31 @@ pub async fn apply_clone(
     let clone_guard = InstanceLockManager
         .acquire_for_clone(&req.clone_id, &db)
         .await?;
-    let (clone, state) = load_state(data_root, &req.clone_id)?;
-    let id = &state.meta.source_instance_id;
-    let instance_guard = InstanceLockManager.acquire_for_write(id, &db).await?;
-    let formal = checked_root(data_root, "instances", id)?;
+    let (_, state) = load_state(data_root, &req.clone_id)?;
+    let id = state.meta.source_instance_id;
+    let instance_guard = InstanceLockManager.acquire_for_write(&id, &db).await?;
+    let data_root = data_root.to_owned();
     blocking(move || {
         let (_clone_guard, _instance_guard) = (clone_guard, instance_guard);
+        let (clone, state) = load_state(&data_root, &req.clone_id)?;
+        if state.meta.source_instance_id != id
+            || req
+                .expected_source_instance_id
+                .as_deref()
+                .is_some_and(|expected| expected != id)
+        {
+            return Err(DmcError::conflict("副本来源已变更。"));
+        }
+        let formal = checked_root(&data_root, "instances", &id)?;
         require_idle(&formal)?;
-        let config = clone_io::read_config(&formal)?;
+        let bound = crate::content::bind_mutation_root(&formal)?;
+        let config = bound
+            .target(Path::new(INSTANCE), false)?
+            .read_bounded(4 * 1024 * 1024)?;
         let diff = build_diff(&clone, &state, &formal, &config)?;
         let selection = evaluate_partial_selection(&diff, req.selected_paths.as_deref());
         let selected: BTreeSet<_> = selection.selected_paths.iter().collect();
+        check_approval(&req, &diff, &selected)?;
         if req
             .selected_paths
             .as_ref()
@@ -274,13 +150,6 @@ pub async fn apply_clone(
                 "所选变更中存在与正式实例冲突的文件。",
             ));
         }
-        copy::check_config_budget(
-            &clone,
-            changes
-                .iter()
-                .filter(|e| e.clone_sha256.is_some())
-                .map(|e| e.rel_path.as_str()),
-        )?;
         let before_rev = diff.current_formal_rev;
         let after_rev = before_rev
             .checked_add(1)
@@ -295,6 +164,9 @@ pub async fn apply_clone(
             toml::Value::Integer(after_rev as i64),
         );
         let next_config = toml::to_string_pretty(&table)?.into_bytes();
+        check_post_merge_budget(&formal, &changes, next_config.len() as u64, |rel| {
+            crate::storage::snapshot_budget::config_size(&clone, rel)
+        })?;
         let snapshot =
             snapshots.create_snapshot(&formal, before_rev, "apply_clone", &BTreeMap::new())?;
         let config_sha = compute_toml_fingerprint(&config);
@@ -353,26 +225,27 @@ pub async fn apply_clone(
                 created_at: snapshot.created_at,
                 items,
             };
+            let mut staged = prepare_files(&bound, &clone, &journal, &next_config)?;
+            check_post_merge_budget(&formal, &changes, next_config.len() as u64, |rel| {
+                staged[rel].size()
+            })?;
+            if req.expected_all_diff_paths.is_some() {
+                let refreshed = build_diff(&clone, &state, &formal, &config)?;
+                check_full_diff_scope(&req, &refreshed)?;
+            }
+            let pending = bound.target(Path::new(".dmc/pending_op.json"), false)?;
             for item in &journal.items {
                 require_sha(&formal, &item.rel_path, &item.old_sha256)?;
             }
-            write_pending_op(&formal, &journal)?;
+            bound.verify()?;
+            pending.write_pending(&journal)?;
             for item in &journal.items {
-                let rel = &item.rel_path;
-                require_sha(&formal, rel, &item.old_sha256)?;
-                match item.expected_new_sha256.as_deref() {
-                    Some(_) if rel == INSTANCE => {
-                        clone_io::replace_meta(&formal, INSTANCE, &next_config)?
-                    }
-                    Some(sha) => {
-                        let (mut source, _) = clone_io::open(&clone, rel)?
-                            .ok_or_else(|| DmcError::instance_busy("应用时副本文件已变更。"))?;
-                        clone_io::replace_file(&formal, rel, &mut source, sha)?;
-                    }
-                    None => clone_io::unlink(&formal, rel)?,
-                }
+                staged
+                    .get_mut(&item.rel_path)
+                    .expect("prepared journal target")
+                    .commit(&item.old_sha256)?;
             }
-            clear_pending_op(&formal)
+            pending.unlink()
         })?;
         destroy(&clone)
             .map_err(|err| err.with_hint("正式实例已提交并保留前置快照，副本清理失败。"))?;
@@ -392,9 +265,47 @@ pub async fn apply_clone(
     .await
 }
 
-fn require_sha(root: &Path, rel: &str, expected: &Option<String>) -> DmcResult<()> {
-    if clone_io::sha(root, rel)? != *expected {
-        return Err(DmcError::instance_busy("文件在应用副本期间已变更。"));
+fn check_approval(
+    req: &CloneApplyRequest,
+    diff: &CloneDiffReport,
+    selected: &BTreeSet<&String>,
+) -> DmcResult<()> {
+    check_full_diff_scope(req, diff)?;
+    if req
+        .expected_trial_verified
+        .is_some_and(|expected| expected != diff.trial_verified)
+    {
+        return Err(DmcError::conflict("副本试跑验证状态在审批后已变更。"));
+    }
+    if let Some(expected) = &req.expected_entries {
+        let approved = req.selected_paths.as_ref().map_or(expected.len(), Vec::len);
+        let actual = diff
+            .entries
+            .iter()
+            .filter(|entry| selected.contains(&entry.rel_path));
+        if selected.len() != approved
+            || actual.into_iter().any(|entry| {
+                expected.get(&entry.rel_path) != Some(&ExpectedCloneApplyEntry::from(entry))
+            })
+        {
+            return Err(DmcError::conflict(
+                "所选差异的文件内容或类型在审批后已变更。",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_full_diff_scope(req: &CloneApplyRequest, diff: &CloneDiffReport) -> DmcResult<()> {
+    if let Some(approved) = &req.expected_all_diff_paths {
+        let actual: BTreeSet<_> = diff
+            .entries
+            .iter()
+            .map(|entry| entry.rel_path.clone())
+            .collect();
+        if *approved != actual {
+            return Err(DmcError::conflict("副本差异路径在审批后已变更。"));
+        }
     }
     Ok(())
 }

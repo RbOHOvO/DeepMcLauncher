@@ -64,6 +64,7 @@ impl OfflineAuthProvider {
                 kind: AccountKind::Offline,
                 username,
                 uuid: uuid.simple().to_string(),
+                ms_client_id: None,
                 yggdrasil_api_url: None,
                 cred_key: None,
                 skin_url,

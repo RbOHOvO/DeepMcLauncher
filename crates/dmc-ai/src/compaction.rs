@@ -157,6 +157,7 @@ pub fn build_compaction_plan(
 }
 
 // 检查点位于尾部，保留区间可跨过检查点本身。
+/// 从最近的压缩检查点确定提示回放范围。
 pub(crate) fn replay_start(
     events: &[DiaryEvent],
 ) -> DmcResult<(usize, Option<&WorkingMemoryCard>)> {

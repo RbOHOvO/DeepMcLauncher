@@ -241,16 +241,14 @@ async fn counterexample_3_partial_commit_then_cancel_preserves_ok_and_closes_pen
         .workspace_write_clone(INSTANCE, &clone.clone_id, "config/extra.toml", "extra = 1")
         .await
         .unwrap();
-    let db = f.core.db().unwrap();
-    db.insert_run_starting("verified_trial", INSTANCE, Some(&clone.clone_id))
-        .unwrap();
-    db.record_run_starting_pid("verified_trial", std::process::id())
-        .unwrap();
-    db.mark_run_exited("verified_trial").unwrap();
-    f.core
-        .mark_clone_trial_verified(&clone.clone_id, "verified_trial")
-        .await
-        .unwrap();
+    common::verify_trial(
+        &f,
+        INSTANCE,
+        &clone.clone_id,
+        "verified_trial",
+        &["config/settings.toml", "config/extra.toml"],
+    )
+    .await;
     let reached = Arc::new(Notify::new());
     let sched = scheduler(&f.core).with_feedback_channel(Arc::new(WaitForFeedback {
         root: root.clone(),
@@ -358,7 +356,7 @@ async fn counterexample_4_active_and_starting_runs_block_ai_writes_and_undo() {
         .unwrap();
     drop(s);
     drop(sched);
-    let Fixture { temp, core } = f;
+    let Fixture { _temp: temp, core } = f;
     drop(core);
     let core = Arc::new(AppCore::open(Fixture::paths(&temp)).unwrap());
     let offline = dmc_core::commands::CommandDispatcher::new(
@@ -581,4 +579,213 @@ async fn clone_launch_l3_approval_exposes_redacted_custom_java_and_jvm_args() {
         .target_summary
         .contains("-javaagent:/opt/agent.jar=<REDACTED:secret>"));
     assert!(!l3_req.target_summary.contains("tok_jvm_secret_777"));
+}
+
+struct EditCloneAfterApproval {
+    core: Arc<AppCore>,
+    clone: String,
+    file: PathBuf,
+}
+
+#[async_trait]
+impl FeedbackChannel for EditCloneAfterApproval {
+    async fn request_feedback(
+        &self,
+        req: FeedbackRequest,
+        _cancel: CancellationToken,
+    ) -> DmcResult<FeedbackReply> {
+        let AiCard::CloneDiff(card) = req.card else {
+            panic!("应请求确认副本差异卡");
+        };
+        assert_eq!(card.selection.selected_paths, [SETTINGS]);
+        // The card already contains the approved hash. The change occurs while
+        // holding the same clone lock that the eventual apply must acquire.
+        let _guard = self
+            .core
+            .instance_locks()
+            .acquire_for_clone(&self.clone, self.core.db()?)
+            .await?;
+        fs::write(&self.file, "changed after approval")?;
+        Ok(FeedbackReply::new(FeedbackDecision::Approved))
+    }
+}
+
+#[tokio::test]
+async fn clone_diff_approval_is_invalidated_if_a_selected_file_drifts() {
+    assert_drift_after_full_selection(SETTINGS).await;
+}
+
+#[tokio::test]
+async fn adding_an_unapproved_path_invalidates_full_clone_diff_and_preserves_clone() {
+    assert_drift_after_full_selection("config/extra.toml").await;
+}
+
+async fn assert_drift_after_full_selection(edited: &str) {
+    let f = Fixture::new();
+    let root = f.instance(INSTANCE).await;
+    let clone = f.core.create_instance_clone(INSTANCE).await.unwrap();
+    let paths = f.core.paths().unwrap();
+    let clone_root = paths.data_root.join("clones").join(&clone.clone_id);
+    fs::write(clone_root.join(SETTINGS), "approved content").unwrap();
+    let scheduler = scheduler(&f.core).with_feedback_channel(Arc::new(EditCloneAfterApproval {
+        core: Arc::clone(&f.core),
+        clone: clone.clone_id.clone(),
+        file: clone_root.join(edited),
+    }));
+    let mut diary = session(&f.core, "diff_cas");
+    let mut tracker = TurnUndoTracker::new("turn");
+    let calls = [call(
+        0,
+        "instance.apply_clone",
+        json!({"clone_id": clone.clone_id}),
+    )];
+    let out = batch(
+        &scheduler,
+        &mut diary,
+        "diff_cas",
+        "turn",
+        &calls,
+        &mut tracker,
+        CancellationToken::new(),
+    )
+    .await;
+    let payload = tool(&out.results[0]).3;
+    assert_eq!(payload["error"]["code"], "CONFLICT");
+    assert!(payload["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("重新确认"));
+    assert_eq!(read(&root, SETTINGS), "value = 0");
+    assert_eq!(f.core.load_instance(INSTANCE).unwrap().mutation_rev, 0);
+    assert_eq!(read(&clone_root, edited), "changed after approval");
+    assert!(!root.join("config/extra.toml").exists());
+}
+
+struct EditLaunchConfigAfterApproval(PathBuf);
+
+#[async_trait]
+impl dmc_core::L3ApprovalHandler for EditLaunchConfigAfterApproval {
+    async fn request_approval(
+        &self,
+        request: dmc_core::L3ApprovalRequest,
+    ) -> DmcResult<dmc_core::L3Decision> {
+        assert!(request.target_summary.contains("stub-java"));
+        let config = fs::read_to_string(&self.0)?.replace("stub-java", "different-java");
+        fs::write(&self.0, config)?;
+        Ok(dmc_core::L3Decision::Approved)
+    }
+}
+
+fn configure_clone_for_local_launch(core: &AppCore, clone: &str, vanilla: bool) -> PathBuf {
+    let paths = core.paths().unwrap();
+    let config_path = paths
+        .data_root
+        .join("clones")
+        .join(clone)
+        .join("instance.toml");
+    let mut config = fs::read_to_string(&config_path)
+        .unwrap()
+        .replace("java_mode = \"auto\"", "java_mode = \"custom\"")
+        .replace("java_path = \"\"", "java_path = \"stub-java\"");
+    if vanilla {
+        config = config.replace("loader = \"fabric\"", "loader = \"vanilla\"");
+    }
+    fs::write(&config_path, config).unwrap();
+    let pool = dmc_core::mc::SharedPool::from_data_root(&paths.data_root);
+    let meta = pool.version_json_path("1.21.1").unwrap();
+    let jar = pool.client_jar_path("1.21.1").unwrap();
+    fs::create_dir_all(meta.parent().unwrap()).unwrap();
+    fs::create_dir_all(jar.parent().unwrap()).unwrap();
+    fs::write(meta, br#"{"id":"1.21.1","mainClass":"Main"}"#).unwrap();
+    fs::write(jar, b"placeholder client").unwrap();
+    config_path
+}
+
+#[tokio::test]
+async fn clone_launch_rejects_a_config_changed_after_l3_capture() {
+    let f = Fixture::new();
+    f.instance(INSTANCE).await;
+    let clone = f.core.create_instance_clone(INSTANCE).await.unwrap();
+    let config_path = configure_clone_for_local_launch(&f.core, &clone.clone_id, true);
+    let scheduler = scheduler(&f.core)
+        .with_l3_approval_handler(Arc::new(EditLaunchConfigAfterApproval(config_path)));
+    let mut diary = session(&f.core, "clone_launch_cas");
+    let mut tracker = TurnUndoTracker::new("turn");
+    let calls = [call(0, "mc.launch", json!({"clone_id": clone.clone_id}))];
+    let out = batch(
+        &scheduler,
+        &mut diary,
+        "clone_launch_cas",
+        "turn",
+        &calls,
+        &mut tracker,
+        CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(
+        tool(&out.results[0]).3["error"]["code"],
+        "CLONE_BASE_CONFLICT"
+    );
+    assert!(f
+        .core
+        .db()
+        .unwrap()
+        .list_active_for_instance(INSTANCE)
+        .unwrap()
+        .is_empty());
+}
+
+struct ApproveLaunch;
+
+#[async_trait]
+impl dmc_core::L3ApprovalHandler for ApproveLaunch {
+    async fn request_approval(
+        &self,
+        _: dmc_core::L3ApprovalRequest,
+    ) -> DmcResult<dmc_core::L3Decision> {
+        Ok(dmc_core::L3Decision::Approved)
+    }
+}
+
+#[tokio::test]
+async fn clone_loader_preparation_pauses_with_both_mirrors_disabled() {
+    assert_clone_launch_pauses_for_mirrors(false).await;
+}
+
+#[tokio::test]
+async fn quilt_clone_launch_skips_bmclapi_when_official_source_is_disabled() {
+    assert_clone_launch_pauses_for_mirrors(true).await;
+}
+
+async fn assert_clone_launch_pauses_for_mirrors(quilt_with_bmclapi: bool) {
+    let f = Fixture::new();
+    f.instance(INSTANCE).await;
+    let clone = f.core.create_instance_clone(INSTANCE).await.unwrap();
+    let config_path = configure_clone_for_local_launch(&f.core, &clone.clone_id, false);
+    if quilt_with_bmclapi {
+        let config = fs::read_to_string(&config_path)
+            .unwrap()
+            .replace("loader = \"fabric\"", "loader = \"quilt\"");
+        fs::write(&config_path, config).unwrap();
+    }
+    f.core
+        .set_mirror_enabled("bmclapi", quilt_with_bmclapi)
+        .await
+        .unwrap();
+    f.core.set_mirror_enabled("mojang", false).await.unwrap();
+    let scheduler = scheduler(&f.core).with_l3_approval_handler(Arc::new(ApproveLaunch));
+    let mut diary = session(&f.core, "clone_no_mirror");
+    let mut tracker = TurnUndoTracker::new("turn");
+    let calls = [call(0, "mc.launch", json!({"clone_id": clone.clone_id}))];
+    let out = batch(
+        &scheduler,
+        &mut diary,
+        "clone_no_mirror",
+        "turn",
+        &calls,
+        &mut tracker,
+        CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(tool(&out.results[0]).3["error"]["code"], "PAUSED_NO_MIRROR");
 }

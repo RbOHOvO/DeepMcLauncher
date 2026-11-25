@@ -9,6 +9,7 @@ mod unix;
 #[cfg(windows)]
 mod windows;
 
+/// 指定一次原子保管库更新中的操作。
 pub use batch::VaultOp;
 
 #[cfg(unix)]
@@ -37,8 +38,10 @@ use crate::error::{DmcError, DmcResult, ErrorCode};
 use crate::types::RedactedSecret;
 
 #[cfg(unix)]
+/// 平台保管库密钥文件名。
 pub(super) const KEY_FILE: &str = "credentials.key";
 #[cfg(windows)]
+/// 平台保管库密钥文件名。
 pub(super) const KEY_FILE: &str = "credentials.key.dpapi";
 const DATA_FILE: &str = "credentials.enc";
 const HEADER_LEN: usize = 45;
@@ -47,14 +50,22 @@ const HKDF_INFO: &[u8] = b"deepminecraft.credentials.v1";
 
 #[derive(Serialize, Deserialize, ZeroizeOnDrop)]
 #[serde(transparent)]
-pub(super) struct StoredValue(pub(super) String);
+/// 加密载荷中可在析构时清零的字符串。
+pub(super) struct StoredValue(
+    /// 条目明文。
+    pub(super) String,
+);
+/// 保管库键值表。
 pub(super) type Entries = BTreeMap<String, StoredValue>;
+/// 析构时清零的主密钥。
 pub(super) type MasterKey = Zeroizing<[u8; 32]>;
 
 /// 负责 `<AppDir>/credentials.enc` 排他加锁、实时加解密与 `Redactor` 联动登记的凭据保险箱句柄。
 #[derive(Clone)]
 pub struct CredentialVault {
+    /// 保管库的规范目录。
     pub(super) dir: PathBuf,
+    /// 应用共用的脱敏器。
     pub(super) redactor: Arc<Redactor>,
 }
 
@@ -94,11 +105,11 @@ impl CredentialVault {
         };
         if has_data {
             let entries = vault.load_entries(&key)?;
-            let batch: Vec<(&str, &str)> = entries
-                .values()
-                .map(|value| ("secret", value.0.as_str()))
-                .collect();
-            vault.redactor.register_batch(&batch);
+            vault.register_values(
+                entries
+                    .iter()
+                    .map(|(id, value)| (id.as_str(), "secret", value.0.as_str())),
+            );
         } else {
             vault.save(&key, &Entries::new())?;
         }
@@ -113,7 +124,7 @@ impl CredentialVault {
             .get(id)
             .map(|value| RedactedSecret::new(value.0.clone()));
         if let Some(secret) = &found {
-            self.redactor.register("secret", secret.expose_secret());
+            self.register_values([(id, "secret", secret.expose_secret())]);
         }
         Ok(found)
     }
@@ -128,6 +139,29 @@ impl CredentialVault {
         Ok(self.update_batch(&[VaultOp::remove(id)])? > 0)
     }
 
+    /// 批量登记原始值和旧版 JSON 封装中的敏感字段。
+    fn register_values<'a>(&self, values: impl IntoIterator<Item = (&'a str, &'a str, &'a str)>) {
+        use serde_json::Value;
+        let mut batch = Vec::new();
+        let mut nested = Vec::new();
+        for (id, kind, raw) in values {
+            if id.ends_with(":origin") {
+                continue;
+            }
+            batch.push((kind, raw));
+            if let Ok(mut fields) = serde_json::from_str::<serde_json::Map<String, Value>>(raw) {
+                for field in ["api_key", "access_token", "refresh_token", "secret"] {
+                    if let Some(Value::String(value)) = fields.remove(field) {
+                        nested.push((kind, Zeroizing::new(value)));
+                    }
+                }
+            }
+        }
+        batch.extend(nested.iter().map(|(kind, value)| (*kind, value.as_str())));
+        self.redactor.register_batch(&batch);
+    }
+
+    /// 获取保管库排他文件锁。
     pub(super) fn lock(&self) -> DmcResult<File> {
         let path = self.dir.join(".credentials.lock");
         let file = match open_private(&path) {
@@ -142,6 +176,7 @@ impl CredentialVault {
         Ok(file)
     }
 
+    /// 解密并解析条目。
     pub(super) fn load_entries(&self, key: &MasterKey) -> DmcResult<Entries> {
         let mut bytes = Vec::new();
         open_private(&self.dir.join(DATA_FILE))?.read_to_end(&mut bytes)?;
@@ -164,6 +199,7 @@ impl CredentialVault {
         serde_json::from_slice(&decoded).map_err(|_| invalid_payload())
     }
 
+    /// 加密并原子保存条目。
     pub(super) fn save(&self, key: &MasterKey, entries: &Entries) -> DmcResult<()> {
         let mut header = [0; HEADER_LEN];
         header[..5].copy_from_slice(FORMAT);
@@ -217,6 +253,7 @@ fn random_bytes(bytes: &mut [u8]) -> DmcResult<()> {
         .map_err(|_| DmcError::internal("System randomness unavailable"))
 }
 
+/// 读取并解封主密钥。
 pub(super) fn read_key(path: &Path) -> DmcResult<MasterKey> {
     let mut input = Zeroizing::new(Vec::new());
     open_private(path)?.read_to_end(&mut input)?;

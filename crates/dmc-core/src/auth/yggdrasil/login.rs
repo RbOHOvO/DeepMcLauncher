@@ -23,13 +23,27 @@ impl YggdrasilAuthProvider {
         password: &RedactedSecret,
         cancel: CancellationToken,
     ) -> DmcResult<YggdrasilLogin> {
+        self.begin_login_with_confirmed_origin(server, None, username, password, cancel)
+            .await
+    }
+
+    /// 仅在原始源未变更或与用户明确确认的最终源一致时提交密码。
+    pub async fn begin_login_with_confirmed_origin(
+        &self,
+        server: &YggdrasilServer,
+        confirmed_api_origin: Option<&str>,
+        username: &str,
+        password: &RedactedSecret,
+        cancel: CancellationToken,
+    ) -> DmcResult<YggdrasilLogin> {
         cancellable(&cancel, async {
+            server.require_confirmed_origin(confirmed_api_origin)?;
             if username.trim().is_empty() || password.expose_secret().is_empty() {
                 return Err(DmcError::auth_failed("请输入外置登录账号和密码。"));
             }
             let client_token = RedactedSecret::new(Uuid::new_v4().simple().to_string());
             let response = send(
-                self.http_client()
+                self.endpoint_client(&server.api_url, &server.api_url)?
                     .post(auth_url(&server.api_url, "authenticate"))
                     .json(&json!({
                         "agent": { "name": "Minecraft", "version": 1 },
@@ -144,6 +158,7 @@ impl YggdrasilLogin {
                 kind: AccountKind::Yggdrasil,
                 username: profile.name,
                 uuid: profile.id.simple().to_string(),
+                ms_client_id: None,
                 yggdrasil_api_url: Some(self.server.api_url.to_string()),
                 skin_url: None,
                 updated_at: Utc::now().to_rfc3339(),

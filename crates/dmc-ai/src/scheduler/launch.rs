@@ -2,7 +2,6 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 
 use dmc_core::commands::{DispatchChannel, L3ApprovalRequest, L3Decision};
 use dmc_core::java::{detect_rosetta_status, ensure_rosetta_ready, HostPlatform};
@@ -58,37 +57,50 @@ fn validate_version_segment(value: &str) -> DmcResult<()> {
     Ok(())
 }
 
-fn loader_base_url(official: &str, use_bmclapi: bool) -> String {
+fn loader_base_url(kind: LoaderKind, use_bmclapi: bool) -> Option<String> {
+    let official = match kind {
+        LoaderKind::Vanilla => return None,
+        LoaderKind::Fabric => FABRIC_META_BASE_URL,
+        LoaderKind::Forge => FORGE_MAVEN_BASE_URL,
+        LoaderKind::NeoForge => NEOFORGE_MAVEN_BASE_URL,
+        LoaderKind::Quilt => QUILT_META_BASE_URL,
+    };
     if use_bmclapi {
-        BmclapiMirror::default()
-            .rewrite_url(official, AssetKind::LoaderMeta)
-            .unwrap_or_else(|| official.to_owned())
+        BmclapiMirror::default().rewrite_url(official, AssetKind::LoaderMeta)
     } else {
-        official.to_owned()
+        Some(official.to_owned())
     }
 }
 
-fn build_loader(http: reqwest::Client, kind: LoaderKind, bmclapi: bool) -> Box<dyn ModLoader> {
+fn build_loader(http: reqwest::Client, kind: LoaderKind, base: String) -> Box<dyn ModLoader> {
     match kind {
         LoaderKind::Vanilla => unreachable!(),
-        LoaderKind::Fabric => Box::new(FabricLoader::with_base_url(
-            http,
-            loader_base_url(FABRIC_META_BASE_URL, bmclapi),
-            false,
-        )),
-        LoaderKind::Forge => Box::new(ForgeLoader::with_base_url(
-            http,
-            loader_base_url(FORGE_MAVEN_BASE_URL, bmclapi),
-        )),
-        LoaderKind::NeoForge => Box::new(NeoForgeLoader::with_base_url(
-            http,
-            loader_base_url(NEOFORGE_MAVEN_BASE_URL, bmclapi),
-        )),
-        LoaderKind::Quilt => Box::new(QuiltLoader::with_base_url(
-            http,
-            loader_base_url(QUILT_META_BASE_URL, bmclapi),
-        )),
+        LoaderKind::Fabric => Box::new(FabricLoader::with_base_url(http, base, false)),
+        LoaderKind::Forge => Box::new(ForgeLoader::with_base_url(http, base)),
+        LoaderKind::NeoForge => Box::new(NeoForgeLoader::with_base_url(http, base)),
+        LoaderKind::Quilt => Box::new(QuiltLoader::with_base_url(http, base)),
     }
+}
+
+/// 在读取正式实例前校验排错启动的副本绑定。
+pub(super) fn check_workflow_launch(
+    turn: &BatchContext<'_>,
+    instance: &str,
+    clone: Option<&str>,
+) -> DmcResult<()> {
+    if let Some(repair) = turn.repair {
+        let id = clone.ok_or_else(|| {
+            DmcError::sandbox_violation(
+                "崩溃排错流程禁止直接试启动正式实例，必须先创建隔离副本并传入 clone_id。",
+            )
+        })?;
+        if repair.instance_id.as_deref() != Some(instance) || !repair.clone_ids.contains(id) {
+            return Err(DmcError::sandbox_violation(
+                "排错启动仅允许使用本轮绑定到源实例的副本。",
+            ));
+        }
+    }
+    Ok(())
 }
 
 impl ToolBatchScheduler {
@@ -125,18 +137,15 @@ impl ToolBatchScheduler {
         let game = &config.game;
         validate_version_segment(&game.mc_version)?;
         let pool = SharedPool::from_data_root(&paths.data_root);
-        let metadata = tokio::fs::read(pool.version_json_path(&game.mc_version)).await?;
+        let metadata = tokio::fs::read(pool.version_json_path(&game.mc_version)?).await?;
         let version: VersionJson = serde_json::from_slice(&metadata)?;
-        if version.id != game.mc_version || !pool.client_jar_path(&game.mc_version).is_file() {
+        if version.id != game.mc_version || !pool.client_jar_path(&game.mc_version)?.is_file() {
             return Err(DmcError::not_found("共享池缺少匹配的版本清单或客户端 JAR"));
         }
         let java_path = self.clone_java(&config, &version, turn).await?;
         let patch = self
             .resolve_clone_loader_patch(game, &pool, &java_path, &turn.cancel)
             .await?;
-        if store.load_clone_with_fingerprint(clone)?.1 != fingerprint {
-            return Err(DmcError::instance_busy("副本启动配置在准备期间已变更"));
-        }
         let req = LaunchRequest {
             instance_id: instance.to_owned(),
             clone_id: Some(clone.to_owned()),
@@ -146,7 +155,13 @@ impl ToolBatchScheduler {
         };
         let handle = self
             .core
-            .launch_instance(&req, &version, patch.as_ref(), turn.cancel.clone())
+            .launch_instance_with_expected_fingerprint(
+                &req,
+                &version,
+                patch.as_ref(),
+                Some(&fingerprint),
+                turn.cancel.clone(),
+            )
             .await?;
         Executed::new(handle, None)
     }
@@ -168,24 +183,46 @@ impl ToolBatchScheduler {
             pool_dir: pool.pool_root().to_owned(),
             java_path: Some(java_path.to_owned()),
         };
-        let mirrors = self.core.config_snapshot().await.mirrors;
+        let mirrors = self.core.mirrors();
         let http = self.core.net_client().current_http();
-        if mirrors.bmclapi.enabled {
-            match build_loader(http.clone(), game.loader, true)
-                .install_profile(&req, cancel.clone())
-                .await
-            {
+        let mut last_error = None;
+        let sources = [("bmclapi", true), ("mojang", false)];
+        for (id, bmclapi) in sources {
+            let Some(mirror_cancel) = mirrors
+                .mirror_cancel_token(id)
+                .filter(|token| !token.is_cancelled())
+            else {
+                continue;
+            };
+            let Some(base) = loader_base_url(game.loader, bmclapi) else {
+                continue;
+            };
+            let loader = build_loader(http.clone(), game.loader, base);
+            let attempt = cancel.child_token();
+            let _cancel_attempt = attempt.clone().drop_guard();
+            let result = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(DmcError::cancelled("已取消副本加载器准备")),
+                () = mirror_cancel.cancelled() => continue,
+                result = loader.install_profile(&req, attempt) => result,
+            };
+            match result {
                 Ok(patch) => return Ok(Some(patch)),
-                Err(err) if err.code == ErrorCode::Cancelled || !mirrors.mojang.enabled => {
-                    return Err(err);
-                }
-                Err(_) => {}
+                Err(error) if error.code == ErrorCode::Cancelled => return Err(error),
+                Err(error) => last_error = Some(error),
             }
         }
-        build_loader(http, game.loader, false)
-            .install_profile(&req, cancel.clone())
-            .await
-            .map(Some)
+        if cancel.is_cancelled() {
+            return Err(DmcError::cancelled("已取消副本加载器准备"));
+        }
+        if !sources.iter().any(|(id, bmclapi)| {
+            mirrors.is_mirror_enabled(id) && loader_base_url(game.loader, *bmclapi).is_some()
+        }) {
+            return Err(DmcError::paused_no_mirror(
+                "没有可为当前加载器提供元数据的已启用下载源。",
+            ));
+        }
+        Err(last_error.unwrap_or_else(|| DmcError::network("当前下载源暂不可用，请重试。")))
     }
 
     async fn clone_java(
@@ -242,7 +279,7 @@ impl ToolBatchScheduler {
         let result = tokio::select! {
             biased;
             () = turn.cancel.cancelled() => Ok(FeedbackDecision::Cancelled),
-            decision = tokio::time::timeout(Duration::from_secs(60), handler.request_approval(request)) => {
+            decision = tokio::time::timeout(request.safety_timeout(), handler.request_approval(request)) => {
                 match decision {
                     Ok(Ok(L3Decision::Approved)) => Ok(FeedbackDecision::Approved),
                     Ok(Ok(L3Decision::Denied)) => Ok(FeedbackDecision::Denied),

@@ -16,7 +16,7 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::auth::microsoft::MicrosoftDeviceLogin;
-use crate::auth::normalize_cred_key;
+use crate::auth::normalize_proxy_cred_key;
 use crate::auth::yggdrasil::{parse_yggdrasil_url, YGGDRASIL_PRESETS};
 use crate::storage::{TRASH_MAX_AGE_SECS, TRASH_MAX_BYTES};
 use crate::types::{RedactedSecret, RiskLevel};
@@ -178,7 +178,7 @@ pub(super) async fn set_proxy_credentials(
     if !p.password.is_empty() && p.password != "0" {
         ctx.core().redactor().register("proxy_auth", &p.password);
     }
-    let key = normalize_cred_key(&p.cred_key)?.to_owned();
+    let key = normalize_proxy_cred_key(&p.cred_key)?.to_owned();
     if p.username.trim().is_empty() || p.password.is_empty() {
         return Err(DmcError::invalid_params("代理用户名与密码不能为空。"));
     }
@@ -212,9 +212,7 @@ pub(super) async fn login_microsoft_browser(
     check_cancel(&ctx.cancel)?;
     let provider = ctx.core().microsoft_provider(p.client_id.as_deref())?;
     let session = provider.begin_browser_login().await?;
-    if p.open_browser {
-        open_system_browser(session.authorization_url())?;
-    }
+    open_system_browser(session.authorization_url())?;
     let outcome = session.complete(ctx.cancel.clone()).await?;
     ctx.core()
         .save_account_with_credentials(
@@ -298,14 +296,19 @@ pub(super) async fn parse_yggdrasil_shortcut(
             "api_url": server.api_url().to_string(),
             "parsed_url": parsed.to_string(),
             "discovered": true,
-            "prefetched_base64": server.authlib_injector_prefetched(),
+            "resolved_origin": server.api_url().origin().ascii_serialization(),
+            "cross_origin_redirect": server.cross_origin_redirect(),
+            "server_name": server.display_metadata().server_name,
+            "implementation_name": server.display_metadata().implementation_name,
+            "skin_domains": server.display_metadata().skin_domains,
         }))
     } else {
         Ok(json!({
             "api_url": parsed.to_string(),
             "parsed_url": parsed.to_string(),
             "discovered": false,
-            "prefetched_base64": Value::Null,
+            "resolved_origin": parsed.origin().ascii_serialization(),
+            "cross_origin_redirect": false,
         }))
     }
 }
@@ -334,7 +337,13 @@ pub(super) async fn login_yggdrasil(
     let server = provider.discover(&p.server_url, ctx.cancel.clone()).await?;
     let secret_pw = RedactedSecret::new(p.password);
     let login = provider
-        .begin_login(&server, &p.username, &secret_pw, ctx.cancel.clone())
+        .begin_login_with_confirmed_origin(
+            &server,
+            p.confirmed_api_origin.as_deref(),
+            &p.username,
+            &secret_pw,
+            ctx.cancel.clone(),
+        )
         .await?;
     let profiles = login.profiles().to_vec();
     let outcome = match login.complete(profile_id, ctx.cancel.clone()).await {

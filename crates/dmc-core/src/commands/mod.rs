@@ -26,6 +26,7 @@ use crate::security::{evaluate_risk, RedactionExit, Redactor, RiskTarget};
 use crate::storage::validate_id;
 use crate::{AppCore, CallRequest, DmcError, DmcResult, ErrorCode, RiskLevel};
 
+/// 命令参数与离线能力的架构导出。
 pub use schema::export_command_schemas;
 
 const APPROVAL_TIMEOUT_SECS: u64 = 60;
@@ -57,8 +58,15 @@ pub struct L3ApprovalRequest {
     pub fixed_timeout_secs: u64,
 }
 
+impl L3ApprovalRequest {
+    /// 宿主失联时的兜底等待，给桌面审批中心留出先行裁决的时间。
+    pub fn safety_timeout(&self) -> Duration {
+        Duration::from_secs(self.fixed_timeout_secs.saturating_add(5))
+    }
+}
+
 /// 桌面端对本次 L3 请求作出的决议。
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum L3Decision {
     /// 玩家确认执行。
     Approved,
@@ -296,10 +304,8 @@ impl Invocation<'_> {
         let decision = tokio::select! {
             biased;
             () = self.cancel.cancelled() => return Err(cancelled()),
-            result = tokio::time::timeout(
-                Duration::from_secs(APPROVAL_TIMEOUT_SECS),
-                approval.request_approval(request),
-            ) => result.unwrap_or(Ok(L3Decision::Timeout))?,
+            result = tokio::time::timeout(request.safety_timeout(), approval.request_approval(request)) =>
+                result.unwrap_or(Ok(L3Decision::Timeout))?,
         };
         check_cancel(&self.cancel)?;
         match decision {

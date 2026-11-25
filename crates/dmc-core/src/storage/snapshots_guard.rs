@@ -23,6 +23,31 @@ pub enum GuardedRollbackOutcome {
 }
 
 impl SnapshotManager {
+    /// 返回快照中指定相对路径的原始 SHA-256，缺失时返回空值。
+    pub fn snapshot_entry_fingerprint(
+        &self,
+        root: &Path,
+        instance_id: &str,
+        snapshot_id: &str,
+        rel_path: &str,
+    ) -> DmcResult<Option<String>> {
+        let (manifest, configs) = load_snapshot(root, snapshot_id)?;
+        instance_config(&configs[INSTANCE], instance_id)?;
+        Ok(manifest
+            .configs
+            .into_iter()
+            .find(|entry| entry.rel_path == rel_path)
+            .map(|entry| entry.sha256)
+            .or_else(|| {
+                manifest
+                    .mods
+                    .into_iter()
+                    .chain(manifest.packs)
+                    .find(|entry| entry.rel_path == rel_path)
+                    .map(|entry| entry.sha256)
+            }))
+    }
+
     /// 检查快照会恢复的其他文件仍处于基线，避免撤回覆盖无关外部修改。
     ///
     /// 调用方须持有实例写锁。无法由轻快照恢复的目标将拒绝撤回。
@@ -33,22 +58,6 @@ impl SnapshotManager {
         snapshot_id: &str,
         targets: &BTreeMap<String, Option<String>>,
     ) -> DmcResult<bool> {
-        if targets.keys().any(|path| {
-            !matches!(path.as_str(), "options.txt" | INSTANCE | ".dmc/PROJECT.md")
-                && ![
-                    "mods/",
-                    "config/",
-                    "defaultconfigs/",
-                    "kubejs/",
-                    "datapacks/",
-                    "resourcepacks/",
-                    "shaderpacks/",
-                ]
-                .iter()
-                .any(|prefix| path.starts_with(prefix))
-        }) {
-            return Ok(false);
-        }
         let (manifest, configs) = load_snapshot(root, snapshot_id)?;
         let baseline: BTreeMap<_, _> = manifest
             .configs
@@ -62,10 +71,23 @@ impl SnapshotManager {
                     .map(|entry| (&entry.rel_path, entry.sha256.as_str())),
             )
             .collect();
-        let mut directories = CONFIG_DIRS.to_vec();
-        directories.push("mods");
-        directories.extend_from_slice(PACK_DIRS);
-        let present = scan_files(root, &directories, CONFIG_FILES)?;
+        if targets.keys().any(|path| {
+            !(tracks_absence(manifest.schema_version, path) || baseline.contains_key(path))
+        }) {
+            return Ok(false);
+        }
+        let present = if manifest.schema_version == 1 {
+            scan_files(
+                root,
+                &["mods", "config", "defaultconfigs"],
+                &[INSTANCE, "options.txt"],
+            )?
+        } else {
+            let mut directories = CONFIG_DIRS.to_vec();
+            directories.push("mods");
+            directories.extend_from_slice(PACK_DIRS);
+            scan_files(root, &directories, CONFIG_FILES)?
+        };
         let paths: BTreeSet<_> = present.iter().chain(baseline.keys().copied()).collect();
         for path in paths {
             if path != INSTANCE
@@ -175,6 +197,16 @@ impl SnapshotManager {
         .await
         .map_err(join_error)?
     }
+}
+
+/// 判断该版本的清单是否能证明指定路径原本不存在。
+pub(super) fn tracks_absence(schema_version: u32, rel: &str) -> bool {
+    use super::{mod_path, pack_path};
+    use crate::storage::snapshot_budget::config_path;
+    mod_path(rel)
+        || (config_path(rel)
+            && (schema_version >= 2 || (rel != ".dmc/PROJECT.md" && !rel.starts_with("kubejs/"))))
+        || (schema_version >= 2 && pack_path(rel))
 }
 
 fn join_error(error: tokio::task::JoinError) -> DmcError {

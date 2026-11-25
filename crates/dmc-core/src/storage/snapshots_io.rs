@@ -11,20 +11,24 @@ use sha2::{Digest, Sha256};
 use ulid::Ulid;
 
 use super::api_endpoint::{copy_verified, Budget};
+use super::dir_handle::BoundDir;
 use super::metadata_dir::MetadataDir;
+use super::snapshot_budget::{
+    config_header, config_path, INSTANCE, MAX_SNAPSHOT_UNCOMPRESSED_BYTES as MAX_ARCHIVE_BYTES,
+};
 use super::trash::blob_name;
-use super::workspace::{current_sha, safe_path, target, BoundFile};
+use super::workspace::{current_sha, safe_path, target};
 use super::TrashStore;
 use crate::error::{DmcError, DmcResult, ErrorCode};
 use crate::types::InstanceConfig;
 
-const INSTANCE: &str = "instance.toml";
+/// 快照配置归档的文件名。
 pub(super) const ARCHIVE: &str = "configs.tar.zst";
 const MANIFEST: &str = "manifest.json";
 const PENDING: &str = "pending_op.json";
 const MAX_JSON_BYTES: u64 = 1024 * 1024;
+/// 快照配置文件的单文件字节上限。
 pub(super) const MAX_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_ARCHIVE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// 中断恢复所需的一个目标文件及其变更前后指纹。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -57,7 +61,12 @@ pub struct PendingOpJournal {
 
 /// 在修改目标之前原子持久化恢复日志。调用方持有实例写锁。
 pub fn write_pending_op(root: &Path, journal: &PendingOpJournal) -> DmcResult<()> {
-    let dir = Rc::new(MetadataDir::open(root)?).ensure_child(".dmc")?;
+    let dir = MetadataDir::open(root)?.ensure_directory(".dmc")?;
+    write_pending_at(&dir, journal)
+}
+
+/// 在已绑定元数据目录独占发布未决操作日志。
+pub(super) fn write_pending_at(dir: &MetadataDir, journal: &PendingOpJournal) -> DmcResult<()> {
     let bytes = json_bytes(journal)?;
     if dir.has_file(PENDING)? {
         return Err(pending_busy());
@@ -77,6 +86,7 @@ pub fn clear_pending_op(root: &Path) -> DmcResult<()> {
     }
 }
 
+/// 读取未决操作日志，缺失时返回空值。
 pub(super) fn read_pending_op(root: &Path) -> DmcResult<Option<PendingOpJournal>> {
     match metadata(root).and_then(|dir| dir.read_bounded(PENDING, MAX_JSON_BYTES)) {
         Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
@@ -84,44 +94,46 @@ pub(super) fn read_pending_op(root: &Path) -> DmcResult<Option<PendingOpJournal>
         Err(err) => Err(err),
     }
 }
+/// 从绑定实例根打开私有元数据目录。
 pub(super) fn metadata(root: &Path) -> DmcResult<MetadataDir> {
     Rc::new(MetadataDir::open(root)?).child(".dmc")
 }
 
+/// 按快照 ID 打开绑定的归档目录。
 pub(super) fn snapshot_dir(root: &Path, id: &str) -> DmcResult<MetadataDir> {
     super::validate_id(id)?;
     Rc::new(Rc::new(metadata(root)?).child("snapshots")?).child(id)
 }
 
+/// 解析归档清单并校验快照 ID 与版本。
 pub(super) fn read_manifest(dir: &MetadataDir, id: &str) -> DmcResult<SnapshotManifest> {
     let manifest: SnapshotManifest =
         serde_json::from_slice(&dir.read_bounded(MANIFEST, MAX_JSON_BYTES)?)?;
-    if manifest.schema_version != 1 || manifest.snapshot_id != id {
+    if manifest.schema_version == 0 || manifest.snapshot_id != id {
         return Err(DmcError::invalid_params("Invalid snapshot manifest"));
     }
     Ok(manifest)
 }
 
+/// 有界压缩配置并原子发布快照。
 pub(super) fn publish_snapshot(
-    root: &Path,
+    root: &BoundDir,
     manifest: &mut SnapshotManifest,
     paths: &[String],
 ) -> DmcResult<()> {
-    let meta = Rc::new(MetadataDir::open(root)?).ensure_child(".dmc")?;
-    let snapshots = meta.ensure_child("snapshots")?;
+    root.verify()?;
+    let snapshots = root.child(".dmc", true)?.child("snapshots", true)?;
     let temporary = format!(".{}.tmp", manifest.snapshot_id);
-    snapshots.mkdir(&temporary)?;
-    let staging = root.join(".dmc/snapshots").join(&temporary);
+    let staging = snapshots.create_child(&temporary)?;
     (|| {
-        let dir = Rc::new(snapshots.child(&temporary)?);
-        BoundFile::new(dir.clone(), staging.join(ARCHIVE))?.replace_stream(|file| {
+        staging.target(Path::new(ARCHIVE), false)?.replace(|file| {
             let zstd = zstd::Encoder::new(Budget(file, MAX_ARCHIVE_BYTES), 1)?;
             let mut tar = tar::Builder::new(Budget(zstd, MAX_ARCHIVE_BYTES));
             for rel in paths {
-                let bytes = target(root, rel, false)?.read(MAX_CONFIG_BYTES)?;
-                let mut header = tar::Header::new_gnu();
-                header.set_size(bytes.len() as u64);
-                header.set_mode(0o600);
+                let bytes = root
+                    .target(Path::new(rel), false)?
+                    .read_bounded(MAX_CONFIG_BYTES)?;
+                let mut header = config_header(bytes.len() as u64);
                 tar.append_data(&mut header, rel, bytes.as_slice())?;
                 manifest.configs.push(SnapshotConfigEntry {
                     rel_path: rel.clone(),
@@ -132,15 +144,16 @@ pub(super) fn publish_snapshot(
             tar.into_inner()?.0.finish()?;
             Ok(())
         })?;
-        dir.replace(MANIFEST, &json_bytes(manifest)?)?;
-        drop(dir);
-        snapshots.publish(&temporary, &manifest.snapshot_id)
+        staging.write_file(MANIFEST, &json_bytes(manifest)?)?;
+        drop(staging);
+        snapshots.publish_child(&temporary, &manifest.snapshot_id)
     })()
     .inspect_err(|_| {
-        let _ = super::paths::remove_dir_all_resilient(&staging);
+        let _ = snapshots.remove_dir_tree_bound(&temporary);
     })
 }
 
+/// 有界解码配置归档，校验每个条目的路径与大小。
 pub(super) fn read_configs(dir: &MetadataDir) -> DmcResult<BTreeMap<String, Vec<u8>>> {
     let (file, size) = dir.open_file(ARCHIVE)?;
     if size > MAX_ARCHIVE_BYTES {
@@ -171,17 +184,7 @@ pub(super) fn read_configs(dir: &MetadataDir) -> DmcResult<BTreeMap<String, Vec<
         .ok_or_else(archive_limit)
 }
 
-fn config_path(rel: &str) -> bool {
-    matches!(rel, "instance.toml" | "options.txt" | ".dmc/PROJECT.md")
-        || rel.split_once('/').is_some_and(|(dir, rest)| {
-            matches!(dir, "config" | "defaultconfigs" | "kubejs")
-                && !rest.is_empty()
-                && rest
-                    .split('/')
-                    .all(|name| !matches!(name, "" | "." | "..") && !name.contains('\\'))
-        })
-}
-
+/// 返回原始文件字节的小写 SHA-256。
 pub(super) fn fingerprint(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
@@ -210,7 +213,6 @@ pub struct SnapshotModEntry {
     /// 可用于恢复的公开下载地址。
     pub remote_url: Option<String>,
 }
-
 /// 快照归档中的一个配置文件。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SnapshotConfigEntry {
@@ -221,11 +223,10 @@ pub struct SnapshotConfigEntry {
     /// 配置文件大小（字节）。
     pub size_bytes: u64,
 }
-
 /// 轻快照的版本、修订号和文件清单。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SnapshotManifest {
-    /// 清单格式版本。
+    /// 清单格式版本。版本 1 仅以原始范围判断缺失，版本 2 起覆盖全部路径。
     pub schema_version: u32,
     /// 快照 ID。
     pub snapshot_id: String,
@@ -243,7 +244,7 @@ pub struct SnapshotManifest {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub packs: Vec<SnapshotModEntry>,
 }
-
+/// 确认配置归档的条目、大小与指纹匹配清单。
 pub(super) fn validate_configs(
     manifest: &SnapshotManifest,
     configs: &BTreeMap<String, Vec<u8>>,
@@ -262,7 +263,7 @@ pub(super) fn validate_configs(
     }
     Ok(())
 }
-
+/// 核实文件旧态和备份后逐项恢复未完成写入。
 pub(super) fn recover(root: &Path, trash: &TrashStore) -> DmcResult<PendingOpRecoveryOutcome> {
     use PendingOpRecoveryOutcome::*;
     let Some(journal) = read_pending_op(root)? else {
@@ -348,6 +349,7 @@ pub(super) fn recover(root: &Path, trash: &TrashStore) -> DmcResult<PendingOpRec
 fn present(hash: &Option<String>) -> Option<&str> {
     hash.as_deref().filter(|sha| !sha.is_empty())
 }
+/// 校验实例配置和 ID，并返回修订号与原始表。
 pub(super) fn instance_config(bytes: &[u8], id: &str) -> DmcResult<(u64, toml::Table)> {
     let invalid = || DmcError::invalid_params("Invalid instance TOML");
     let text = std::str::from_utf8(bytes).map_err(|_| invalid())?;
@@ -360,6 +362,7 @@ pub(super) fn instance_config(bytes: &[u8], id: &str) -> DmcResult<(u64, toml::T
     Ok((config.mutation_rev, table))
 }
 
+/// 拒绝在未决操作日志存在时启动另一项事务。
 pub(super) fn require_idle(root: &Path) -> DmcResult<()> {
     match metadata(root).and_then(|dir| dir.has_file(PENDING)) {
         Ok(false) => Ok(()),
@@ -371,7 +374,6 @@ pub(super) fn require_idle(root: &Path) -> DmcResult<()> {
 fn pending_busy() -> DmcError {
     DmcError::instance_busy("Instance has an unfinished operation")
 }
-
 /// 一轮中断操作的恢复结果。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum PendingOpRecoveryOutcome {

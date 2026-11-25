@@ -3,33 +3,32 @@
 //! 严格遵循 INV-03 / INV-04 / INV-08：按版本清单动态推导至 `MC 26.1` / Java 25+，返回 Apple Silicon Rosetta 2 状态，
 //! 脚本预览走 L1 脱敏返回，写宿主机脚本路径强制走 L3 桌面端 60s 审批防静默覆写。
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use serde_json::{json, Value};
-use sha1::{Digest, Sha1};
 use sysinfo::System;
 
 use crate::commands::handlers_install::{
     load_or_download_version_json, resolve_loader_java, resolve_loader_patch,
 };
-use crate::commands::schema_gui::{
-    ExportScriptParams, InstallJavaParams, MatchJavaParams, ScriptTarget,
-};
+use crate::commands::schema_gui::{ExportScriptParams, MatchJavaParams, ScriptTarget};
 use crate::commands::{cancelled, check_cancel, DispatchChannel, Invocation};
-use crate::java::{
-    adoptium_assets_api_url, detect_rosetta_status, install_java_archive_from_url,
-    install_mojang_runtime_manifest, parse_mc_version_tuple, probe_java_binary,
-    runtime_install_dir, AdoptiumAssetEntry, ArchiveFormat, HostOs, HostPlatform,
-    MojangRuntimeCatalog, MojangRuntimeFileManifest, RosettaStatus, MOJANG_JAVA_RUNTIMES_URL,
-};
+use crate::java::platform::detect_rosetta_status_async;
+use crate::java::{parse_mc_version_tuple, HostOs, HostPlatform, RosettaStatus};
+use crate::mc::launcher::script::{write_launch_script_bound, BoundScriptTarget};
 use crate::mc::{
-    build_launch_command, export_launch_script, write_launch_script_file, InstanceSubdirKind,
-    LaunchBuildInput, ScriptPlatform, SharedPool, VersionJson,
+    build_launch_command, export_launch_script, InstanceSubdirKind, LaunchBuildInput,
+    ScriptPlatform, SharedPool, VersionJson,
 };
-use crate::net::{redact_url_userinfo, sanitize_reqwest_error, DEFAULT_REQUEST_TIMEOUT};
 use crate::storage::locks::validate_version_segment;
-use crate::types::{InstanceConfig, LaunchAuthTokens, RiskLevel, TargetArch};
-use crate::{DmcError, DmcResult, ErrorCode};
+use crate::types::{InstanceConfig, LaunchAuthTokens, RiskLevel};
+use crate::{DmcError, DmcResult};
+
+#[path = "java_install.rs"]
+mod java_install;
+
+/// 下载并核验受管 Java 运行时。
+pub(in crate::commands) use java_install::install_java;
 
 /// 预览或导出脱敏独立启动脚本：`output_path: None` 走 L1 预览，传宿主机路径时强制经 L3 桌面审批防覆写。
 pub(in crate::commands) async fn mc_export_script(
@@ -41,15 +40,22 @@ pub(in crate::commands) async fn mc_export_script(
     let game_dir = ctx
         .core()
         .resolve_instance_subdir(&p.instance_id, InstanceSubdirKind::Root)?;
-    let (platform, resolved_output) =
-        resolve_script_target(&ctx, p.platform, p.output_path).await?;
-    if let Some(ref out_path) = resolved_output {
+    let (platform, output) = resolve_script_target(p.platform, p.output_path)?;
+    let mut bound = None;
+    if let Some(path) = output {
+        let summary = "导出独立启动脚本到宿主机路径，可能覆盖同名文件。";
+        if ctx.dispatcher.channel == DispatchChannel::OfflineCli {
+            ctx.authorize(RiskLevel::Critical, &path.display().to_string(), summary)
+                .await?;
+        }
+        let target = BoundScriptTarget::bind(&path)?;
         ctx.authorize(
             RiskLevel::Critical,
-            &out_path.display().to_string(),
-            "导出独立启动脚本到宿主机路径，可能覆盖同名文件。",
+            &target.path().display().to_string(),
+            summary,
         )
         .await?;
+        bound = Some(target);
     }
 
     validate_version_segment(&instance.game.mc_version)?;
@@ -87,10 +93,10 @@ pub(in crate::commands) async fn mc_export_script(
 
     let redactor = ctx.core().redactor().clone();
     let script = export_launch_script(&spec, platform, &redactor)?;
-    if let Some(ref out_path) = resolved_output {
-        let out_owned = out_path.clone();
+    let resolved_output = bound.as_ref().map(BoundScriptTarget::path);
+    if let Some(target) = bound {
         tokio::task::spawn_blocking(move || {
-            write_launch_script_file(&out_owned, &spec, platform, &redactor)
+            write_launch_script_bound(&target, &spec, platform, &redactor)
         })
         .await
         .map_err(|err| DmcError::internal(format!("写入启动脚本任务失败: {err}")))??;
@@ -127,11 +133,12 @@ pub(in crate::commands) async fn match_java(
         component.as_deref(),
         &installed,
     )?;
-    let (state, install_command) = match detect_rosetta_status(HostPlatform::current()) {
-        RosettaStatus::NotApplicable => ("not_applicable", None),
-        RosettaStatus::Installed => ("installed", None),
-        RosettaStatus::Missing { install_command } => ("missing", Some(install_command)),
-    };
+    let (state, install_command) =
+        match detect_rosetta_status_async(HostPlatform::current()).await? {
+            RosettaStatus::NotApplicable => ("not_applicable", None),
+            RosettaStatus::Installed => ("installed", None),
+            RosettaStatus::Missing { install_command } => ("missing", Some(install_command)),
+        };
     Ok(json!({
         "mc_version": p.mc_version,
         "plan": plan,
@@ -140,61 +147,7 @@ pub(in crate::commands) async fn match_java(
     }))
 }
 
-/// 下载、哈希校验并原子解压受管 Java 运行时至 `<DataRoot>/pool/runtimes/`（优先 Mojang 清单，回退 Adoptium v3）。
-pub(in crate::commands) async fn install_java(
-    ctx: Invocation<'_>,
-    p: InstallJavaParams,
-) -> DmcResult<Value> {
-    check_cancel(&ctx.cancel)?;
-    if !(1..=99).contains(&p.major_version) {
-        return Err(DmcError::invalid_params(
-            "major_version 必须在 1..=99 范围内。",
-        ));
-    }
-    let host = HostPlatform::current();
-    let target_arch = p.arch.unwrap_or(host.arch);
-    let data_root = ctx.core().paths()?.data_root.clone();
-    let http = ctx.core().net_client().current_http();
-
-    let installed = match try_install_mojang_java(
-        &ctx,
-        &http,
-        &data_root,
-        host.os,
-        target_arch,
-        p.component.as_deref(),
-        p.major_version,
-    )
-    .await
-    {
-        Ok(Some((java_path, install_dir))) => (java_path, install_dir, "mojang_runtime"),
-        Err(err) if err.code == ErrorCode::Cancelled || p.component.is_some() => return Err(err),
-        Ok(None) | Err(_) => {
-            let (java_path, install_dir) = install_adoptium_java(
-                &ctx,
-                &http,
-                &data_root,
-                host.os,
-                target_arch,
-                p.major_version,
-            )
-            .await?;
-            (java_path, install_dir, "adoptium_temurin")
-        }
-    };
-    let probed = probe_java_binary(&installed.0, true).await.ok();
-    Ok(json!({
-        "java_path": installed.0,
-        "install_dir": installed.1,
-        "major_version": p.major_version,
-        "arch": target_arch,
-        "source": installed.2,
-        "runtime": probed,
-    }))
-}
-
-async fn resolve_script_target(
-    ctx: &Invocation<'_>,
+fn resolve_script_target(
     explicit: Option<ScriptTarget>,
     output_path: Option<PathBuf>,
 ) -> DmcResult<(ScriptPlatform, Option<PathBuf>)> {
@@ -234,18 +187,7 @@ async fn resolve_script_target(
             ));
         }
     }
-    let file_name = path
-        .file_name()
-        .ok_or_else(|| DmcError::invalid_params("output_path 缺少脚本文件名。"))?;
-    let resolved = if ctx.dispatcher.channel == DispatchChannel::OfflineCli {
-        path
-    } else {
-        let parent = path
-            .parent()
-            .ok_or_else(|| DmcError::invalid_params("output_path 缺少父目录。"))?;
-        tokio::fs::canonicalize(parent).await?.join(file_name)
-    };
-    Ok((inferred, Some(resolved)))
+    Ok((inferred, Some(path)))
 }
 
 async fn resolve_script_auth(
@@ -270,8 +212,9 @@ async fn resolve_script_auth(
 }
 
 async fn resolve_java_spec(ctx: &Invocation<'_>, mc_version: &str) -> (u32, Option<String>) {
-    if let Ok(paths) = ctx.core().paths() {
-        let json_path = SharedPool::from_data_root(&paths.data_root).version_json_path(mc_version);
+    if let Ok(json_path) = ctx.core().paths().and_then(|paths| {
+        SharedPool::from_data_root(&paths.data_root).version_json_path(mc_version)
+    }) {
         if let Ok(bytes) = tokio::fs::read(&json_path).await {
             if let Ok(ver) = serde_json::from_slice::<VersionJson>(&bytes) {
                 return (
@@ -289,107 +232,4 @@ async fn resolve_java_spec(ctx: &Invocation<'_>, mc_version: &str) -> (u32, Opti
         _ => 8,
     };
     (major, None)
-}
-
-async fn try_install_mojang_java(
-    ctx: &Invocation<'_>,
-    http: &reqwest::Client,
-    data_root: &Path,
-    os: HostOs,
-    arch: TargetArch,
-    component: Option<&str>,
-    major: u32,
-) -> DmcResult<Option<(PathBuf, PathBuf)>> {
-    let catalog_bytes = fetch_bytes(http, MOJANG_JAVA_RUNTIMES_URL, None, &ctx.cancel).await?;
-    let catalog: MojangRuntimeCatalog = serde_json::from_slice(&catalog_bytes)?;
-    let Some((comp_name, entry)) = catalog.resolve_entry(os, arch, component, major) else {
-        return Ok(None);
-    };
-    let mf_bytes = fetch_bytes(
-        http,
-        &entry.manifest.url,
-        Some(&entry.manifest.sha1),
-        &ctx.cancel,
-    )
-    .await?;
-    let manifest: MojangRuntimeFileManifest = serde_json::from_slice(&mf_bytes)?;
-    let dest_dir = runtime_install_dir(data_root, comp_name, arch);
-    let java_path =
-        install_mojang_runtime_manifest(http, &manifest, &dest_dir, os, ctx.cancel.clone()).await?;
-    Ok(Some((java_path, dest_dir)))
-}
-
-async fn install_adoptium_java(
-    ctx: &Invocation<'_>,
-    http: &reqwest::Client,
-    data_root: &Path,
-    os: HostOs,
-    arch: TargetArch,
-    major: u32,
-) -> DmcResult<(PathBuf, PathBuf)> {
-    let api_url = adoptium_assets_api_url(major, os, arch);
-    let raw = fetch_bytes(http, &api_url, None, &ctx.cancel).await?;
-    let assets: Vec<AdoptiumAssetEntry> = serde_json::from_slice(&raw)?;
-    let pkg = &assets
-        .first()
-        .ok_or_else(|| {
-            DmcError::not_found(format!("Adoptium 未找到 Java {major} ({arch:?}) 安装包。"))
-        })?
-        .binary
-        .package;
-    let format = if pkg.name.to_ascii_lowercase().ends_with(".zip") {
-        ArchiveFormat::Zip
-    } else {
-        ArchiveFormat::TarGz
-    };
-    let dest_dir = runtime_install_dir(data_root, &format!("temurin-{major}"), arch);
-    let java_path = install_java_archive_from_url(
-        http,
-        &pkg.link,
-        Some(&pkg.checksum),
-        format,
-        &dest_dir,
-        os,
-        ctx.cancel.clone(),
-    )
-    .await?;
-    Ok((java_path, dest_dir))
-}
-
-async fn fetch_bytes(
-    http: &reqwest::Client,
-    url: &str,
-    expected_sha1: Option<&str>,
-    cancel: &tokio_util::sync::CancellationToken,
-) -> DmcResult<Vec<u8>> {
-    let resp = tokio::select! {
-        biased;
-        () = cancel.cancelled() => return Err(cancelled()),
-        res = http.get(url).timeout(DEFAULT_REQUEST_TIMEOUT).send() => {
-            res.map_err(|e| sanitize_reqwest_error("拉取 Java 运行时元数据失败", &e))?
-        }
-    };
-    if !resp.status().is_success() {
-        return Err(DmcError::network(format!(
-            "GET {} 返回 HTTP {}",
-            redact_url_userinfo(url),
-            resp.status().as_u16()
-        )));
-    }
-    let bytes = tokio::select! {
-        biased;
-        () = cancel.cancelled() => return Err(cancelled()),
-        res = resp.bytes() => {
-            res.map_err(|e| sanitize_reqwest_error("读取 Java 运行时元数据失败", &e))?
-        }
-    };
-    if let Some(exp) = expected_sha1 {
-        let actual = hex::encode(Sha1::digest(&bytes));
-        if !actual.eq_ignore_ascii_case(exp.trim()) {
-            return Err(DmcError::hash_mismatch(
-                "Java 运行时清单 SHA-1 校验不匹配。",
-            ));
-        }
-    }
-    Ok(bytes.to_vec())
 }

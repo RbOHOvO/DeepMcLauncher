@@ -13,14 +13,9 @@ use super::inspector::{
     inspect_instance, InspectInstanceRequest, InspectedJar, InspectionAnomaly, InspectionReport,
     JarClassification, VersionRange,
 };
-use super::mods::{
-    apply_staged, list_installed_mods, mod_rel, BatchUpdatePlan, InstalledModEntry, ModApplyTarget,
-    ModMutationResult, ModUpdateItem,
-};
+use super::mods::{apply_staged, mod_rel, ModApplyTarget, ModMutationResult};
 use super::search::{
-    check_cancel,
-    modrinth::{current_file, matches_hash, primary_file},
-    old_remote, published, ModrinthClient, ModrinthFile, ModrinthVersion,
+    check_cancel, modrinth::primary_file, published, ModrinthClient, ModrinthFile, ModrinthVersion,
 };
 use super::{Change, Replacement};
 
@@ -235,38 +230,6 @@ pub async fn plan_missing_deps_zero_ai(
     Ok(plan)
 }
 
-/// 只为由 SHA-512 核实来源且确认有更新的文件生成计划。
-pub fn compute_batch_update_plan(
-    installed: &[InstalledModEntry],
-    current_by_hash: &BTreeMap<String, ModrinthVersion>,
-    latest_by_hash: &BTreeMap<String, ModrinthVersion>,
-) -> BatchUpdatePlan {
-    let mut plan = BatchUpdatePlan::default();
-    for entry in installed {
-        let Some(current) = current_by_hash
-            .get(&entry.sha512)
-            .filter(|v| current_file(v, &entry.sha512).is_some())
-        else {
-            plan.unmatched_local.push(entry.file_name.clone());
-            continue;
-        };
-        let update = latest_by_hash.get(&entry.sha512).and_then(|latest| {
-            newer_file(current, latest, &entry.sha512).map(|file| (latest, file))
-        });
-        if let Some((latest, file)) = update {
-            plan.updatable.push(ModUpdateItem {
-                installed: entry.clone(),
-                current: current.clone(),
-                latest: latest.clone(),
-                file: file.clone(),
-            });
-        } else {
-            plan.up_to_date.push(entry.file_name.clone());
-        }
-    }
-    plan
-}
-
 /// 只安装已核实的前置，在提交前复核原体检约束与下载文件的实际模组身份。
 pub async fn apply_missing_deps_zero_ai(
     target: ModApplyTarget,
@@ -303,95 +266,20 @@ pub async fn apply_missing_deps_zero_ai(
 }
 
 fn provides(jar: &InspectedJar, item: &ResolvedMissingDep) -> bool {
+    let alias_version = jar.provided_versions.get(&item.mod_id);
     jar.classification == JarClassification::Parsed
-        && (jar
-            .provided_versions
-            .get(&item.mod_id)
-            .is_some_and(|v| item.required_range.matches(v))
-            || jar.mods.iter().any(|m| {
-                (m.mod_id == item.mod_id || m.provides.contains(&item.mod_id))
-                    && item.required_range.matches(&m.version)
-            })
-            || jar.nested_mods.iter().any(|nested| provides(nested, item)))
-}
-
-/// 下载并校验计划中的更新，保留启停状态并在单次快照事务内提交。
-pub async fn apply_batch_mod_updates_zero_ai(
-    target: ModApplyTarget,
-    plan: BatchUpdatePlan,
-    cancel: CancellationToken,
-) -> DmcResult<ModMutationResult> {
-    let files = plan
-        .updatable
-        .iter()
-        .map(|item| item.file.clone())
-        .collect();
-    apply_staged(
-        target,
-        files,
-        "batch_mod_update",
-        plan.updatable
-            .iter()
-            .map(|item| (item.installed.rel_path.clone(), old_remote(item)))
-            .collect(),
-        cancel,
-        move |target, files| {
-            let installed = list_installed_mods(&target.root)?;
-            let mut changes = Vec::new();
-            for (item, (path, sha)) in plan.updatable.iter().zip(files) {
-                let old_rel = mod_rel(&item.installed.file_name)?;
-                let name = if item.installed.enabled {
-                    item.file.filename.clone()
-                } else {
-                    format!("{}.disabled", item.file.filename)
-                };
-                let rel = mod_rel(&name)?;
-                if !installed.contains(&item.installed)
-                    || !item
-                        .latest
-                        .supports(target.inspection.loader, &target.inspection.mc_version)
-                    || current_file(&item.current, &item.installed.sha512).is_none()
-                    || newer_file(&item.current, &item.latest, &item.installed.sha512)
-                        != Some(&item.file)
-                {
-                    return Err(DmcError::invalid_params(
-                        "Update provenance could not be verified",
-                    ));
-                }
-                let remote = Some(old_remote(item));
-                let mut old = Some(item.installed.sha256.clone());
-                if old_rel != rel {
-                    changes.push(Change {
-                        rel: old_rel,
-                        old: old.take(),
-                        new: None,
-                        remote: remote.clone(),
-                    });
-                }
-                changes.push(Change {
-                    rel,
-                    remote: old.is_some().then_some(remote).flatten(),
-                    old,
-                    new: Some(Replacement::File(path.clone(), sha.clone())),
-                });
+        && (jar.mods.iter().any(|module| {
+            if module.mod_id == item.mod_id {
+                item.required_range.matches(&module.version)
+            } else {
+                module.provides.contains(&item.mod_id)
+                    && item
+                        .required_range
+                        .matches(alias_version.unwrap_or(&module.version))
             }
-            Ok(changes)
-        },
-    )
-    .await
+        }) || jar.nested_mods.iter().any(|nested| provides(nested, item)))
 }
 
-fn newer_file<'a>(
-    current: &ModrinthVersion,
-    latest: &'a ModrinthVersion,
-    sha512: &str,
-) -> Option<&'a ModrinthFile> {
-    (latest.project_id == current.project_id
-        && latest.id != current.id
-        && published(latest)
-            .zip(published(current))
-            .is_some_and(|(new, old)| new > old))
-    .then(|| primary_file(latest))
-    .flatten()
-    .filter(|file| !matches_hash(file, sha512))
-}
+#[cfg(test)]
+#[path = "mods_resolver_tests.rs"]
+mod tests;

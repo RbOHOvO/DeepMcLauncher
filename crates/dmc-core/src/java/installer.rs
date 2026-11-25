@@ -19,11 +19,13 @@ use crate::java::archive::{
 };
 use crate::java::platform::HostOs;
 use crate::net::{
-    redact_url_userinfo, sanitize_reqwest_error, DEFAULT_CHUNK_IDLE_TIMEOUT,
+    redact_url_for_diagnostics, sanitize_reqwest_error, DEFAULT_CHUNK_IDLE_TIMEOUT,
     DEFAULT_REQUEST_TIMEOUT,
 };
 
+/// Java 压缩包的格式与安全解压接口。
 pub use super::archive::{extract_verified_runtime_archive, ArchiveFormat};
+/// 受管 Java 目录、Mojang 清单及 Adoptium 元数据。
 pub use super::catalog::{
     adoptium_assets_api_url, adoptium_binary_url, mojang_platform_key, plan_target_dir,
     runtime_install_dir, AdoptiumAssetEntry, AdoptiumBinaryInfo, AdoptiumPackageInfo,
@@ -95,7 +97,7 @@ async fn stream_url_to_file_sha256(
     if !resp.status().is_success() {
         return Err(DmcError::network(format!(
             "Java runtime server ({}) returned HTTP {}",
-            redact_url_userinfo(url),
+            redact_url_for_diagnostics(url),
             resp.status().as_u16()
         )));
     }
@@ -130,7 +132,7 @@ async fn stream_url_to_file_sha256(
             Err(_) => {
                 return Err(DmcError::network(format!(
                     "Java runtime stream idle timeout ({})",
-                    redact_url_userinfo(url)
+                    redact_url_for_diagnostics(url)
                 )));
             }
         }
@@ -295,7 +297,7 @@ async fn download_single_mojang_file(
         return Err(DmcError::network(format!(
             "runtime file {} ({}) returned HTTP {}",
             job.rel_path,
-            redact_url_userinfo(&job.url),
+            redact_url_for_diagnostics(&job.url),
             resp.status().as_u16()
         )));
     }

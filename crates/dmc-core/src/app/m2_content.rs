@@ -1,17 +1,16 @@
 //! 应用层模组市场、文件维护、体检与脱敏崩报入口。
 
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::io;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use tokio_util::sync::CancellationToken;
 
+#[path = "m2_crash.rs"]
+mod crash_ops;
+
 use super::AppCore;
-use crate::content::crash::{
-    analyze_crash, export_redacted_crash_bundle, CrashAnalysisReport, CrashAnalyzeInput,
-    CrashBundleExportResult, CrashBundleRequest, ModPackageMapping,
-};
 use crate::content::inspector::{inspect_instance, InspectInstanceRequest, InspectionReport};
 use crate::content::mods::{
     apply_batch_mod_updates_zero_ai, apply_missing_deps_zero_ai, list_installed_mods,
@@ -67,58 +66,6 @@ impl AppCore {
         m2_blocking(move || inspect_instance(&request)).await
     }
 
-    /// 以离线规则分析崩溃并用体检包名索引关联堆栈。
-    pub async fn analyze_instance_crash(
-        &self,
-        instance_id: &str,
-        exit_code: Option<i32>,
-        run_id: Option<String>,
-        extra_log_tail: Option<String>,
-    ) -> DmcResult<CrashAnalysisReport> {
-        let (request, _) = self.inspection_request(instance_id)?;
-        let redactor = Arc::clone(&self.redactor);
-        m2_blocking(move || {
-            let report = inspect_instance(&request)?;
-            let root = request.mods_dir.with_file_name("");
-            analyze_crash(
-                &crash_input(root, run_id, exit_code, extra_log_tail, &report),
-                &redactor,
-            )
-        })
-        .await
-    }
-
-    /// 用同一份体检结果分析崩溃并导出全文件脱敏的黄金四件套 ZIP。
-    pub async fn export_instance_crash_bundle(
-        &self,
-        instance_id: &str,
-        run_id: Option<String>,
-        exit_code: Option<i32>,
-        output_zip_path: &Path,
-    ) -> DmcResult<CrashBundleExportResult> {
-        let (request, _) = self.inspection_request(instance_id)?;
-        let output_zip_path = output_zip_path.to_owned();
-        let redactor = Arc::clone(&self.redactor);
-        m2_blocking(move || {
-            let report = inspect_instance(&request)?;
-            let root = request.mods_dir.with_file_name("");
-            let input = crash_input(root, run_id.clone(), exit_code, None, &report);
-            let analysis = analyze_crash(&input, &redactor)?;
-            export_redacted_crash_bundle(
-                &CrashBundleRequest {
-                    instance_root: input.instance_root,
-                    output_zip_path,
-                    run_id,
-                    exit_code,
-                    analysis,
-                    mods_report_text: Some(report.to_redacted_ai_compact_view(&redactor)),
-                },
-                &redactor,
-            )
-        })
-        .await
-    }
-
     /// 安全读取指定运行的日志尾段，按行再次脱敏后返回。
     pub async fn read_run_log(
         &self,
@@ -132,10 +79,8 @@ impl AppCore {
         let redactor = Arc::clone(&self.redactor);
         m2_blocking(move || {
             let path = checked_path(&root, &relative)?;
-            if !path.is_file() {
-                return Err(DmcError::not_found("Run log does not exist"));
-            }
-            read_redacted_tail(File::open(path)?, tail_lines, &redactor)
+            let (file, _) = crate::storage::metadata_dir::open_regular_nofollow(&path)?;
+            read_redacted_tail(file, tail_lines, &redactor)
         })
         .await
     }
@@ -259,6 +204,7 @@ impl AppCore {
         apply_batch_mod_updates_zero_ai(target, plan, cancel).await
     }
 
+    /// 校验正式实例的规范路径与目录边界。
     pub(super) fn m2_root(&self, id: &str) -> DmcResult<PathBuf> {
         validate_id(id)?;
         let base = self.paths()?.instances_dir().canonicalize()?;
@@ -277,7 +223,7 @@ impl AppCore {
         let root = self.m2_root(id)?;
         let pool = SharedPool::from_data_root(&self.paths()?.data_root);
         validate_id(&config.game.mc_version)?;
-        let path = pool.version_json_path(&config.game.mc_version);
+        let path = pool.version_json_path(&config.game.mc_version)?;
         let java_major = match File::open(path) {
             Ok(file) => serde_json::from_reader::<_, VersionJson>(file)?.required_java_major(),
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
@@ -331,48 +277,24 @@ impl AppCore {
     }
 }
 
-fn crash_input(
-    root: PathBuf,
-    run_id: Option<String>,
-    exit_code: Option<i32>,
-    extra_log_tail: Option<String>,
-    report: &InspectionReport,
-) -> CrashAnalyzeInput {
-    CrashAnalyzeInput {
-        instance_root: root,
-        run_id,
-        exit_code,
-        extra_log_tail,
-        package_index: report
-            .package_index
-            .iter()
-            .map(|entry| ModPackageMapping {
-                mod_id: entry.mod_id.clone(),
-                file_name: entry.file_name.clone(),
-                packages: entry.top_level_packages.clone(),
-                display_name: None,
-            })
-            .collect(),
-    }
-}
-
-fn read_redacted_tail(mut file: File, lines: usize, redactor: &Redactor) -> DmcResult<Vec<String>> {
+fn read_redacted_tail(file: File, lines: usize, redactor: &Redactor) -> DmcResult<Vec<String>> {
     const MAX_BYTES: u64 = 2 * 1024 * 1024;
-    let offset = file.metadata()?.len().saturating_sub(MAX_BYTES);
-    file.seek(SeekFrom::Start(offset.saturating_sub(1)))?;
-    let mut bytes = Vec::new();
-    file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
-    let bytes = if offset > 0 {
-        bytes.splitn(2, |&b| b == b'\n').nth(1).unwrap_or_default()
-    } else {
-        &bytes
-    };
-    let text = String::from_utf8_lossy(bytes);
+    let mut text = Vec::new();
+    crate::content::crash::log_text::write_redacted_lines(
+        file,
+        &mut text,
+        MAX_BYTES,
+        true,
+        redactor,
+        RedactionExit::GameLog,
+    )?;
+    let text =
+        String::from_utf8(text).map_err(|_| DmcError::internal("Decoded game log is not UTF-8"))?;
     let mut tail = text
         .lines()
         .rev()
         .take(lines.min(5000))
-        .map(|line| redactor.redact_for_exit(RedactionExit::GameLog, line))
+        .map(str::to_owned)
         .collect::<Vec<_>>();
     tail.reverse();
     Ok(tail)
@@ -388,6 +310,7 @@ fn infer_default_java_major(mc: &str) -> u32 {
     }
 }
 
+/// 在线程池中执行体检与本地文件处理。
 pub(super) async fn m2_blocking<T: Send + 'static>(
     run: impl FnOnce() -> DmcResult<T> + Send + 'static,
 ) -> DmcResult<T> {

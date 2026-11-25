@@ -64,6 +64,7 @@ pub fn parse_yggdrasil_url(input: &str) -> DmcResult<Url> {
     parse_endpoint(std::str::from_utf8(&bytes).map_err(|_| invalid_url())?)
 }
 
+/// 解析并校验外置登录 API 地址与协议。
 pub(super) fn parse_endpoint(input: &str) -> DmcResult<Url> {
     let url = Url::parse(input).map_err(|_| invalid_url())?;
     check_endpoint(&url)?;
@@ -92,9 +93,10 @@ impl YggdrasilAuthProvider {
         cancel: CancellationToken,
     ) -> DmcResult<YggdrasilServer> {
         cancellable(&cancel, async {
-            let mut api_url = parse_yggdrasil_url(input)?;
+            let initial = parse_yggdrasil_url(input)?;
+            let mut api_url = initial.clone();
             for _ in 0..=MAX_DISCOVERY_HOPS {
-                let response = self.metadata_request(&api_url).await?;
+                let response = self.metadata_request(&initial, &api_url).await?;
                 let header = if response.status().is_redirection() {
                     response.headers().get(LOCATION)
                 } else {
@@ -110,7 +112,7 @@ impl YggdrasilAuthProvider {
                         continue;
                     }
                 }
-                return metadata(api_url, response).await;
+                return metadata(initial.origin(), api_url, response).await;
             }
             Err(DmcError::auth_failed(
                 "外置登录 API 地址跳转次数过多，请直接填写 API 地址。",

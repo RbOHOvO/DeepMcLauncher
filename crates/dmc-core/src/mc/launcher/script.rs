@@ -1,8 +1,6 @@
 //! 将已拼装的 JVM 启动规格脱敏导出为 POSIX 或 Windows 独立脚本，并原子落盘。
 
 use std::fmt::Write as _;
-use std::fs::{self, OpenOptions};
-use std::io::Write as _;
 use std::path::Path;
 
 use super::LaunchCommandSpec;
@@ -360,36 +358,10 @@ fn windows_script(
     Ok(script)
 }
 
-/// 在目标目录写入唯一临时文件后原子替换脚本，Unix 上为 POSIX 脚本设置 `0755` 权限。
-pub fn write_launch_script_file(
-    path: &Path,
-    spec: &LaunchCommandSpec,
-    platform: ScriptPlatform,
-    redactor: &Redactor,
-) -> DmcResult<()> {
-    let contents = export_launch_script(spec, platform, redactor)?;
-    let temp = path.with_file_name(format!(".launch-{}.tmp", ulid::Ulid::new()));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temp)?;
-    let result = (|| -> DmcResult<()> {
-        file.write_all(contents.as_bytes())?;
-        #[cfg(unix)]
-        if platform == ScriptPlatform::PosixSh {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(fs::Permissions::from_mode(0o755))?;
-        }
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temp, path)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(temp);
-    }
-    result
-}
+#[path = "script_target.rs"]
+mod script_target;
+/// 绑定审批目标并原子写入启动脚本。
+pub use script_target::{write_launch_script_bound, write_launch_script_file, BoundScriptTarget};
 
 #[cfg(test)]
 #[path = "script_tests.rs"]

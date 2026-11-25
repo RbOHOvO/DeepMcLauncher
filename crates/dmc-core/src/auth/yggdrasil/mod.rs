@@ -3,7 +3,7 @@
 //! 对接 LittleSkin、Blessing Skin、Ely.by 等兼容 `authlib-injector` 规范的第三方皮肤站：
 //! - **严格 `204` 验活**：`/authserver/validate` 仅将 HTTP `204 No Content` 视为有效令牌，防止校园网认证页返 `200 OK` 被误判通过；
 //! - **并发不串锁**：按规范化 `cred_key` 分桶加锁，锁内通过 `tokio::try_join!` 并行拉取服务器元数据与校验令牌状态；
-//! - **网络热切换**：底层 HTTP 客户端由 `RwLock` 托管，用户在设置中切换代理后无需重启即可作用于外置登录。
+//! - **连接约束**：公网连接使用同一个受限 DNS 解析器，显式本地地址使用可热重载的网络配置。
 
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -25,20 +25,28 @@ use crate::error::{DmcError, DmcResult};
 use crate::traits::AuthProvider;
 use crate::types::{AccountKind, AccountRecord, LaunchAuthTokens, RedactedSecret};
 
+mod endpoints;
 mod injector;
 mod login;
 mod presets;
 
+use endpoints::guarded_public_client;
 use injector::metadata;
-pub use injector::{YggdrasilServer, MAX_METADATA_BYTES, MAX_PREFETCHED_ARG_BYTES};
+/// 外置皮肤站元数据与注入器参数配置。
+pub use injector::{
+    ServerDisplayMetadata, YggdrasilServer, MAX_METADATA_BYTES, MAX_PREFETCHED_ARG_BYTES,
+};
+/// 外置登录会话、角色及登录结果。
 pub use login::{YggdrasilLogin, YggdrasilLoginOutcome, YggdrasilProfile};
 use presets::parse_endpoint;
+/// 皮肤站预设与拖拽链接解析。
 pub use presets::{parse_yggdrasil_url, YggdrasilPreset, YGGDRASIL_PRESETS};
 
 /// 外置皮肤站（Yggdrasil / `authlib-injector`）鉴权提供者。
 #[derive(Clone)]
 pub struct YggdrasilAuthProvider {
     client: Arc<RwLock<Client>>,
+    public_client: Client,
     client_factory: Option<AuthClientBuilderFactory>,
     credentials: Arc<dyn AuthCredentialStore>,
     authlib_injector_jar: PathBuf,
@@ -55,6 +63,7 @@ impl YggdrasilAuthProvider {
         Ok(Self {
             client: Arc::new(RwLock::new(auth_client(http)?)),
             client_factory: None,
+            public_client: guarded_public_client()?,
             credentials,
             authlib_injector_jar,
             refresh_locks: KeyedRefreshLocks::default(),
@@ -71,20 +80,21 @@ impl YggdrasilAuthProvider {
         Ok(Self {
             client: Arc::new(RwLock::new(initial)),
             client_factory: Some(factory),
+            public_client: guarded_public_client()?,
             credentials,
             authlib_injector_jar,
             refresh_locks: KeyedRefreshLocks::default(),
         })
     }
 
-    pub(super) fn http_client(&self) -> Client {
+    fn http_client(&self) -> Client {
         self.client
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
 
-    /// 运行时热替换底层 `reqwest::Client`（使修改后的代理或礼貌 `User-Agent` 立即生效）。
+    /// 热替换显式本地地址使用的客户端，使最新代理与礼貌 `User-Agent` 生效。
     pub fn set_http_client(&self, http: ClientBuilder) -> DmcResult<()> {
         let next = auth_client(http)?;
         *self.client.write().unwrap_or_else(|e| e.into_inner()) = next;
@@ -106,7 +116,7 @@ impl YggdrasilAuthProvider {
         client_token: &RedactedSecret,
     ) -> DmcResult<bool> {
         let response = send(
-            self.http_client()
+            self.endpoint_client(api_url, api_url)?
                 .post(auth_url(api_url, "validate"))
                 .json(&json!({
                     "accessToken": access_token.expose_secret(),
@@ -138,7 +148,7 @@ impl YggdrasilAuthProvider {
             payload["selectedProfile"] = json!(profile);
         }
         let response = send(
-            self.http_client()
+            self.endpoint_client(api_url, api_url)?
                 .post(auth_url(api_url, "refresh"))
                 .json(&payload),
             "外置登录令牌刷新",
@@ -192,7 +202,12 @@ impl AuthProvider for YggdrasilAuthProvider {
                 }
                 let (server, is_valid) = tokio::try_join!(
                     async {
-                        metadata(api_url.clone(), self.metadata_request(&api_url).await?).await
+                        metadata(
+                            api_url.origin(),
+                            api_url.clone(),
+                            self.metadata_request(&api_url, &api_url).await?,
+                        )
+                        .await
                     },
                     self.validate(&api_url, &access_token, &client_token),
                 )?;

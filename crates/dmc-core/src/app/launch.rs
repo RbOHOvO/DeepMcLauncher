@@ -12,25 +12,26 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::{DmcError, DmcResult, ErrorCode};
 use crate::events::TOPIC_MC_PROCESS_STATE;
-use crate::java::{detect_rosetta_status, ensure_rosetta_ready, HostPlatform};
+use crate::java::platform::detect_rosetta_status_async;
+use crate::java::{ensure_rosetta_ready, HostPlatform};
 use crate::mc::{
-    build_launch_command, clones, LaunchBuildInput, LaunchCommandSpec, LogRedactorFn,
-    RunLifecycleHook, SharedPool, VersionJson,
+    build_launch_command, LaunchBuildInput, LaunchCommandSpec, SharedPool, VersionJson,
 };
-use crate::security::RedactionExit;
-use crate::storage::validate_id;
+use crate::storage::{validate_id, AppDb};
 use crate::types::{
     InstanceConfig, JavaMode, LaunchHandle, LaunchRequest, LoaderProfilePatch, RunState,
 };
 
-use super::adapters::DbRunLifecycleHook;
 use super::java_tools::verify_javaagent_jar_present;
 use super::{AppCore, PersistentState};
+
+#[path = "launch_trial.rs"]
+mod trial;
 
 const DEFAULT_STOP_GRACE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// 从受信任根目录解析目标配置、原始 TOML SHA-256 指纹与受限游戏目录；
-/// 副本启动时会校验 `clone_cfg.id == instance_id`，防止跨实例越权借用副本。
+/// 副本启动时同时校验登记来源和配置 ID，防止跨实例借用副本。
 fn resolve_trusted_target(
     p: &PersistentState,
     instance_id: &str,
@@ -46,6 +47,8 @@ fn resolve_trusted_target(
             Ok((cfg, fp, dir))
         }
         Some(cid) => {
+            let dir =
+                crate::mc::clones::clone_root_for_instance(&p.paths.data_root, instance_id, cid)?;
             let (clone_cfg, fp) = p.instance_store.load_clone_with_fingerprint(cid)?;
             if clone_cfg.id != instance_id {
                 return Err(DmcError::invalid_params(format!(
@@ -53,72 +56,12 @@ fn resolve_trusted_target(
                     clone_cfg.id
                 )));
             }
-            let dir = p.paths.data_root.join("clones").join(cid);
             Ok((clone_cfg, fp, dir))
         }
     }
 }
 
 impl AppCore {
-    fn log_redactor_fn(&self) -> LogRedactorFn {
-        let redactor = Arc::clone(&self.redactor);
-        Arc::new(move |line: &str| redactor.redact_for_exit(RedactionExit::GameLog, line))
-    }
-
-    /// 在已持锁状态下孵化受控进程：若为托管 M3 隔离副本，则锁内预采启动时刻指纹、挂载带自动验真的钩子，
-    /// 并在释放副本锁前登记 `pending_trial_run_id`，杜绝试跑退出后事后改包绕过验证。
-    async fn spawn_tracked_process(
-        &self,
-        p: &PersistentState,
-        instance_id: &str,
-        clone_id: Option<&str>,
-        spec: &LaunchCommandSpec,
-        extra_secrets: Vec<String>,
-    ) -> DmcResult<LaunchHandle> {
-        let launch_fps = if let Some(cid) = clone_id {
-            let (data_root, cid_owned) = (p.paths.data_root.clone(), cid.to_owned());
-            tokio::task::spawn_blocking(move || {
-                clones::snapshot_clone_fingerprints(&data_root, &cid_owned)
-            })
-            .await
-            .map_err(|err| DmcError::internal(format!("Clone fingerprint task failed: {err}")))??
-        } else {
-            None
-        };
-        let hook: Arc<dyn RunLifecycleHook> = if clone_id.is_some() {
-            Arc::new(DbRunLifecycleHook::with_data_root(
-                Arc::clone(&p.db),
-                p.paths.data_root.clone(),
-            ))
-        } else {
-            Arc::clone(&p.run_hook) as Arc<dyn RunLifecycleHook>
-        };
-        let handle = self
-            .process_manager
-            .spawn_process(
-                instance_id,
-                clone_id,
-                spec,
-                extra_secrets,
-                self.log_redactor_fn(),
-                hook,
-            )
-            .await?;
-        if let (Some(cid), Some(fps)) = (clone_id, launch_fps) {
-            let (data_root, cid_owned, run_id) = (
-                p.paths.data_root.clone(),
-                cid.to_owned(),
-                handle.run_id.clone(),
-            );
-            tokio::task::spawn_blocking(move || {
-                clones::record_pending_trial(&data_root, &cid_owned, &run_id, fps)
-            })
-            .await
-            .map_err(|err| DmcError::internal(format!("Record pending trial failed: {err}")))??;
-        }
-        Ok(handle)
-    }
-
     /// 在单实例/单副本锁保护下为指定实例或已登记副本拉起自定义命令：
     /// 强制执行 `require_no_pending_op` 拦截半残状态，并将 `working_dir` 严格约束在受信目标目录内。
     pub async fn launch_custom_command_for_instance(
@@ -132,7 +75,7 @@ impl AppCore {
         let p = self.persistent()?;
         validate_id(instance_id)?;
         // 副本走独立锁以免阻塞玩家玩正式实例；正式实例默认走 `acquire_for_write` 与改写共用同把锁。
-        let _guard = match clone_id {
+        let guard = match clone_id {
             Some(cid) => self.instance_locks.acquire_for_clone(cid, &p.db).await?,
             None if !force_multi_launch => {
                 self.instance_locks
@@ -150,6 +93,9 @@ impl AppCore {
         let (_target_cfg, _fp, trusted_game_dir) =
             resolve_trusted_target(p, instance_id, clone_id)?;
 
+        if clone_id.is_none() {
+            recover_saves_before_launch(trusted_game_dir.clone(), &p.db, instance_id).await?;
+        }
         let mut effective_spec = spec.clone();
         if !effective_spec.working_dir.as_os_str().is_empty()
             && effective_spec.working_dir != trusted_game_dir
@@ -162,8 +108,16 @@ impl AppCore {
         }
         effective_spec.working_dir = trusted_game_dir;
 
-        self.spawn_tracked_process(p, instance_id, clone_id, &effective_spec, extra_secrets)
-            .await
+        self.spawn_tracked_process(
+            p,
+            instance_id,
+            clone_id,
+            effective_spec,
+            extra_secrets,
+            guard,
+            CancellationToken::new(),
+        )
+        .await
     }
 
     /// 完整 Minecraft 启动流水线：
@@ -238,7 +192,7 @@ impl AppCore {
                 &installed,
             )?;
             if plan.requires_rosetta {
-                let status = detect_rosetta_status(host);
+                let status = detect_rosetta_status_async(host).await?;
                 ensure_rosetta_ready(&plan, &status)?;
             }
             plan.existing_match.map(|j| j.path).ok_or_else(|| {
@@ -286,7 +240,7 @@ impl AppCore {
                 None => self.instance_locks.acquire(&request.instance_id).await,
             }
         };
-        let _guard = tokio::select! {
+        let guard = tokio::select! {
             biased;
             () = cancel.cancelled() => {
                 return Err(DmcError::cancelled("Launch cancelled while waiting for instance lock"));
@@ -302,6 +256,7 @@ impl AppCore {
         if clone_id.is_none() {
             p.instance_store
                 .require_no_pending_op(&request.instance_id)?;
+            recover_saves_before_launch(trusted_game_dir, &p.db, &request.instance_id).await?;
         }
 
         let (latest_cfg, latest_fp, _) = resolve_trusted_target(p, &request.instance_id, clone_id)?;
@@ -312,8 +267,16 @@ impl AppCore {
             ));
         }
 
-        self.spawn_tracked_process(p, &request.instance_id, clone_id, &spec, extra_secrets)
-            .await
+        self.spawn_tracked_process(
+            p,
+            &request.instance_id,
+            clone_id,
+            spec,
+            extra_secrets,
+            guard,
+            cancel,
+        )
+        .await
     }
 
     /// 使用默认宽限期（2 秒）优雅停止运行中的游戏进程，并等待退出状态落库。
@@ -330,7 +293,21 @@ impl AppCore {
         grace_timeout: Duration,
     ) -> DmcResult<()> {
         let mut rx = self.events.subscribe();
-        self.process_manager.stop_run(run_id, grace_timeout).await?;
+        match self.process_manager.stop_run(run_id, grace_timeout).await {
+            Ok(()) => {}
+            Err(err) if err.code == ErrorCode::ProcessNotFound => {
+                let Some(p) = &self.persistent else {
+                    return Err(err);
+                };
+                let (db, run_id) = (Arc::clone(&p.db), run_id.to_owned());
+                return tokio::task::spawn_blocking(move || {
+                    db.stop_detached_run(&run_id, grace_timeout)
+                })
+                .await
+                .map_err(|err| DmcError::internal(format!("Detached stop task failed: {err}")))?;
+            }
+            Err(err) => return Err(err),
+        }
 
         let deadline = tokio::time::Instant::now() + grace_timeout + Duration::from_secs(3);
         loop {
@@ -385,4 +362,13 @@ impl AppCore {
 
         Ok(true)
     }
+}
+
+async fn recover_saves_before_launch(root: PathBuf, db: &Arc<AppDb>, id: &str) -> DmcResult<()> {
+    let (db, id) = (Arc::clone(db), id.to_owned());
+    tokio::task::spawn_blocking(move || {
+        crate::mc::saves::recover_save_restore_if_idle(&root, &db, &id)
+    })
+    .await
+    .map_err(|err| DmcError::internal(format!("Save restore recovery task failed: {err}")))?
 }

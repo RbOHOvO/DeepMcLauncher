@@ -1,7 +1,7 @@
 //! 按可信会话隔离脱敏工具产物，支持流式分页和有界保留。
 
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Mutex, MutexGuard};
@@ -33,6 +33,13 @@ const MAX_PAGE_LINES: usize = 500;
 const PREVIEW_LINES: usize = 5;
 const PREVIEW_CHARS: usize = 512;
 static STORE_LOCK: Mutex<()> = Mutex::new(());
+
+#[path = "artifacts_fork.rs"]
+mod fork;
+#[path = "artifacts_line.rs"]
+mod line;
+
+use line::read_bounded_line;
 
 /// 数据根内的会话产物存储。
 #[derive(Clone, Debug)]
@@ -94,16 +101,7 @@ impl ArtifactStore {
     ) -> DmcResult<ArtifactSummary> {
         let session_id = id(session_id)?;
         let _guard = lock()?;
-        self.check_dirs(true)?;
-        ensure_tree(self.data_root(), &["cache/artifacts"])?;
-        let root = self.open_root()?;
-        check_kind(&self.root.join(session_id), true, true)?;
-        let session = root.ensure_child(session_id)?;
-        check_kind(&self.root.join(session_id).join(SESSION_OWNER), false, true)?;
-        if !session.has_file(SESSION_OWNER)? {
-            session.replace(SESSION_OWNER, session_id.as_bytes())?;
-        }
-        check_owner(&session, session_id)?;
+        let session = self.ensure_session(session_id)?;
         let artifact_id = format!("art_{}", Ulid::new());
         let file = BoundFile::new(
             session,
@@ -255,6 +253,20 @@ impl ArtifactStore {
         Ok(removed)
     }
 
+    fn ensure_session(&self, session_id: &str) -> DmcResult<Rc<MetadataDir>> {
+        self.check_dirs(true)?;
+        ensure_tree(self.data_root(), &["cache/artifacts"])?;
+        let root = self.open_root()?;
+        check_kind(&self.root.join(session_id), true, true)?;
+        let session = root.ensure_child(session_id)?;
+        check_kind(&self.root.join(session_id).join(SESSION_OWNER), false, true)?;
+        if !session.has_file(SESSION_OWNER)? {
+            session.replace(SESSION_OWNER, session_id.as_bytes())?;
+        }
+        check_owner(&session, session_id)?;
+        Ok(session)
+    }
+
     fn data_root(&self) -> &Path {
         self.root
             .parent()
@@ -337,57 +349,4 @@ fn check_kind(path: &Path, dir: bool, allow_missing: bool) -> DmcResult<()> {
 fn listed_kind(entry: &fs::DirEntry, dir: bool) -> DmcResult<bool> {
     let m = fs::symlink_metadata(entry.path())?;
     Ok(!is_link(&m) && if dir { m.is_dir() } else { m.is_file() })
-}
-
-fn read_bounded_line(
-    reader: &mut impl BufRead,
-    capture: bool,
-    buf: &mut Vec<u8>,
-) -> DmcResult<Option<Option<String>>> {
-    buf.clear();
-    let (mut any, mut truncated) = (false, false);
-    loop {
-        let chunk = match reader.fill_buf() {
-            Ok([]) if !any => return Ok(None),
-            Ok([]) => break,
-            Ok(chunk) => chunk,
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(err.into()),
-        };
-        any = true;
-        let nl = chunk.iter().position(|&b| b == b'\n');
-        let span = nl.unwrap_or(chunk.len());
-        if capture && !truncated {
-            let take = span.min((ARTIFACT_MAX_LINE_BYTES + 1).saturating_sub(buf.len()));
-            buf.extend_from_slice(&chunk[..take]);
-            truncated = buf.len() > ARTIFACT_MAX_LINE_BYTES;
-        }
-        let consumed = nl.map_or(chunk.len(), |i| i + 1);
-        let done = nl.is_some();
-        reader.consume(consumed);
-        if done {
-            break;
-        }
-    }
-    if !capture {
-        return Ok(Some(None));
-    }
-    let invalid = || DmcError::invalid_params("产物文本必须为 UTF-8。");
-    if !truncated {
-        if buf.last() == Some(&b'\r') {
-            buf.pop();
-        }
-        return Ok(Some(Some(
-            std::str::from_utf8(buf).map_err(|_| invalid())?.to_owned(),
-        )));
-    }
-    let head = &buf[..ARTIFACT_MAX_LINE_BYTES];
-    let prefix = match std::str::from_utf8(head) {
-        Ok(valid) => valid,
-        Err(e) if e.error_len().is_none() => {
-            std::str::from_utf8(&head[..e.valid_up_to()]).map_err(|_| invalid())?
-        }
-        Err(_) => return Err(invalid()),
-    };
-    Ok(Some(Some(format!("{prefix}{TRUNCATED_SUFFIX}"))))
 }

@@ -8,7 +8,7 @@ use dmc_core::{AppCore, GameSpec, InstanceConfig, LoaderKind};
 use serde_json::Value;
 
 pub struct Fixture {
-    pub temp: tempfile::TempDir,
+    pub _temp: tempfile::TempDir,
     pub core: Arc<AppCore>,
 }
 
@@ -16,7 +16,7 @@ impl Fixture {
     pub fn new() -> Self {
         let temp = tempfile::tempdir().unwrap();
         let core = Arc::new(AppCore::open(Self::paths(&temp)).unwrap());
-        Self { temp, core }
+        Self { _temp: temp, core }
     }
 
     pub fn paths(temp: &tempfile::TempDir) -> FsPaths {
@@ -52,4 +52,48 @@ pub fn call(index: usize, name: &str, arguments: Value) -> StreamToolCall {
         name: dmc_ai::tools::encode_tool_name(name),
         arguments,
     }
+}
+
+// 旧有离线夹具在退出前登记真实试启动会捕获的文件指纹。
+#[allow(dead_code)]
+pub async fn verify_trial(
+    fixture: &Fixture,
+    instance: &str,
+    clone: &str,
+    run: &str,
+    paths: &[&str],
+) {
+    let root = fixture
+        .core
+        .paths()
+        .unwrap()
+        .data_root
+        .join("clones")
+        .join(clone);
+    let meta_path = root.join("clone_meta.json");
+    let mut meta: Value = serde_json::from_slice(&fs::read(&meta_path).unwrap()).unwrap();
+    let fingerprints = std::iter::once("instance.toml")
+        .chain(paths.iter().copied())
+        .map(|rel| {
+            (
+                rel,
+                dmc_core::storage::sha256_file_sync(&root.join(rel)).unwrap(),
+            )
+        })
+        .collect::<std::collections::BTreeMap<_, _>>();
+    meta["pending_trial_run_id"] = serde_json::json!(run);
+    meta["launch_fingerprints"] = serde_json::json!(fingerprints);
+    fs::write(&meta_path, serde_json::to_vec(&meta).unwrap()).unwrap();
+    let db = fixture.core.db().unwrap();
+    db.insert_run_starting(run, instance, Some(clone)).unwrap();
+    db.record_run_starting_pid(run, std::process::id()).unwrap();
+    db.mark_run_exited(run).unwrap();
+    assert!(
+        fixture
+            .core
+            .mark_clone_trial_verified(clone, run)
+            .await
+            .unwrap()
+            .trial_verified
+    );
 }

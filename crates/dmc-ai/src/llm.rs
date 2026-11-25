@@ -4,6 +4,7 @@ use std::io::{self, Cursor, Read, Write};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
+use crate::profile_credentials::completion_url;
 use dmc_core::security::{RedactionExit, Redactor};
 use dmc_core::{
     AiProfileMeta, DmcError, DmcResult, EventBus, RedactedSecret, TOPIC_AI_STREAM_DELTA,
@@ -14,11 +15,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
-use url::Url;
 
 use crate::diary::{redact_value, DiaryEvent};
 use crate::llm_sse::{SseParser, StreamDelta, StreamResponse};
 use crate::prompt::{resolve_reasoning_policy, Prompt};
+use crate::{AiStreamDelta, AiStreamDeltaEvent};
 
 /// 供应商返回的单步用量与观测指标。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -219,6 +220,12 @@ impl LlmClient {
         let (mut response, tail) = parser.finish()?;
         publisher.push(tail);
         publisher.finish().await;
+        publish_usage(
+            &self.redactor,
+            &self.events,
+            turn,
+            response.usage.clone().unwrap_or_default(),
+        );
         let reasoning = self
             .redactor
             .redact_for_exit(RedactionExit::ToolResult, &response.reasoning_content);
@@ -235,36 +242,30 @@ impl LlmClient {
     }
 }
 
-fn completion_url(base: &str) -> DmcResult<Url> {
-    let invalid = || {
-        DmcError::invalid_params("模型基础网址必须为不含内嵌凭据、查询参数或片段的 HTTP(S) 地址")
-    };
-    let mut url = Url::parse(base.trim()).map_err(|_| invalid())?;
-    if !matches!(url.scheme(), "http" | "https")
-        || url.host().is_none()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
-        return Err(invalid());
-    }
-    let path = url.path().trim_end_matches('/');
-    if path.ends_with("/chat/completions") {
-        let path = path.to_owned();
-        url.set_path(&path);
-    } else {
-        url.set_path(&format!("{path}/chat/completions"));
-    }
-    Ok(url)
+/// 推送一次完成的模型步骤的用量。
+pub(crate) fn publish_usage(
+    redactor: &Redactor,
+    events: &EventBus,
+    turn: &ChatTurn<'_>,
+    mut usage: UsageStats,
+) {
+    usage.cached_tokens = usage.cached_tokens.or(usage.prompt_cache_hit_tokens);
+    let session = redactor.redact_for_exit(RedactionExit::ToolResult, turn.session_id);
+    let turn_id = redactor.redact_for_exit(RedactionExit::ToolResult, turn.turn_id);
+    events.publish_typed(
+        TOPIC_AI_STREAM_DELTA,
+        &AiStreamDeltaEvent::new(&session, &turn_id, AiStreamDelta::Usage { usage }),
+    );
 }
 
+/// 使用流式脱敏器发布正文和思考事件。
 pub(crate) struct SafeDeltas {
     text: Option<RedactedStream>,
     reasoning: Option<RedactedStream>,
 }
 
 impl SafeDeltas {
+    /// 按事件订阅状态启动增量脱敏流。
     pub(crate) fn new(redactor: &Redactor, events: &EventBus, turn: &ChatTurn<'_>) -> Self {
         let mut output = Self {
             text: None,
@@ -273,23 +274,24 @@ impl SafeDeltas {
         if events.receiver_count() != 0 {
             let session_id = redactor.redact_for_exit(RedactionExit::ToolResult, turn.session_id);
             let turn_id = redactor.redact_for_exit(RedactionExit::ToolResult, turn.turn_id);
-            let start = |kind| {
+            let start = |reasoning| {
                 RedactedStream::new(
                     redactor.clone(),
                     DeltaWriter {
                         events: events.clone(),
                         session_id: session_id.clone(),
                         turn_id: turn_id.clone(),
-                        kind,
+                        reasoning,
                     },
                 )
             };
-            output.text = Some(start("text"));
-            output.reasoning = Some(start("reasoning"));
+            output.text = Some(start(false));
+            output.reasoning = Some(start(true));
         }
         output
     }
 
+    /// 将解析器产出的分片交给脱敏流。
     pub(crate) fn push(&mut self, deltas: Vec<StreamDelta>) {
         for delta in deltas {
             let (worker, value) = match delta {
@@ -302,6 +304,7 @@ impl SafeDeltas {
         }
     }
 
+    /// 完成增量脱敏并等待所有分片发出。
     pub(crate) async fn finish(self) {
         let workers = [self.text, self.reasoning];
         for worker in workers.iter().flatten() {
@@ -360,16 +363,26 @@ struct DeltaWriter {
     events: EventBus,
     session_id: String,
     turn_id: String,
-    kind: &'static str,
+    reasoning: bool,
 }
 
 impl Write for DeltaWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let delta = std::str::from_utf8(buf).map_err(io::Error::other)?;
         if !delta.is_empty() {
-            self.events.publish_typed(TOPIC_AI_STREAM_DELTA, &json!({
-                "session_id": self.session_id, "turn_id": self.turn_id, "kind": self.kind, "delta": delta
-            }));
+            let delta = if self.reasoning {
+                AiStreamDelta::Reasoning {
+                    delta: delta.to_owned(),
+                }
+            } else {
+                AiStreamDelta::Text {
+                    delta: delta.to_owned(),
+                }
+            };
+            self.events.publish_typed(
+                TOPIC_AI_STREAM_DELTA,
+                &AiStreamDeltaEvent::new(&self.session_id, &self.turn_id, delta),
+            );
         }
         Ok(buf.len())
     }

@@ -243,7 +243,7 @@ fn request(root: &Path, redactor: &Redactor) -> CrashBundleRequest {
     CrashBundleRequest {
         instance_root: root.to_owned(),
         output_zip_path: root.join("export.zip"),
-        run_id: Some("run_test".to_owned()),
+        run_id: None,
         exit_code: Some(1),
         analysis: analyze_crash(&input(root), redactor).unwrap(),
         mods_report_text: None,
@@ -278,9 +278,9 @@ fn golden_bundle_redacts_all_entries_and_structured_config() {
     );
     for file in [
         "logs/latest.log",
-        ".dmc/game_logs/run_test.log",
         "crash-reports/crash-1.txt",
         "hs_err_pid1234.log",
+        ".dmc/game_logs/run_test.log",
     ] {
         put(
             root,
@@ -297,6 +297,7 @@ fn golden_bundle_redacts_all_entries_and_structured_config() {
     table.extend("[hooks]\npre_launch = 'PRIVATE_HOOK_START'\npost_exit = 'PRIVATE_HOOK_END'\n[account]\noverride_account_id = 'LOCAL_ACCOUNT_BINDING'\n".parse::<toml::Table>().unwrap());
     put(root, "instance.toml", toml::to_string(&table).unwrap());
     let mut req = request(root, &redactor);
+    req.run_id = Some("run_test".into());
     req.analysis.summary_zh = private.to_owned();
     req.mods_report_text = Some(private.to_owned());
     let result = export_redacted_crash_bundle(&req, &redactor).unwrap();
@@ -399,6 +400,11 @@ fn byte_and_line_caps_hide_fragments_and_preserve_log_tail() {
     tail.write_all(b"\nCaused by: OutOfMemoryError: Java heap space\n")
         .unwrap();
     drop(tail);
+    put(
+        root,
+        ".dmc/game_logs/run_test.log",
+        "launcher log initialized",
+    );
     let redactor = Redactor::with_home("");
     redactor.register("api_key", "private-boundary-key");
     let req = request(root, &redactor);
@@ -413,18 +419,28 @@ fn byte_and_line_caps_hide_fragments_and_preserve_log_tail() {
 }
 
 #[test]
-fn malformed_config_exports_redacted_comments_and_omits_sensitive_sections() {
+fn malformed_config_omits_raw_content_and_utf16_secrets() {
     let dir = tempdir().unwrap();
     let root = dir.path();
     let redactor = Redactor::with_home("");
-    put(root, "instance.toml", "name = [ \"http://user:p@ss@proxy:8080\"\n[\"h\\u006foks\"]\npre_launch = 'SENSITIVE_SCRIPT'\n[account]\noverride_account_id = 'PRIVATE_BINDING'\n");
-    let result = export_redacted_crash_bundle(&request(root, &redactor), &redactor).unwrap();
-    let files = unzip(&result.output_zip_path);
-    let config = &files["instance_safe.toml"];
-    assert!(config.contains("解析失败"));
-    assert!(config.contains("http://<REDACTED:proxy_auth>@proxy:8080"));
-    for secret in ["p@ss", "SENSITIVE_SCRIPT", "PRIVATE_BINDING"] {
-        assert!(!config.contains(secret));
+    let bad = "name = [ \"http://user:p@ss@proxy:8080\"\n[hooks]\npre_launch = 'SENSITIVE_SCRIPT'";
+    for bytes in [
+        bad.as_bytes().to_vec(),
+        encode_utf16(bad, false, true),
+        encode_utf16(bad, true, true),
+        b"name = 'private'\0\x96".to_vec(),
+    ] {
+        put(root, "instance.toml", bytes);
+        let result = export_redacted_crash_bundle(&request(root, &redactor), &redactor).unwrap();
+        let files = unzip(&result.output_zip_path);
+        let config = &files["instance_safe.toml"];
+        assert_eq!(
+            config,
+            "# instance.toml failed to parse cleanly; raw content omitted for safety\n"
+        );
+        for secret in ["p@ss", "SENSITIVE_SCRIPT", "private", "\0"] {
+            assert!(!config.contains(secret));
+        }
     }
 }
 
@@ -474,4 +490,246 @@ fn zip_publish_error_cleans_same_directory_temporary_file() {
     assert!(export_redacted_crash_bundle(&req, &redactor).is_err());
     assert_eq!(fs::read_dir(root).unwrap().count(), 1);
     assert!(req.output_zip_path.is_dir());
+}
+
+fn encode_utf16(text: &str, little_endian: bool, bom: bool) -> Vec<u8> {
+    bom.then_some(0xfeff)
+        .into_iter()
+        .chain(text.encode_utf16())
+        .flat_map(|unit| {
+            if little_endian {
+                unit.to_le_bytes()
+            } else {
+                unit.to_be_bytes()
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn zip_decodes_utf16_and_redacts_bearer_and_registered_secrets() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let redactor = Redactor::with_home("");
+    let registered = "secret-that-only-dictionary-matches";
+    let bearer = "word_of_unregistered_bearer_token";
+    redactor.register("api_key", registered);
+    let text = format!("Authorization: Bearer {bearer}\r\nsecret={registered}\n中文日志😀\n");
+    let files = [
+        ("crash-reports/utf16le-bom.txt", true, true),
+        ("crash-reports/utf16le.txt", true, false),
+        ("crash-reports/utf16be-bom.txt", false, true),
+        ("logs/latest.log", false, false),
+    ];
+    for (path, little, bom) in files {
+        put(root, path, encode_utf16(&text, little, bom));
+    }
+    let result = export_redacted_crash_bundle(&request(root, &redactor), &redactor).unwrap();
+    let zip = unzip(&result.output_zip_path);
+    for (path, _, _) in files {
+        let entry = &zip[&format!("crash_and_logs/{path}")];
+        assert!(
+            entry.contains("Authorization: Bearer <REDACTED:"),
+            "{entry}"
+        );
+        assert!(entry.contains("<REDACTED:api_key>"), "{entry}");
+        assert!(entry.contains("中文日志😀"), "{entry}");
+    }
+    for entry in zip.values() {
+        assert!(!entry.contains(registered));
+        assert!(!entry.contains(bearer));
+    }
+}
+
+#[test]
+fn zip_omits_binary_logs_with_nuls_even_after_encoding_probe() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let redactor = Redactor::with_home("");
+    let secret = "binary-private-token";
+    let mut binary = b"ordinary looking header\n".repeat(700);
+    binary.extend_from_slice(b"\0\x01\x96");
+    binary.extend_from_slice(secret.as_bytes());
+    put(root, "logs/latest.log", binary);
+    let result = export_redacted_crash_bundle(&request(root, &redactor), &redactor).unwrap();
+    let entries = unzip(&result.output_zip_path);
+    assert_eq!(
+        entries["crash_and_logs/logs/latest.log"],
+        "<REDACTED:binary_or_unrecognized_encoding_omitted>\n"
+    );
+    assert!(!entries.values().any(|entry| entry.contains(secret)));
+}
+
+#[test]
+fn utf16_tail_aligns_units_and_skips_partial_first_line() {
+    let dir = tempdir().unwrap();
+    let path = "logs/latest.log";
+    let secret = "partial-tail-private-token";
+    let text = format!("Discard {secret} 😀\r\nAuthorization: Bearer still_secret\r\n保留😀\n");
+    for little_endian in [false, true] {
+        let bytes = encode_utf16(&text, little_endian, true);
+        put(dir.path(), path, &bytes);
+        let mut output = Vec::new();
+        write_redacted_lines(
+            File::open(dir.path().join(path)).unwrap(),
+            &mut output,
+            bytes.len() as u64 - 5,
+            true,
+            &Redactor::with_home(""),
+            ToolResult,
+        )
+        .unwrap();
+        let text = String::from_utf8(output).unwrap();
+        assert!(
+            text.starts_with("Authorization: Bearer <REDACTED:"),
+            "{text}"
+        );
+        assert!(text.ends_with("保留😀\n"), "{text}");
+        assert!(!text.contains(secret));
+        assert!(!text.contains("still_secret"));
+    }
+}
+
+#[test]
+fn run_specific_game_log_excludes_stale_out_of_memory_report() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    put(
+        root,
+        "crash-reports/old-oom.txt",
+        "OutOfMemoryError: Java heap space",
+    );
+    File::open(root.join("crash-reports/old-oom.txt"))
+        .unwrap()
+        .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(60))
+        .unwrap();
+    put(
+        root,
+        ".dmc/game_logs/run_test.log",
+        "Caused by: MixinApplyError",
+    );
+    let report = analyze_crash(&input(root), &Redactor::with_home("")).unwrap();
+    assert_eq!(report.findings.len(), 1);
+    assert_eq!(report.findings[0].rule_id, CrashRuleId::MixinConflict);
+}
+
+#[tokio::test]
+async fn instance_crash_uses_active_run_timestamp_and_jvm_pid() {
+    use crate::storage::FsPaths;
+    use crate::types::{GameSpec, InstanceConfig, LoaderKind};
+    use crate::AppCore;
+
+    let dir = tempdir().unwrap();
+    let core = AppCore::open(FsPaths::from_roots(
+        dir.path().join("app"),
+        dir.path().join("data"),
+    ))
+    .unwrap();
+    let instance_id = "run_instance";
+    let config = InstanceConfig::new(
+        instance_id,
+        "崩溃证据测试",
+        "2025-01-01T00:00:00Z",
+        GameSpec {
+            mc_version: "1.21.1".into(),
+            loader: LoaderKind::Vanilla,
+            loader_version: String::new(),
+        },
+    );
+    core.create_instance(&config).await.unwrap();
+    let root = core.instance_dir(instance_id).unwrap();
+    let db = core.db().unwrap();
+    db.insert_run_starting("run_test", instance_id, None)
+        .unwrap();
+    db.record_run_starting_pid("run_test", 1234).unwrap();
+    put(
+        &root,
+        "crash-reports/old-oom.txt",
+        "OutOfMemoryError: Java heap space",
+    );
+    File::open(root.join("crash-reports/old-oom.txt"))
+        .unwrap()
+        .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(60))
+        .unwrap();
+    put(
+        &root,
+        "hs_err_pid9876.log",
+        "# SIGSEGV\nOutOfMemoryError: Java heap space",
+    );
+    put(
+        &root,
+        "hs_err_pid1234.log",
+        "# SIGSEGV\n# Problematic frame:\n# C [matching.dll+0x42]",
+    );
+    put(&root, ".dmc/game_logs/run_test.log", "finished");
+    let report = core
+        .analyze_instance_crash(instance_id, Some(1), Some("run_test".into()), None)
+        .await
+        .unwrap();
+    assert_eq!(report.findings.len(), 1);
+    assert_eq!(report.findings[0].rule_id, CrashRuleId::NativeJvmCrash);
+    assert_eq!(
+        report.findings[0].extracted["native_library"],
+        "matching.dll"
+    );
+}
+
+#[test]
+fn explicit_be_bom_wins_over_misleading_le_header() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let header = "\u{4100}".repeat(260);
+    let text = format!("{header}\nAuthorization: Bearer be-private-value\n");
+    put(
+        root,
+        "crash-reports/explicit-be.txt",
+        encode_utf16(&text, false, true),
+    );
+    let redactor = Redactor::with_home("");
+    let exported = export_redacted_crash_bundle(&request(root, &redactor), &redactor).unwrap();
+    let files = unzip(&exported.output_zip_path);
+    let report = &files["crash_and_logs/crash-reports/explicit-be.txt"];
+    assert!(report.starts_with(&header));
+    assert!(report.contains("Authorization: Bearer <REDACTED:token>"));
+    assert!(!report.contains("be-private-value"));
+}
+
+#[test]
+fn explicit_run_bundle_omits_later_and_unattributed_reports() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let redactor = Redactor::with_home("");
+    put(root, ".dmc/game_logs/run_test.log", "original session log");
+    put(
+        root,
+        "crash-reports/next.txt",
+        "OutOfMemoryError: Java heap space",
+    );
+    put(
+        root,
+        "logs/latest.log",
+        "java.lang.NoSuchMethodError: later run",
+    );
+    let current = fs::metadata(root.join(".dmc/game_logs/run_test.log"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    for path in ["crash-reports/next.txt", "logs/latest.log"] {
+        File::open(root.join(path))
+            .unwrap()
+            .set_modified(current + Duration::from_secs(1))
+            .unwrap();
+    }
+    let mut req = request(root, &redactor);
+    req.run_id = Some("run_test".into());
+    assert!(req.analysis.findings.is_empty());
+    let bundle = export_redacted_crash_bundle(&req, &redactor).unwrap();
+    let files = unzip(&bundle.output_zip_path);
+    assert!(files.contains_key("crash_and_logs/game_log.txt"));
+    assert!(!files.contains_key("crash_and_logs/crash-reports/next.txt"));
+    assert!(!files.contains_key("crash_and_logs/logs/latest.log"));
+
+    req.run_id = Some("missing_run".into());
+    let bundle = export_redacted_crash_bundle(&req, &redactor).unwrap();
+    assert_eq!(bundle.file_count, 3);
 }

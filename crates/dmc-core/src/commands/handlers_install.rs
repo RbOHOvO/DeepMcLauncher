@@ -7,6 +7,15 @@
 mod content_ops;
 #[path = "handlers_java.rs"]
 mod java_ops;
+#[path = "mirror_select.rs"]
+mod mirror_select;
+#[path = "pool_metadata.rs"]
+mod pool_metadata;
+
+/// 检查当前 Minecraft 下载源状态。
+pub(super) use mirror_select::ensure_mc_mirror;
+/// 读取或下载已校验的游戏版本详情清单。
+pub(super) use pool_metadata::{load_or_download_version_json, read_cached_version};
 
 use std::path::PathBuf;
 
@@ -15,24 +24,27 @@ use ulid::Ulid;
 
 use crate::java::HostPlatform;
 use crate::mc::{
-    verify_file_integrity, AssetIndexJson, FabricLoader, ForgeLoader, NeoForgeLoader, QuiltLoader,
-    RuleContext, SharedPool, VanillaLoader, VersionJson, VersionManifestV2, FABRIC_META_BASE_URL,
-    FORGE_MAVEN_BASE_URL, MOJANG_VERSION_MANIFEST_V2_URL, NEOFORGE_MAVEN_BASE_URL,
-    QUILT_META_BASE_URL,
+    FabricLoader, ForgeLoader, NeoForgeLoader, QuiltLoader, RuleContext, SharedPool, VanillaLoader,
+    VersionJson, VersionManifestV2, FABRIC_META_BASE_URL, FORGE_MAVEN_BASE_URL,
+    MOJANG_VERSION_MANIFEST_V2_URL, NEOFORGE_MAVEN_BASE_URL, QUILT_META_BASE_URL,
 };
 use crate::net::DEFAULT_BMCLAPI_BASE_URL;
 use crate::storage::locks::validate_version_segment;
 use crate::types::{
-    AssetKind, DownloadItem, HashSpec, InstanceConfig, JavaMode, LoaderInstallRequest, LoaderKind,
-    LoaderLibrary, LoaderProfilePatch, LoaderVersion,
+    AssetKind, InstanceConfig, JavaMode, LoaderInstallRequest, LoaderKind, LoaderLibrary,
+    LoaderProfilePatch, LoaderVersion,
 };
-use crate::{DmcError, DmcResult, ErrorCode, ModLoader};
+use crate::{DmcResult, ModLoader};
 
 use super::schema::result;
 use super::schema_gui::{InstallInstanceParams, ListLoaderVersions, ListMcVersions};
 use super::{check_cancel, Invocation};
+use mirror_select::with_mc_mirror;
+use pool_metadata::load_asset_index;
 
+/// 市场查询与单包模组安装命令。
 pub(super) use content_ops::{get_project, install_mod, list_project_versions};
+/// Java 管理及启动脚本命令。
 pub(super) use java_ops::{install_java, match_java, mc_export_script};
 
 /// 拉取 Mojang 版本清单（遵循当前镜像优先级并在镜像关闭或故障时自动回退下一可用源）。
@@ -68,23 +80,14 @@ pub(super) async fn mc_list_loader_versions(
         return result(versions);
     }
 
-    let cfg = ctx.core().config_snapshot().await;
     let http = ctx.core().net_client().current_http();
-    let use_bmclapi = cfg.mirrors.bmclapi.enabled && p.loader != LoaderKind::Quilt;
-    let primary = build_loader(p.loader, http.clone(), use_bmclapi)
-        .list_versions(&p.mc_version, ctx.cancel.clone())
-        .await;
-    let versions = match primary {
-        Ok(list) => list,
-        Err(err)
-            if use_bmclapi && cfg.mirrors.mojang.enabled && err.code != ErrorCode::Cancelled =>
-        {
-            build_loader(p.loader, http, false)
-                .list_versions(&p.mc_version, ctx.cancel.clone())
-                .await?
-        }
-        Err(err) => return Err(err),
-    };
+    let mc_version = &p.mc_version;
+    let cancel = &ctx.cancel;
+    let versions = with_mc_mirror(ctx.core().mirrors(), cancel, |snap| {
+        let loader = select_loader(p.loader, &http, snap.mirror.id())?;
+        Some(async move { loader.list_versions(mc_version, cancel.clone()).await })
+    })
+    .await?;
     result(versions)
 }
 
@@ -98,48 +101,23 @@ pub(super) async fn mc_install_instance(
     let game = &instance.game;
     validate_version_segment(&game.mc_version)?;
     let pool = SharedPool::from_data_root(&ctx.core().paths()?.data_root);
+    ensure_mc_mirror(ctx.core().mirrors())?;
     let version = load_or_download_version_json(&ctx, &pool, &game.mc_version).await?;
+    let asset_index = load_asset_index(&ctx, &pool, &version).await?;
     let (extra_libs, companion_mods, _) =
         resolve_loader_patch(&ctx, &instance, &pool, &version).await?;
 
-    let asset_index = if let Some(ref idx_ref) = version.asset_index {
-        let idx_path = pool.asset_index_path(&idx_ref.id);
-        if !verify_file_integrity(&idx_path, Some(idx_ref.size), Some(&idx_ref.sha1), true) {
-            ctx.core()
-                .downloader()
-                .download_one(
-                    "asset_index",
-                    DownloadItem {
-                        url: idx_ref.url.clone(),
-                        asset_kind: AssetKind::Manifest,
-                        dest_path: idx_path.clone(),
-                        hash: Some(HashSpec::Sha1(idx_ref.sha1.clone())),
-                        expected_size: Some(idx_ref.size),
-                        allow_mirrors: true,
-                    },
-                    ctx.cancel.clone(),
-                )
-                .await?;
-        }
-        if p.download_assets {
-            let raw = tokio::fs::read(&idx_path).await?;
-            Some(serde_json::from_slice::<AssetIndexJson>(&raw)?)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    let missing = pool
+    let mut missing = pool
         .collect_missing_files_async(
             version.clone(),
             extra_libs,
-            asset_index,
+            asset_index.filter(|_| p.download_assets),
             RuleContext::for_platform(HostPlatform::current()),
             false,
         )
         .await?;
+    // 索引只能经由清单读取、校验和发布流程写入。
+    missing.retain(|file| file.asset_kind != AssetKind::Manifest);
     let (downloaded_files, downloaded_bytes) = if missing.is_empty() {
         (0usize, 0u64)
     } else {
@@ -168,79 +146,20 @@ pub(super) async fn mc_install_instance(
     }))
 }
 
-pub(in crate::commands) async fn fetch_manifest_with_mirrors(
-    ctx: &Invocation<'_>,
-) -> DmcResult<VersionManifestV2> {
-    let snapshots = ctx.core().mirrors().active_snapshots();
-    if snapshots.is_empty() {
-        return Err(DmcError::network(
-            "所有下载源均已禁用，请至少开启一个下载源。",
-        ));
-    }
+async fn fetch_manifest_with_mirrors(ctx: &Invocation<'_>) -> DmcResult<VersionManifestV2> {
     let http = ctx.core().net_client().current_http();
-    let mut last_err = None;
-    for snap in snapshots {
-        let Some(url) = snap
+    let cancel = &ctx.cancel;
+    with_mc_mirror(ctx.core().mirrors(), cancel, |snap| {
+        let url = snap
             .mirror
-            .rewrite_url(MOJANG_VERSION_MANIFEST_V2_URL, AssetKind::Manifest)
-        else {
-            continue;
-        };
+            .rewrite_url(MOJANG_VERSION_MANIFEST_V2_URL, AssetKind::Manifest)?;
         let loader = VanillaLoader::with_manifest_url(http.clone(), url);
-        let res = tokio::select! {
-            biased;
-            () = ctx.cancel.cancelled() => return Err(super::cancelled()),
-            () = snap.cancel_token.cancelled() => {
-                last_err = Some(DmcError::network("当前镜像源已关闭，正在回退下一源。"));
-                continue;
-            }
-            out = loader.fetch_manifest(&ctx.cancel) => out,
-        };
-        match res {
-            Ok(manifest) => return Ok(manifest),
-            Err(err) if err.code == ErrorCode::Cancelled => return Err(err),
-            Err(err) => last_err = Some(err),
-        }
-    }
-    Err(last_err.unwrap_or_else(|| DmcError::network("无法从任何可用下载源拉取版本清单。")))
+        Some(async move { loader.fetch_manifest(cancel).await })
+    })
+    .await
 }
 
-pub(in crate::commands) async fn load_or_download_version_json(
-    ctx: &Invocation<'_>,
-    pool: &SharedPool,
-    mc_version: &str,
-) -> DmcResult<VersionJson> {
-    let path = pool.version_json_path(mc_version);
-    if let Ok(bytes) = tokio::fs::read(&path).await {
-        if let Ok(parsed) = serde_json::from_slice::<VersionJson>(&bytes) {
-            if parsed.id == mc_version {
-                return Ok(parsed);
-            }
-        }
-    }
-    let manifest = fetch_manifest_with_mirrors(ctx).await?;
-    let entry = manifest.find_version(mc_version).ok_or_else(|| {
-        DmcError::not_found(format!("未在版本清单中找到 Minecraft {mc_version}。"))
-    })?;
-    ctx.core()
-        .downloader()
-        .download_one(
-            "version_json",
-            DownloadItem {
-                url: entry.url.clone(),
-                asset_kind: AssetKind::Manifest,
-                dest_path: path.clone(),
-                hash: entry.sha1.clone().map(HashSpec::Sha1),
-                expected_size: None,
-                allow_mirrors: true,
-            },
-            ctx.cancel.clone(),
-        )
-        .await?;
-    let bytes = tokio::fs::read(&path).await?;
-    Ok(serde_json::from_slice(&bytes)?)
-}
-
+/// 解析当前游戏加载器所需的补丁与伴生模组。
 pub(in crate::commands) async fn resolve_loader_patch(
     ctx: &Invocation<'_>,
     instance: &InstanceConfig,
@@ -252,7 +171,6 @@ pub(in crate::commands) async fn resolve_loader_patch(
         return Ok((Vec::new(), Vec::new(), None));
     }
     validate_version_segment(&game.loader_version)?;
-    let cfg = ctx.core().config_snapshot().await;
     let http = ctx.core().net_client().current_http();
     let req = LoaderInstallRequest {
         mc_version: game.mc_version.clone(),
@@ -260,26 +178,33 @@ pub(in crate::commands) async fn resolve_loader_patch(
         pool_dir: pool.pool_root().to_owned(),
         java_path: resolve_loader_java(ctx, instance, version).await,
     };
-    let use_bmclapi = cfg.mirrors.bmclapi.enabled && game.loader != LoaderKind::Quilt;
-    let primary = build_loader(game.loader, http.clone(), use_bmclapi)
-        .install_profile(&req, ctx.cancel.clone())
-        .await;
-    let patch = match primary {
-        Ok(p) => p,
-        Err(err)
-            if use_bmclapi && cfg.mirrors.mojang.enabled && err.code != ErrorCode::Cancelled =>
-        {
-            build_loader(game.loader, http, false)
-                .install_profile(&req, ctx.cancel.clone())
-                .await?
-        }
-        Err(err) => return Err(err),
-    };
+    let cancel = &ctx.cancel;
+    let req = &req;
+    let patch = with_mc_mirror(ctx.core().mirrors(), cancel, |snap| {
+        let loader = select_loader(game.loader, &http, snap.mirror.id())?;
+        Some(async move { loader.install_profile(req, cancel.clone()).await })
+    })
+    .await?;
+    for library in &patch.libraries {
+        pool.loader_library_path(&library.path)?;
+    }
     Ok((
         patch.libraries.clone(),
         patch.recommended_companion_mods.clone(),
         Some(patch),
     ))
+}
+
+fn select_loader(
+    kind: LoaderKind,
+    http: &reqwest::Client,
+    mirror: &str,
+) -> Option<Box<dyn ModLoader>> {
+    let use_bmclapi = mirror == "bmclapi";
+    if use_bmclapi && kind == LoaderKind::Quilt {
+        return None;
+    }
+    Some(build_loader(kind, http.clone(), use_bmclapi))
 }
 
 fn build_loader(kind: LoaderKind, http: reqwest::Client, use_bmclapi: bool) -> Box<dyn ModLoader> {
@@ -315,6 +240,7 @@ fn build_loader(kind: LoaderKind, http: reqwest::Client, use_bmclapi: bool) -> B
     }
 }
 
+/// 推导加载器安装器可以使用的本地 Java 路径。
 pub(in crate::commands) async fn resolve_loader_java(
     ctx: &Invocation<'_>,
     instance: &InstanceConfig,

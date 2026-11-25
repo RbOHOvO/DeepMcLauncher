@@ -18,6 +18,7 @@ use crate::types::{AccountRecord, RedactedSecret};
 const OAUTH_STAGE: &str = "微软授权换票";
 
 impl MicrosoftAuthProvider {
+    /// 提交 OAuth 表单并返回微软令牌。
     pub(super) async fn exchange_oauth(
         &self,
         form: &[(&str, &str)],
@@ -44,6 +45,7 @@ impl MicrosoftAuthProvider {
         json(response, OAUTH_STAGE).await.map_err(OAuthError::Other)
     }
 
+    /// 交换 Xbox 与 Minecraft 令牌并校验已购买角色档案。
     pub(super) async fn minecraft_login(
         &self,
         oauth: OAuthToken,
@@ -107,11 +109,13 @@ impl MicrosoftAuthProvider {
                 kind: self.kind(),
                 username: String::new(),
                 uuid: String::new(),
+                ms_client_id: None,
                 yggdrasil_api_url: None,
                 skin_url: None,
                 updated_at: String::new(),
             }
         };
+        account.ms_client_id = self.client_id.clone();
         account.username = profile.name;
         account.uuid = uuid.simple().to_string();
         account.updated_at = Utc::now().to_rfc3339();
@@ -200,15 +204,22 @@ impl MicrosoftAuthProvider {
     }
 }
 
+/// 微软设备码轮询和 OAuth 换票的内部错误分类。
 pub(super) enum OAuthError {
+    /// 设备授权仍在等待用户确认。
     Pending,
+    /// 服务端要求降低轮询频率。
     SlowDown,
+    /// 一次性设备码已经过期。
     Expired,
+    /// 微软换票请求超时。
     Timeout,
+    /// 其他已映射为应用错误的失败。
     Other(DmcError),
 }
 
 impl OAuthError {
+    /// 转换成调用方可展示的登录错误。
     pub(super) fn into_error(self) -> DmcError {
         match self {
             Self::Pending => DmcError::auth_failed("微软授权尚未完成。"),
@@ -220,6 +231,7 @@ impl OAuthError {
     }
 }
 
+/// 从微软的 OAuth 错误响应中识别授权失败原因。
 pub(super) async fn oauth_error(response: reqwest::Response, stage: &str) -> OAuthError {
     let status = response.status();
     let body = response.json::<OAuthErrorResponse>().await.ok();
@@ -250,7 +262,7 @@ async fn xbox_error(response: reqwest::Response, stage: &str) -> DmcError {
         .map_or_else(|| unexpected_status(stage, status), DmcError::auth_failed)
 }
 
-// 将 Xbox / XSTS 返回的十进制 `XErr` 业务码精准映射为可操作的中文处置指引，避免玩家面对一串长数字无从下手。
+/// 将 Xbox / XSTS 返回的十进制 `XErr` 业务码精准映射为可操作的中文处置指引，避免玩家面对一串长数字无从下手。
 pub(super) fn xbox_error_message(xerr: u64) -> Option<&'static str> {
     match xerr {
         2148916233 => Some("该微软账号尚未创建 Xbox 档案，请先登录 Xbox 网站创建档案后重试。"),
@@ -271,6 +283,7 @@ struct OAuthErrorResponse {
 }
 
 #[derive(Deserialize)]
+/// 微软 OAuth 响应中的访问及刷新令牌。
 pub(super) struct OAuthToken {
     access_token: String,
     refresh_token: Option<String>,

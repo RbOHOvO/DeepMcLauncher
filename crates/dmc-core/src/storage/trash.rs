@@ -20,7 +20,9 @@ use super::workspace::BoundFile;
 use super::{AppDb, FsPaths, TrashEntryRecord};
 use crate::error::{DmcError, DmcResult, ErrorCode};
 
+/// 回滚预检提供给调用方的来源分类。
 pub use trash_stage::RollbackPreflight;
+/// 回滚下载准备和远端来源校验。
 pub(super) use trash_stage::{lookup_mod_source, public_download_url, DownloadStage};
 
 /// 本地回收区默认容量（2 GiB）。
@@ -240,7 +242,7 @@ impl TrashStore {
     }
 
     /// 取得回滚与淘汰共用的文件事务锁。
-    pub(super) fn lock(&self) -> DmcResult<MutexGuard<'static, ()>> {
+    pub(crate) fn lock(&self) -> DmcResult<MutexGuard<'static, ()>> {
         TRASH_MUTATION
             .lock()
             .map_err(|_| DmcError::internal("Trash lock was poisoned"))
@@ -252,7 +254,7 @@ impl TrashStore {
     }
 
     /// 备妥旧 Mod；正式文件继续保留到日志持久化之后。
-    pub(super) fn backup(
+    pub(crate) fn backup(
         &self,
         instance_id: &str,
         entry: &super::SnapshotModEntry,
@@ -273,6 +275,22 @@ impl TrashStore {
             return Err(err);
         }
         Ok(format!("{BLOB_PREFIX}{}", record.blob_filename))
+    }
+
+    /// 将已刷盘的回收备份绑定为正式旧文件的同卷改名目标。
+    pub(crate) fn retirement_target(
+        &self,
+        reference: &str,
+    ) -> DmcResult<Option<super::dir_handle::BoundTarget>> {
+        let Some(name) = blob_name(reference) else {
+            return Ok(None);
+        };
+        let data = super::dir_handle::BoundDir::open(&self.paths.data_root.canonicalize()?)?;
+        let target = data.target(&Path::new(BLOB_PREFIX).join(name), false)?;
+        target
+            .open()?
+            .ok_or_else(|| DmcError::rollback_missing_files("Trash backup missing"))?;
+        Ok(Some(target))
     }
 
     /// 查找一份完整备份，跳过指纹相同但损坏或已经缺失的副本。

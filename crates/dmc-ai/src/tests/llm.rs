@@ -156,69 +156,192 @@ async fn event_bus_releases_safe_lines_and_masks_secrets_across_deltas() {
 }
 
 #[tokio::test]
-async fn llm_client_from_net_client_uses_configured_doh_and_refuses_redirects() {
-    use super::{profile, prompt::make_prompt, user};
-    use crate::llm::LlmClient;
-    use axum::routing::{get, post};
-    use axum::{Json, Router};
-    use dmc_core::net::NetClient;
-    use dmc_core::{NetworkSettings, ProxyKind, ReasoningReplayPolicy, RedactedSecret};
+async fn mock_step_and_tool_batch_emit_typed_stream_events() {
+    use std::{fs, sync::Arc};
 
-    let doh_app = Router::new().route(
-        "/resolve",
-        get(|| async {
-            Json(json!({
-                "Status": 0,
-                "Answer": [{"name": "llm-test.invalid.", "type": 1, "TTL": 60, "data": "127.0.0.1"}]
-            }))
-        }),
+    use crate::diary::SessionScope;
+    use crate::llm::publish_usage;
+    use crate::scheduler::{ToolBatch, ToolBatchScheduler};
+    use crate::tools::FrozenTools;
+    use crate::undo::TurnUndoTracker;
+    use crate::{AiStreamDelta, AiStreamDeltaEvent};
+    use dmc_core::{storage::FsPaths, AppCore};
+
+    let temp = tempfile::tempdir().unwrap();
+    let core = Arc::new(
+        AppCore::open(FsPaths::from_roots(
+            temp.path().join("app"),
+            temp.path().join("data"),
+        ))
+        .unwrap(),
     );
-    let doh_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let doh_addr = doh_listener.local_addr().unwrap();
-    let doh_srv = tokio::spawn(async move {
-        let _ = axum::serve(doh_listener, doh_app).await;
-    });
-
-    let redirect_app = Router::new().route(
-        "/v1/chat/completions",
-        post(|| async { axum::response::Redirect::temporary("http://127.0.0.1:9/steal") }),
-    );
-    let llm_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let llm_port = llm_listener.local_addr().unwrap().port();
-    let llm_srv = tokio::spawn(async move {
-        let _ = axum::serve(llm_listener, redirect_app).await;
-    });
-
-    let net = NetClient::new(
-        &NetworkSettings {
-            proxy_kind: ProxyKind::Direct,
-            doh_enabled: true,
-            doh_url: Some(format!("http://{doh_addr}/resolve")),
-            ..NetworkSettings::default()
-        },
-        None,
-    )
-    .unwrap();
-    let redactor = Redactor::with_home("");
-    let client = LlmClient::from_net_client(&net, redactor.clone(), EventBus::default()).unwrap();
-    let mut prof = profile(ReasoningReplayPolicy::Omit);
-    prof.base_url = format!("http://llm-test.invalid:{llm_port}/v1");
-    let prompt = make_prompt(&redactor);
-    let history = [user("t1", "hi")];
+    core.create_instance(&super::instance("stream_instance"))
+        .await
+        .unwrap();
+    let root = core.instance_dir("stream_instance").unwrap();
+    fs::create_dir_all(root.join("config")).unwrap();
+    fs::write(root.join("config/test.toml"), "count = 0").unwrap();
+    let workbench = crate::AiWorkbench::new(Arc::clone(&core));
+    let mut session = workbench
+        .open_or_create_session(&SessionScope::Global, "stream_session")
+        .unwrap();
+    let mut events = core.events().subscribe();
     let turn = ChatTurn {
-        session_id: "s1",
-        turn_id: "t1",
-        diary_events: &history,
+        session_id: "stream_session",
+        turn_id: "stream_turn",
+        diary_events: &[],
         goal_progress: None,
     };
-    let key = RedactedSecret::new("sk-secret-bearer");
-    let err = client
-        .stream_chat(&prof, Some(&key), &prompt, &turn, &CancellationToken::new())
+    let cancel = CancellationToken::new();
+    let mut parser = SseParser::new(cancel.clone());
+    let mut publisher = SafeDeltas::new(core.redactor(), core.events(), &turn);
+    let chunk = sse(json!({
+        "choices":[{"index":0,"delta":{
+            "content":"正文\n", "reasoning_content":"思考\n",
+            "tool_calls":[{"index":0,"id":"edit","function":{"name":"workspace__edit",
+              "arguments":r#"{"instance_id":"stream_instance","rel_path":"config/test.toml","old":"0","new":"1"}"#}}]
+        },"finish_reason":"tool_calls"}],
+        "usage":{"prompt_tokens":20,"completion_tokens":4,"total_tokens":24,"prompt_tokens_details":{"cached_tokens":10}}
+    }));
+    publisher.push(parser.feed(chunk.as_bytes()).unwrap());
+    publisher.push(parser.feed(b"data: [DONE]\n\n").unwrap());
+    let (response, tail) = parser.finish().unwrap();
+    publisher.push(tail);
+    publisher.finish().await;
+    publish_usage(
+        core.redactor(),
+        core.events(),
+        &turn,
+        response.usage.unwrap(),
+    );
+    let scheduler = ToolBatchScheduler::new(Arc::clone(&core), FrozenTools::build_default());
+    let mut undo = TurnUndoTracker::new(turn.turn_id);
+    scheduler
+        .run_batch(
+            ToolBatch {
+                session_id: turn.session_id,
+                turn_id: turn.turn_id,
+                calls: &response.tool_calls,
+            },
+            &mut session.diary,
+            &mut undo,
+            cancel,
+        )
         .await
-        .unwrap_err();
-    assert_eq!(err.code, ErrorCode::NetworkError);
-    assert!(err.message.contains("307"));
+        .unwrap();
 
-    doh_srv.abort();
-    llm_srv.abort();
+    let mut observed = std::collections::BTreeSet::new();
+    while let Ok(event) = events.try_recv() {
+        if event.topic != TOPIC_AI_STREAM_DELTA {
+            continue;
+        }
+        let kind = event.payload["kind"].as_str().unwrap().to_owned();
+        let decoded: AiStreamDeltaEvent = serde_json::from_value(event.payload).unwrap();
+        assert_eq!(decoded.session_id, turn.session_id);
+        assert_eq!(decoded.turn_id, turn.turn_id);
+        match decoded.delta {
+            AiStreamDelta::Usage { usage } => {
+                assert_eq!(
+                    (
+                        usage.prompt_tokens,
+                        usage.completion_tokens,
+                        usage.total_tokens,
+                        usage.cached_tokens
+                    ),
+                    (20, 4, 24, Some(10))
+                );
+            }
+            AiStreamDelta::ToolResult { status, .. } => {
+                assert_eq!(status, crate::diary::ToolResultStatus::Ok)
+            }
+            AiStreamDelta::TurnSnapshotRef {
+                turn_snapshot_ref,
+                can_undo,
+            } => {
+                assert_eq!(turn_snapshot_ref.last_rev, 1);
+                assert!(can_undo);
+            }
+            _ => {}
+        }
+        observed.insert(kind);
+    }
+    assert_eq!(
+        observed.into_iter().collect::<Vec<_>>(),
+        [
+            "reasoning",
+            "text",
+            "tool_call",
+            "tool_result",
+            "turn_snapshot_ref",
+            "usage"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn unknown_model_tool_name_never_reaches_stream_subscribers() {
+    use std::{collections::BTreeSet, sync::Arc};
+
+    use crate::diary::SessionScope;
+    use crate::scheduler::{ToolBatch, ToolBatchScheduler};
+    use crate::tools::FrozenTools;
+    use crate::undo::TurnUndoTracker;
+    use dmc_core::{storage::FsPaths, AppCore};
+
+    let temp = tempfile::tempdir().unwrap();
+    let core = Arc::new(
+        AppCore::open(FsPaths::from_roots(
+            temp.path().join("app"),
+            temp.path().join("data"),
+        ))
+        .unwrap(),
+    );
+    let secret = "registered-secret-in-tool";
+    core.redactor().register("test", secret);
+    let workbench = crate::AiWorkbench::new(Arc::clone(&core));
+    let mut session = workbench
+        .open_or_create_session(&SessionScope::Global, "unknown_tool")
+        .unwrap();
+    let cancel = CancellationToken::new();
+    let mut parser = SseParser::new(cancel.clone());
+    let chunk = sse(json!({
+        "choices": [{ "index": 0, "delta": {
+            "tool_calls": [{ "index": 0, "id": "call", "function": {
+                "name": format!("unknown-{secret}"), "arguments": "{}"
+            }}]
+        }, "finish_reason": "tool_calls" }]
+    }));
+    parser.feed(chunk.as_bytes()).unwrap();
+    parser.feed(b"data: [DONE]\n\n").unwrap();
+    let (response, _) = parser.finish().unwrap();
+    assert!(response.tool_calls[0].name.contains(secret));
+
+    let mut events = core.events().subscribe();
+    let scheduler = ToolBatchScheduler::new(Arc::clone(&core), FrozenTools::build_default());
+    scheduler
+        .run_batch(
+            ToolBatch {
+                session_id: "unknown_tool",
+                turn_id: "turn",
+                calls: &response.tool_calls,
+            },
+            &mut session.diary,
+            &mut TurnUndoTracker::new("turn"),
+            cancel,
+        )
+        .await
+        .unwrap();
+
+    let mut published = BTreeSet::new();
+    while let Ok(event) = events.try_recv() {
+        if event.topic == TOPIC_AI_STREAM_DELTA {
+            assert!(!event.payload.to_string().contains(secret));
+            assert_eq!(event.payload["tool_name"], "<unknown_tool>");
+            published.insert(event.payload["kind"].as_str().unwrap().to_owned());
+        }
+    }
+    assert_eq!(
+        published,
+        ["tool_call".to_owned(), "tool_result".to_owned()].into()
+    );
 }

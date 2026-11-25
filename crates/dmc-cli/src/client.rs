@@ -7,6 +7,7 @@ use futures_util::StreamExt;
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 
 use dmc_core::storage::{read_api_endpoint, ApiEndpointInfo, ConfigStore, FsPaths};
@@ -40,6 +41,7 @@ pub fn resolve_paths(app_dir: Option<PathBuf>, data_root: Option<PathBuf>) -> Dm
 pub struct DmcClient {
     paths: FsPaths,
     online: Option<Online>,
+    offline: OnceCell<CommandDispatcher>,
 }
 
 struct Online {
@@ -75,7 +77,11 @@ impl DmcClient {
             }
             _ => None,
         };
-        Ok(Self { paths, online })
+        Ok(Self {
+            paths,
+            online,
+            offline: OnceCell::new(),
+        })
     }
 
     /// 返回探测到的 CLI 运行模式。
@@ -117,17 +123,19 @@ impl DmcClient {
                 response = online.call(request) => response,
             };
         }
+        if cancel.is_cancelled() {
+            return Err(cancelled());
+        }
+        let dispatcher = self.offline.get_or_try_init(|| self.open_offline()).await?;
+        dispatcher.dispatch(request, cancel).await
+    }
+
+    async fn open_offline(&self) -> DmcResult<CommandDispatcher> {
         let paths = self.paths.clone();
-        let core = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Err(cancelled()),
-            core = tokio::task::spawn_blocking(move || AppCore::open(paths)) => {
-                core.map_err(|_| DmcError::internal("离线核心初始化任务异常结束。"))??
-            }
-        };
-        CommandDispatcher::new(core, DispatchChannel::OfflineCli)
-            .dispatch(request, cancel)
+        let core = tokio::task::spawn_blocking(move || AppCore::open(paths))
             .await
+            .map_err(|_| DmcError::internal("离线核心初始化任务异常结束。"))??;
+        Ok(CommandDispatcher::new(core, DispatchChannel::OfflineCli))
     }
 
     /// 在线接收指定频道的 SSE JSON 帧，每帧交给调用方一次。
@@ -148,6 +156,10 @@ impl DmcClient {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "client_tests.rs"]
+mod tests;
 
 impl Online {
     fn url(&self, path: &str) -> String {

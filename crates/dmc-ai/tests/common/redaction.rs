@@ -64,6 +64,17 @@ pub(super) async fn verify() {
         .launch_custom_command_for_instance(INSTANCE, None, &spec, Vec::new(), false)
         .await
         .unwrap();
+    // Pass 2 attributes crash evidence by PID and the recorded run time.
+    let native_log = format!("hs_err_pid{}.log", handle.pid);
+    fs::create_dir_all(root.join("logs")).unwrap();
+    fs::create_dir_all(root.join("crash-reports")).unwrap();
+    for path in [
+        "logs/latest.log",
+        "crash-reports/crash-001.txt",
+        &native_log,
+    ] {
+        fs::write(root.join(path), format!("{secrets}\n")).unwrap();
+    }
     let log = tokio::time::timeout(Duration::from_secs(8), async {
         loop {
             let event = logs.recv().await.unwrap();
@@ -225,16 +236,7 @@ pub(super) async fn verify() {
     .unwrap();
     verify_safe(&req.body.to_string());
 
-    fs::create_dir_all(root.join("logs")).unwrap();
-    fs::create_dir_all(root.join("crash-reports")).unwrap();
-    for path in [
-        "logs/latest.log",
-        "crash-reports/crash-001.txt",
-        "hs_err_pid123.log",
-    ] {
-        fs::write(root.join(path), format!("{secrets}\n")).unwrap();
-    }
-    let zip = f.temp.path().join("redacted.zip");
+    let zip = f._temp.path().join("redacted.zip");
     let export = f
         .core
         .export_instance_crash_bundle(INSTANCE, Some(handle.run_id), Some(1), &zip)
@@ -245,11 +247,12 @@ pub(super) async fn verify() {
         JarScanBudget::new(Default::default()),
     )
     .unwrap();
+    let native_entry = format!("crash_and_logs/{native_log}");
     let log_entries = [
         "crash_and_logs/game_log.txt",
         "crash_and_logs/logs/latest.log",
         "crash_and_logs/crash-reports/crash-001.txt",
-        "crash_and_logs/hs_err_pid123.log",
+        &native_entry,
     ];
     for name in log_entries {
         let text = index.read_entry_bytes(name, 64 * 1024).unwrap();

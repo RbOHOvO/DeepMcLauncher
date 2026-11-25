@@ -70,6 +70,14 @@ impl InstanceLockManager {
         acquire_lock_key(instance_id.to_ascii_lowercase()).await
     }
 
+    /// 应用同步启动时尝试获取实例锁，繁忙时由之后的维护入口继续处理。
+    pub(crate) fn try_acquire(&self, instance_id: &str) -> DmcResult<Option<OwnedMutexGuard<()>>> {
+        validate_id(instance_id)?;
+        Ok(mutex_for(instance_id.to_ascii_lowercase())?
+            .try_lock_owned()
+            .ok())
+    }
+
     /// 获取正式实例写锁，并核验该正式实例无存活或未核实 `STARTING` 进程（运行中的隔离副本 `is_clone = 1` 不阻塞正式实例）。
     pub async fn acquire_for_write(
         &self,
@@ -145,22 +153,21 @@ impl InstanceLockManager {
 }
 
 async fn acquire_lock_key(key: String) -> DmcResult<OwnedMutexGuard<()>> {
-    let mutex = {
-        let mut locks = LOCKS
-            .lock()
-            .map_err(|_| DmcError::internal("Instance lock registry poisoned"))?;
-        locks.retain(|_, m| m.strong_count() > 0);
-        let slot = locks.entry(key).or_default();
-        match slot.upgrade() {
-            Some(m) => m,
-            None => {
-                let m = Arc::new(AsyncMutex::new(()));
-                *slot = Arc::downgrade(&m);
-                m
-            }
-        }
-    };
-    Ok(mutex.lock_owned().await)
+    Ok(mutex_for(key)?.lock_owned().await)
+}
+
+fn mutex_for(key: String) -> DmcResult<Arc<AsyncMutex<()>>> {
+    let mut locks = LOCKS
+        .lock()
+        .map_err(|_| DmcError::internal("Instance lock registry poisoned"))?;
+    locks.retain(|_, m| m.strong_count() > 0);
+    let slot = locks.entry(key).or_default();
+    let mutex = slot.upgrade().unwrap_or_else(|| {
+        let mutex = Arc::new(AsyncMutex::new(()));
+        *slot = Arc::downgrade(&mutex);
+        mutex
+    });
+    Ok(mutex)
 }
 
 fn is_windows_device_stem(id: &str) -> bool {

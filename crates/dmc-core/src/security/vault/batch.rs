@@ -23,7 +23,7 @@ pub enum VaultOp {
         /// 待加密保存的秘密值。
         value: RedactedSecret,
     },
-    /// 写入或覆盖 `key`，按自定义 `redaction_kind` 登记脱敏词典（`None` 用于非秘密 JSON 元数据以跳过登记）。
+    /// 写入或覆盖 `key`，按自定义 `redaction_kind` 登记脱敏词典（`None` 使用默认标签，`:origin` 元数据键跳过登记）。
     SetTagged {
         /// 凭据键名。
         key: String,
@@ -84,7 +84,7 @@ impl VaultOp {
         }
     }
 
-    /// 构造不注入脱敏词典的非敏感关联元数据写入指令。
+    /// 构造无自定义脱敏标签的关联元数据写入指令。
     pub fn set_unredacted(key: impl Into<String>, value: RedactedSecret) -> Self {
         Self::SetTagged {
             key: key.into(),
@@ -118,11 +118,11 @@ impl CredentialVault {
                 results.insert(id, RedactedSecret::new(stored.0.clone()));
             }
         }
-        let batch: Vec<(&str, &str)> = results
-            .values()
-            .map(|secret| ("secret", secret.expose_secret()))
-            .collect();
-        self.redactor.register_batch(&batch);
+        self.register_values(
+            results
+                .iter()
+                .map(|(id, secret)| (id.as_str(), "secret", secret.expose_secret())),
+        );
         Ok(results)
     }
 
@@ -131,23 +131,19 @@ impl CredentialVault {
         if ops.is_empty() {
             return Ok(0);
         }
-        let to_register: Vec<(&str, &str)> = ops
-            .iter()
-            .filter_map(|op| match op {
-                VaultOp::Set { value, .. } => Some(("secret", value.expose_secret())),
-                VaultOp::SetTagged {
-                    value,
-                    redaction_kind: Some(kind),
-                    ..
-                } => Some((kind.as_str(), value.expose_secret())),
-                VaultOp::SetTagged {
-                    redaction_kind: None,
-                    ..
-                }
-                | VaultOp::Remove { .. } => None,
-            })
-            .collect();
-        self.redactor.register_batch(&to_register);
+        self.register_values(ops.iter().filter_map(|op| match op {
+            VaultOp::Set { key, value } => Some((key.as_str(), "secret", value.expose_secret())),
+            VaultOp::SetTagged {
+                key,
+                value,
+                redaction_kind,
+            } => Some((
+                key.as_str(),
+                redaction_kind.as_deref().unwrap_or("secret"),
+                value.expose_secret(),
+            )),
+            VaultOp::Remove { .. } => None,
+        }));
 
         let _lock = self.lock()?;
         let key = read_key(&self.dir.join(KEY_FILE))?;

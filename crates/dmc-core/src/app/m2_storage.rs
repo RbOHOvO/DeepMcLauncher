@@ -1,25 +1,28 @@
 //! 实例快照、回收区、沙盒文件与存档保护的应用入口。
 
-use std::fs::File;
-use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::{m2_content::m2_blocking, AppCore};
-use crate::content::{checked_path, existing_sha, Change, Mutation, Replacement};
+use crate::content::{Change, Mutation};
 use crate::error::{DmcError, DmcResult};
+use crate::mc::saves::{recover_pending_save_restore, recover_save_restore_if_idle, scan_saves};
 use crate::mc::{
-    backup_save, delete_save, export_launch_script, list_saves, resolve_instance_subdir,
-    restore_save, InstanceSubdirKind, LaunchCommandSpec, SaveBackupRecord, SaveRestoreOutcome,
-    SaveSummary, ScriptPlatform,
+    backup_save, delete_save, export_launch_script, resolve_instance_subdir, restore_save,
+    InstanceSubdirKind, LaunchCommandSpec, SaveBackupRecord, SaveRestoreOutcome, SaveSummary,
+    ScriptPlatform,
 };
-use crate::security::{resolve_in_sandbox, RedactionExit};
+use crate::security::RedactionExit;
 use crate::storage::{
-    compute_toml_fingerprint, PendingOpJournal, PendingOpRecoveryOutcome, RollbackPreflight,
-    SnapshotManager, SnapshotManifest, SnapshotSummary, TrashStore, WorkspaceEntry,
-    WorkspaceSearchHit, WorkspaceStore, WorkspaceWriteOutcome, WORKSPACE_MAX_TEXT_BYTES,
+    compute_toml_fingerprint, PendingOpRecoveryOutcome, RollbackPreflight, SnapshotManager,
+    SnapshotManifest, SnapshotSummary, TrashStore, WorkspaceEntry, WorkspaceSearchHit,
+    WorkspaceStore, WorkspaceWriteOutcome,
 };
-use crate::types::SandboxAccessMode;
+
+#[path = "m2_storage_io.rs"]
+mod io;
+
+use io::{instance_backup, legacy_pending_snapshot, workspace_replace, workspace_sha};
 
 impl AppCore {
     /// 获取与应用数据根和数据库绑定的回收区。
@@ -38,6 +41,40 @@ impl AppCore {
             }
             Err(_) => SnapshotManager::with_downloader(self.downloader.clone()),
         }
+    }
+
+    /// 返回指定实例快照中一个文件的原始 SHA-256。
+    pub async fn snapshot_entry_fingerprint(
+        &self,
+        instance_id: &str,
+        snapshot_id: &str,
+        rel_path: &str,
+    ) -> DmcResult<Option<String>> {
+        let root = self.m2_root(instance_id)?;
+        let manager = self.snapshot_manager();
+        let (instance, snapshot, rel) = (
+            instance_id.to_owned(),
+            snapshot_id.to_owned(),
+            rel_path.to_owned(),
+        );
+        m2_blocking(move || manager.snapshot_entry_fingerprint(&root, &instance, &snapshot, &rel))
+            .await
+    }
+
+    /// 将指定会话中显式引用的产物复制到分叉会话。
+    pub async fn clone_artifacts_for_fork(
+        &self,
+        from_session_id: &str,
+        to_session_id: &str,
+        artifact_ids: &[String],
+    ) -> DmcResult<Vec<String>> {
+        let store = self.artifact_store()?;
+        let (from, to, ids) = (
+            from_session_id.to_owned(),
+            to_session_id.to_owned(),
+            artifact_ids.to_vec(),
+        );
+        m2_blocking(move || store.clone_artifacts_for_fork(&from, &to, &ids)).await
     }
 
     /// 按时间降序列出实例的轻快照。
@@ -84,6 +121,18 @@ impl AppCore {
         instance_id: &str,
     ) -> DmcResult<PendingOpRecoveryOutcome> {
         let root = self.m2_root(instance_id)?;
+        {
+            let guard = self
+                .instance_locks
+                .acquire_for_write(instance_id, self.db()?)
+                .await?;
+            let root = root.clone();
+            m2_blocking(move || {
+                let _guard = guard;
+                recover_pending_save_restore(&root)
+            })
+            .await?;
+        }
         if let Some(snapshot_id) = legacy_pending_snapshot(&root)? {
             if self.recover_instance_config(instance_id).await? {
                 return Ok(PendingOpRecoveryOutcome::Recovered {
@@ -102,7 +151,14 @@ impl AppCore {
     /// 列出实例内的真实存档目录。
     pub async fn list_instance_saves(&self, instance_id: &str) -> DmcResult<Vec<SaveSummary>> {
         let root = self.m2_root(instance_id)?;
-        m2_blocking(move || list_saves(&root)).await
+        let guard = self.instance_locks.acquire(instance_id).await?;
+        let (db, instance_id) = (Arc::clone(self.db()?), instance_id.to_owned());
+        m2_blocking(move || {
+            let _guard = guard;
+            recover_save_restore_if_idle(&root, &db, &instance_id)?;
+            scan_saves(&root)
+        })
+        .await
     }
 
     /// 锁内备份存档到当前实例的私有备份区。
@@ -289,6 +345,7 @@ impl AppCore {
         .await
     }
 
+    /// 持有正式实例写锁，在阻塞池中处理恢复并执行事务。
     pub(super) async fn with_m2_write<T: Send + 'static>(
         &self,
         id: &str,
@@ -304,6 +361,7 @@ impl AppCore {
         m2_blocking(move || {
             let _guard = guard;
             persistence.instance_store.require_no_pending_op(&id)?;
+            recover_pending_save_restore(&root)?;
             run(Mutation {
                 root: &root,
                 id: &id,
@@ -314,72 +372,6 @@ impl AppCore {
         })
         .await
     }
-}
-
-fn workspace_sha(root: &Path, rel: &str) -> DmcResult<Option<String>> {
-    resolve_in_sandbox(root, rel, SandboxAccessMode::PlayerContent)?;
-    existing_sha(root, rel)
-}
-
-fn workspace_replace(
-    ctx: Mutation<'_>,
-    kind: &str,
-    rel: String,
-    before: Option<String>,
-    bytes: Vec<u8>,
-) -> DmcResult<WorkspaceWriteOutcome> {
-    if bytes.len() as u64 > WORKSPACE_MAX_TEXT_BYTES {
-        return Err(DmcError::invalid_params(
-            "Workspace content exceeds its text limit",
-        ));
-    }
-    let after_sha256 = compute_toml_fingerprint(&bytes);
-    ctx.commit(
-        kind,
-        vec![Change {
-            rel,
-            old: before.clone(),
-            new: Some(Replacement::Bytes(bytes)),
-            remote: None,
-        }],
-    )?;
-    Ok(WorkspaceWriteOutcome {
-        before_sha256: before,
-        after_sha256,
-    })
-}
-
-fn legacy_pending_snapshot(root: &Path) -> DmcResult<Option<String>> {
-    let path = checked_path(root, ".dmc/pending_op.json")?;
-    let mut bytes = Vec::new();
-    match File::open(path) {
-        Ok(file) => {
-            file.take(1024 * 1024 + 1).read_to_end(&mut bytes)?;
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err.into()),
-    }
-    Ok(serde_json::from_slice::<PendingOpJournal>(&bytes)
-        .ok()
-        .filter(|log| log.op_kind == "save_instance_config")
-        .map(|log| log.pre_snapshot_id))
-}
-
-fn instance_backup(root: &Path, input: &Path) -> DmcResult<PathBuf> {
-    let name = input
-        .file_name()
-        .and_then(|name| name.to_str())
-        .filter(|name| name.ends_with(".zip") && !name.contains(['/', '\\']))
-        .ok_or_else(|| DmcError::invalid_params("Invalid save backup filename"))?;
-    let rel = format!(".dmc/save_backups/{name}");
-    let path = resolve_in_sandbox(root, &rel, SandboxAccessMode::CoreInternal)?;
-    let lexical = root.join(rel);
-    if path != lexical || (input != Path::new(name) && input != lexical) {
-        return Err(DmcError::sandbox_violation(
-            "Backup must be in this instance's backup directory",
-        ));
-    }
-    Ok(path)
 }
 
 #[path = "../storage/snapshots_guard/app.rs"]
