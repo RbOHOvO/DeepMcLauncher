@@ -1,5 +1,7 @@
-//! Keep the app lock for the writer's lifetime. Startup, recovery and edits share the same
-//! process-wide instance mutex; keep its guard through the final durable write/spawn registration.
+//! 跨进程单写者文件锁（`AppLock`）与进程内实例/副本三域并发协调器（`InstanceLockManager`）。
+//!
+//! - `AppLock` 绑定 `<AppDir>/run/app.lock` 文件描述符生命周期，防止多进程并发迁移数据库或双写配置；
+//! - `InstanceLockManager` 结合 `active_runs` 表实现「正式实例写/启」、「单副本试跑」与「L3 整实例删除」三域互斥（INV-06）。
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -12,13 +14,14 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use super::{paths, AppDb};
 use crate::error::{DmcError, DmcResult};
 
+/// 跨进程单写者排他文件锁（`<AppDir>/run/app.lock`），析构关闭文件句柄时由操作系统自动释放。
 #[derive(Debug)]
 pub struct AppLock {
     _file: File,
 }
 
 impl AppLock {
-    /// Nonblocking. Closing the descriptor releases the lock; never unlink the lock file.
+    /// 非阻塞获取 `<AppDir>/run/app.lock` 排他锁；严禁 `unlink` 锁文件以免破坏 inode 互斥。
     pub fn acquire(app_dir: impl AsRef<Path>) -> DmcResult<Self> {
         let app = app_dir.as_ref();
         paths::ensure_tree(app, &["run"])?;
@@ -56,15 +59,18 @@ impl AppLock {
 type LockTable = HashMap<String, Weak<AsyncMutex<()>>>;
 static LOCKS: LazyLock<Mutex<LockTable>> = LazyLock::new(Mutex::default);
 
+/// 进程内按实例/副本维度分桶的异步互斥锁协调器（弱引用自动回收空闲锁槽，无内存泄漏）。
 #[derive(Debug, Default, Clone, Copy)]
 pub struct InstanceLockManager;
 
 impl InstanceLockManager {
+    /// 按大小写不敏感的 `instance_id` 获取正式实例协程互斥锁（用于多开启动与状态同步）。
     pub async fn acquire(&self, instance_id: &str) -> DmcResult<OwnedMutexGuard<()>> {
         validate_id(instance_id)?;
         acquire_lock_key(instance_id.to_ascii_lowercase()).await
     }
 
+    /// 获取正式实例写锁，并核验该正式实例无存活或未核实 `STARTING` 进程（运行中的隔离副本 `is_clone = 1` 不阻塞正式实例）。
     pub async fn acquire_for_write(
         &self,
         instance_id: &str,
@@ -75,6 +81,7 @@ impl InstanceLockManager {
         if active.is_empty() {
             return Ok(guard);
         }
+        // 若存在历史遗留记录，先向内核核实进程是否已退出，避免僵尸记录永久锁死实例。
         db.reconcile(active)?;
         if !db.list_active_for_instance(instance_id)?.is_empty() {
             return Err(DmcError::instance_busy(
@@ -84,15 +91,14 @@ impl InstanceLockManager {
         Ok(guard)
     }
 
-    /// Acquires the per-clone mutex (`clone:<clone_id>`) and verifies no live/unverified run exists
-    /// for `clone_id`, preventing concurrent double-launch of the same isolated clone while keeping
-    /// the parent formal instance unlocked.
+    /// 获取隔离副本专属互斥锁（锁键 `clone:<clone_id>` 与正式实例完全隔离），拦截同一副本并发双开。
     pub async fn acquire_for_clone(
         &self,
         clone_id: &str,
         db: &AppDb,
     ) -> DmcResult<OwnedMutexGuard<()>> {
         validate_id(clone_id)?;
+        // `validate_id` 禁止正式 ID 含冒号，`clone:` 前缀天然与所有正式实例锁键零冲突。
         let guard = acquire_lock_key(format!("clone:{}", clone_id.to_ascii_lowercase())).await?;
         let active = db.list_active_for_clone(clone_id)?;
         if active.is_empty() {
@@ -107,8 +113,7 @@ impl InstanceLockManager {
         Ok(guard)
     }
 
-    /// Acquires the formal instance mutex and blocks L3 deletion if either the formal instance
-    /// or any associated isolated clone has an active/unverified game process.
+    /// 获取正式实例 L3 删除锁：只要正式实例自身或任一关联隔离副本仍在运行，即返回 `INSTANCE_BUSY` 防止留下孤儿副本进程。
     pub async fn acquire_for_delete(
         &self,
         instance_id: &str,
@@ -151,7 +156,7 @@ async fn acquire_lock_key(key: String) -> DmcResult<OwnedMutexGuard<()>> {
     Ok(mutex.lock_owned().await)
 }
 
-/// IDs are single portable path components. Names for display live in `InstanceConfig::name`.
+/// 校验实例或副本 ID 是否为合法跨平台单段目录名（拒绝空串、首尾点号、路径分隔符及 Windows `CON`/`NUL`/`COM1` 等保留设备名）。
 pub fn validate_id(id: &str) -> DmcResult<()> {
     let stem = id.split('.').next().unwrap_or_default();
     let is_device = matches!(

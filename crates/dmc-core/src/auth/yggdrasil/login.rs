@@ -1,4 +1,7 @@
-//! Interactive Yggdrasil login, profile selection and account creation.
+//! Yggdrasil 交互式账密登录、多角色选择绑定与账号记录生成。
+//!
+//! 支持一账多角色的皮肤站流程：玩家输入邮箱/用户名与密码后先调 `begin_login` 拉取候选角色列表（密码仅在本次请求使用，
+//! 绝不落盘保存）；若服务端返回未绑定角色的令牌，再在 `complete` 中通过 `/authserver/refresh` 绑定玩家所选角色。
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -12,7 +15,7 @@ use crate::error::{DmcError, DmcResult};
 use crate::types::{AccountKind, AccountRecord, LaunchAuthTokens, RedactedSecret};
 
 impl YggdrasilAuthProvider {
-    /// Authenticate and return the selectable roles. The password is only used for this request.
+    /// 提交外置账号密码完成初步认证并返回可选角色列表（明文密码仅用于本次请求，绝不持久化）。
     pub async fn begin_login(
         &self,
         server: &YggdrasilServer,
@@ -59,7 +62,7 @@ impl YggdrasilAuthProvider {
         .await
     }
 
-    /// Sign in and use the server-selected or sole role. Call `begin_login` to present multiple roles.
+    /// 快捷一步登录：自动选用服务端默认绑定角色或账号下的唯一角色；多角色账号请用 `begin_login` 弹窗选择。
     pub async fn login(
         &self,
         server: &YggdrasilServer,
@@ -74,6 +77,7 @@ impl YggdrasilAuthProvider {
     }
 }
 
+/// 已通过外置账密校验、等待确认或绑定具体角色的中间登录会话。
 pub struct YggdrasilLogin {
     provider: YggdrasilAuthProvider,
     server: YggdrasilServer,
@@ -84,11 +88,12 @@ pub struct YggdrasilLogin {
 }
 
 impl YggdrasilLogin {
+    /// 返回该外置账号下可供选择的角色列表。
     pub fn profiles(&self) -> &[YggdrasilProfile] {
         &self.profiles
     }
 
-    /// Bind the selected role when the server returned an unbound token.
+    /// 确认或向皮肤站绑定 `profile_id` 对应的角色，生成最终账号记录与加密存储凭据包。
     pub async fn complete(
         self,
         profile_id: Option<Uuid>,
@@ -162,17 +167,23 @@ impl YggdrasilLogin {
     }
 }
 
+/// Yggdrasil 外置登录成功并选定角色后的最终输出产物。
 #[derive(Debug)]
 pub struct YggdrasilLoginOutcome {
+    /// 可写入 `config.toml` 的账号摘要记录。
     pub account: AccountRecord,
+    /// 包含 `-javaagent` 参数的立即可用启动令牌。
     pub tokens: LaunchAuthTokens,
-    /// Pass this to the encrypted credential adapter under `account.cred_key`.
+    /// 需以 `account.cred_key` 为键加密存入 `AuthCredentialStore` 的私密令牌包。
     pub credentials: AuthCredentials,
 }
 
+/// Yggdrasil 皮肤站账号下的单个可选游戏角色（UUID 与角色名）。
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct YggdrasilProfile {
+    /// 无连字符序列化格式的 128 位角色 UUID。
     #[serde(with = "uuid::serde::simple")]
     pub id: Uuid,
+    /// 皮肤站返回的角色名称。
     pub name: String,
 }

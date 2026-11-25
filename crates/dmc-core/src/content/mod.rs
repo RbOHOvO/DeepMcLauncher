@@ -1,4 +1,4 @@
-//! 3-layer Jar-in-Jar inspector, 4 loader parsers, SQLite trigram Chinese search, Modrinth hub,
-//! 0-AI unique dependency installer, batch mod updater, and 15-rule offline crash analyzer.
+//! 模组体检、中文搜索与离线崩溃诊断模块占位入口（M2 里程碑交付）。
 //!
-//! Owned by the M2 content & diagnostics track (`crates/dmc-core/src/content/`).
+//! 将在 M2 承载 3 层防解压炸弹 Jar-in-Jar 体检与 4 大加载器解析器、SQLite `trigram` 0ms 中文搜 Mod、
+//! Modrinth 聚合、0 AI 唯一匹配补前置、批量更新以及 15 条离线崩报与全文件脱敏 ZIP 导出。

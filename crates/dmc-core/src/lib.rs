@@ -1,7 +1,8 @@
-//! DeepMinecraft pure launcher core engine (`dmc-core`).
+//! DeepMinecraft 纯核心启动器引擎（`dmc-core`）。
 //!
-//! INV-01: This crate MUST NOT introduce any AI dependency so 100% of traditional launcher
-//! functionality compiles and operates independently without an API key.
+//! 严格遵守 INV-01 红线：本 Crate **零 AI 依赖**，编译期保证不配置任何 API Key 时
+//! 100% 传统启动器能力（存储、安全脱敏、双源下载、三类登录、Java 匹配与 MC 启动）均可独立编译运行。
+//! 后端统一保持 `instance` 语义，前端中文界面展示为「版本」。
 
 pub mod app;
 pub mod auth;

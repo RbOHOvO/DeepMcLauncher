@@ -1,5 +1,7 @@
 //! 游戏子进程非 UTF-8 容错日志流读取、超 64 KiB 整行脱敏截断、50ms 批刷盘与无竞态退出看门狗。
-//! Lossy byte-line reader with 64 KiB oversized-line redaction, `BufWriter` batching, and ordered exit hook.
+//!
+//! 守住 INV-04（游戏日志与事件流出口 100% 脱敏）与 INV-08（50ms 批打包防高频刷屏卡死 UI），
+//! 并在进程退出时保证先写库再移除内存活跃表，避免并发实例写锁出现状态窗口。
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -21,14 +23,14 @@ use crate::types::RunState;
 
 const LOG_BATCH_INTERVAL: Duration = Duration::from_millis(50);
 const LOG_BATCH_MAX_LINES: usize = 200;
-/// Cap individual raw log lines at 64 KiB; lines exceeding this without `\n` are drained and
-/// replaced as `<REDACTED:oversized_line>` so boundary-straddling secrets never leak (INV-04).
+// 单行日志硬上限 64 KiB：超限无换行时整行丢弃并输出 `<REDACTED:oversized_line>`，
+// 既防刷屏爆内存，也防止跨 64 KiB 边界截断的凭据逃过脱敏匹配（INV-04）。
 const MAX_LOG_LINE_BYTES: usize = 64 * 1024;
 const OVERSIZED_LINE_PLACEHOLDER: &str = "<REDACTED:oversized_line>";
-/// Post-exit pipe drain ceiling so a grandchild inheriting stdout/stderr never wedges `active_runs`.
+// 主进程退出后的管道排空上限：防止孙进程继承 stdout/stderr 写端导致管道永不 EOF 而卡死 `active_runs`。
 const POST_EXIT_PIPE_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 
-/// Redaction hook applied to every stdout/stderr line before writing to disk or EventBus (INV-04).
+/// 每条游戏 stdout/stderr 日志落盘与推送前必经的全局脱敏回调（INV-04）。
 pub type LogRedactorFn = Arc<dyn Fn(&str) -> String + Send + Sync>;
 
 pub(super) struct LogSupervisorParams {
@@ -47,8 +49,10 @@ pub(super) struct LogSupervisorParams {
     pub kill_rx: oneshot::Receiver<Duration>,
 }
 
-/// Reads raw byte lines up to 64 KiB (`String::from_utf8_lossy`). Any line exceeding 64 KiB without
-/// `\n` is zero-allocation drained until `\n`/EOF and emitted as `<REDACTED:oversized_line>`.
+/// 按原始字节逐行读取管道并做 `from_utf8_lossy` 容错解码（兼容 Windows GBK 模组日志不中断）。
+///
+/// 任意无 `\n` 超过 64 KiB 的超长行会零分配持续排空至 `\n`/EOF，随后整行替换为
+/// `<REDACTED:oversized_line>`，避免截断边界泄露敏感凭据。
 async fn pipe_reader_lossy<R: AsyncRead + Unpin>(reader: R, tx: mpsc::Sender<String>) {
     let mut buf_reader = BufReader::with_capacity(16 * 1024, reader);
     let mut line_buf: Vec<u8> = Vec::with_capacity(512);
@@ -149,8 +153,7 @@ fn build_unregistered_secret_matcher(
     Some((ac, replacements))
 }
 
-/// Spawns background tasks that read stdout/stderr, scrub credentials, buffer-append to `log_file`,
-/// publish 50ms `McLogBatch` events, and persist `EXITED` before clearing `active_map`.
+/// 启动后台看门狗：并发读取并脱敏 stdout/stderr、50ms 批刷盘推送事件、非阻塞处理停机宽限期并有序落盘退出态。
 pub(super) fn spawn_log_and_exit_supervisor(params: LogSupervisorParams) {
     let LogSupervisorParams {
         run_id,
@@ -244,6 +247,7 @@ pub(super) fn spawn_log_and_exit_supervisor(params: LogSupervisorParams) {
                     }
                 }
                 Ok(grace) = &mut kill_rx, if !stop_requested && !child_exited => {
+                    // 非阻塞优雅停机：仅发终止信号并登记强杀截止时间，宽限期内继续抽干日志并实时响应提前退出。
                     stop_requested = true;
                     send_graceful_terminate(pid);
                     kill_deadline = Some(Instant::now() + grace);
@@ -262,7 +266,8 @@ pub(super) fn spawn_log_and_exit_supervisor(params: LogSupervisorParams) {
         flush_log_batch(&events, &run_id, &mut seq, &mut batch, &mut file).await;
         drop(line_rx);
 
-        // Fix #5a: Persist EXITED in DB BEFORE removing `run_id` from `active_map`!
+        // 严格顺序：必须先调 `hook.on_exited` 把 `EXITED` 落盘，再从内存 `active_map` 移除，
+        // 消除「内存已移除但数据库仍标 `RUNNING`」导致并发写锁误判的竞态窗口。
         if let Err(err) = hook.on_exited(&run_id, exit_code).await {
             tracing::warn!(
                 run_id = %run_id,

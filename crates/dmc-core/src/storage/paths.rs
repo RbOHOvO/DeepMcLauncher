@@ -1,4 +1,7 @@
-//! Application-owned paths. The selected data root is a directory dedicated to DMC.
+//! 双根目录布局、私有权限收紧与同卷校验（`<AppDir>` 与 `<DataRoot>` 路径基础设施）。
+//!
+//! 保证凭据/数据库所在的应用私有目录与体积庞大的游戏数据池物理分离，并在初始化时强制验证
+//! `instances/`、`clones/`、`trash/blobs/` 位于同一文件系统，彻底杜绝跨盘移动触发 `EXDEV`。
 #[cfg(windows)]
 use std::fs::OpenOptions;
 use std::fs::{self, File};
@@ -12,13 +15,17 @@ use uuid::Uuid;
 use super::metadata_dir::MetadataDir;
 use crate::error::{DmcError, DmcResult};
 
+/// 启动器双根路径句柄：`app_dir` 存放私有配置与凭据，`data_root` 存放共享资源池、实例、副本与回收区。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FsPaths {
+    /// 系统用户数据目录下的应用私有根（`<AppDir>`）。
     pub app_dir: PathBuf,
+    /// 游戏资产、实例（`<DataRoot>/instances`）、隔离副本与本地回收区所在的数据根。
     pub data_root: PathBuf,
 }
 
 impl FsPaths {
+    /// 使用显式指定的 `app_dir` 与 `data_root` 构造路径句柄（常用于自定义目录与隔离测试）。
     pub fn from_roots(app_dir: impl Into<PathBuf>, data_root: impl Into<PathBuf>) -> Self {
         Self {
             app_dir: app_dir.into(),
@@ -26,7 +33,7 @@ impl FsPaths {
         }
     }
 
-    /// Resolve the OS-specific AppDir and honor an existing config.toml's data_root.
+    /// 自动探测当前操作系统的 `<AppDir>`，并优先读取已有 `config.toml` 中用户配置的 `data_root`。
     pub fn detect() -> DmcResult<Self> {
         let base =
             BaseDirs::new().ok_or_else(|| DmcError::internal("Cannot locate user directories"))?;
@@ -43,10 +50,12 @@ impl FsPaths {
         ))
     }
 
+    /// 创建并收紧 `<AppDir>` 下的会话、运行锁与日志子目录（Unix 强制 `0700` 且拒绝软链重定向）。
     pub fn ensure_app_dirs(&self) -> DmcResult<()> {
         ensure_tree(&self.app_dir, &["global_sessions", "run", "logs"])
     }
 
+    /// 创建 `<DataRoot>` 全套标准子目录，并立即核验 `instances`、`clones` 与 `trash/blobs` 同卷不跨盘。
     pub fn ensure_data_dirs(&self) -> DmcResult<()> {
         ensure_tree(
             &self.data_root,
@@ -70,15 +79,18 @@ impl FsPaths {
         self.check_same_volume()
     }
 
+    /// 返回正式实例根目录 `<DataRoot>/instances`。
     pub fn instances_dir(&self) -> PathBuf {
         self.data_root.join("instances")
     }
 
+    /// 返回嵌入式 SQLite 状态库路径 `<AppDir>/app.db`。
     pub fn db_path(&self) -> PathBuf {
         self.app_dir.join("app.db")
     }
 
-    /// Compare the actual mounted volumes, including mounted subdirectories.
+    /// 核验 `instances/`、`clones/` 与 `trash/blobs/` 挂载在同一物理卷（含子目录挂载点检测），
+    /// 保证旧 Mod 移入回收区及副本文件切换始终能在同盘原子完成，不踩跨盘 `EXDEV`。
     pub fn check_same_volume(&self) -> DmcResult<()> {
         let instances = self.instances_dir();
         let volume = volume_id(&instances)?;
@@ -225,6 +237,7 @@ pub(super) fn remove_dir_all_resilient(path: &Path) -> io::Result<()> {
             Ok(()) => return Ok(()),
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(err) => {
+                // Windows/Unix 下只读文件会导致递归删除报 PermissionDenied，首轮失败先剥离只读位再退避重试（防杀毒短时占用）。
                 if attempt == 0 && err.kind() == io::ErrorKind::PermissionDenied {
                     let _ = clear_readonly_recursive(path);
                 }

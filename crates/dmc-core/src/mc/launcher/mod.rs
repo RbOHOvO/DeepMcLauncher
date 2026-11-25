@@ -1,5 +1,7 @@
-//! 独立脱管 Minecraft 子进程启动与生命周期管理（锁内 `STARTING` 预登记、进程组停机与 PID 时间戳防复用）。
-//! Detached Minecraft subprocess lifecycle manager (`ProcessLauncher` & `RunLifecycleHook`).
+//! 独立脱管 Minecraft 子进程启动与生命周期管理（先落盘 `STARTING`、独立进程组停机与 PID 时间戳防复用）。
+//!
+//! 负责按「先写状态 -> 独立进程组孵化 -> 登记 PID 与启动时间 -> 托管日志与退出看门狗」的严格顺序
+//! 启动游戏进程，确保单实例写锁永不出现竞态空窗，也不会在异常时遗留孤儿进程。
 
 pub mod command;
 pub mod log_stream;
@@ -30,20 +32,23 @@ pub use log_stream::LogRedactorFn;
 
 use log_stream::{spawn_log_and_exit_supervisor, LogSupervisorParams};
 
-/// Lifecycle callback trait ensuring `active_runs` persists `STARTING` *before* spawning the JVM.
+/// 游戏进程生命周期回调接口，用于与 SQLite `active_runs` 表严格同步状态（INV-06）。
 #[async_trait]
 pub trait RunLifecycleHook: Send + Sync {
+    /// 在真正 `spawn` JVM 之前调用：持久化 `STARTING` 占位记录，防止启动瞬间被并发改实例目录。
     async fn on_starting(&self, record: &ActiveRunRecord) -> DmcResult<()>;
+    /// 在子进程孵化成功后调用：更新真实 OS `pid` 与进程启动时间戳，转入 `RUNNING` 状态。
     async fn on_running(
         &self,
         run_id: &str,
         pid: u32,
         proc_start_time_ns: Option<i64>,
     ) -> DmcResult<()>;
+    /// 在进程退出或启动中止时调用：将记录标记为 `EXITED` 并保存退出码（必须在清理内存表之前完成）。
     async fn on_exited(&self, run_id: &str, exit_code: Option<i32>) -> DmcResult<()>;
 }
 
-/// Default no-op lifecycle hook for standalone tests or callers without a database attached.
+/// 空操作生命周期回调，供无数据库挂载的独立单测或轻量调用方使用。
 #[derive(Debug, Default, Clone, Copy)]
 pub struct NoopRunLifecycleHook;
 
@@ -73,8 +78,7 @@ pub(super) struct ManagedProcessEntry {
     kill_tx: Option<oneshot::Sender<Duration>>,
 }
 
-/// Manages detached Minecraft subprocesses, `STARTING` persistence ordering,
-/// 50ms redacted log batching, and graceful process-group `stop_run`.
+/// 脱管 Minecraft 子进程管理器：负责 `STARTING` 预登记顺序、50ms 脱敏日志批推与进程组优雅停机。
 #[derive(Clone)]
 pub struct ProcessLauncher {
     events: EventBus,
@@ -82,6 +86,7 @@ pub struct ProcessLauncher {
 }
 
 impl ProcessLauncher {
+    /// 构造绑定到指定 `EventBus` 的进程管理器。
     pub fn new(events: EventBus) -> Self {
         Self {
             events,
@@ -89,12 +94,12 @@ impl ProcessLauncher {
         }
     }
 
-    /// Spawns a detached game process with guaranteed ordering:
-    /// 1. Persists `STARTING` via `hook.on_starting` *before* spawning;
-    /// 2. Spawns process in an isolated process group (`process_group(0)` / `CREATE_NEW_PROCESS_GROUP`);
-    /// 3. Records `(pid, proc_start_time_ns)` via `hook.on_running` (force-killing + cleaning up on error);
-    /// 4. Streams redacted stdout/stderr lines to `.dmc/game_logs/<run_id>.log` and 50ms `McLogBatch` events;
-    /// 5. Reports `EXITED` via `hook.on_exited` and `TOPIC_MC_PROCESS_STATE`.
+    /// 启动一个脱管游戏进程，并严格保证以下 5 步顺序：
+    /// 1. 在进程存在前先通过 `hook.on_starting` 持久化 `STARTING`（堵住实例写锁竞态窗口）；
+    /// 2. 在独立进程组（Unix `process_group(0)` / Windows `CREATE_NEW_PROCESS_GROUP`）中孵化子进程；
+    /// 3. 记录 `(pid, proc_start_time_ns)` 进 `hook.on_running`（若失败立即强杀子进程防孤儿）；
+    /// 4. 挂接脱敏日志流写入 `.dmc/game_logs/<run_id>.log` 并按 50ms 批发布 `McLogBatch`；
+    /// 5. 进程退出时先落盘 `hook.on_exited`，再移出活跃表并广播 `TOPIC_MC_PROCESS_STATE`。
     #[allow(clippy::too_many_arguments)]
     pub async fn spawn_process(
         &self,
@@ -112,7 +117,7 @@ impl ProcessLauncher {
         tokio::fs::create_dir_all(&logs_dir).await?;
         let log_file = logs_dir.join(format!("{run_id}.log"));
 
-        // Step 1: Persist STARTING *before* OS process exists (INV-06 / M1 mandatory guarantee).
+        // 步骤 1：先持久化 `STARTING` 再孵化 OS 进程（INV-06），确保单实例写锁绝不会漏拦正在启动的实例。
         let starting_record = ActiveRunRecord {
             run_id: run_id.clone(),
             instance_id: instance_id.to_string(),
@@ -136,7 +141,7 @@ impl ProcessLauncher {
             },
         );
 
-        // Step 2: Spawn detached child process.
+        // 步骤 2：在独立进程组中孵化子进程，使启动器退出不牵连游戏，且主动停机时能整组清理孙进程。
         let mut cmd = Command::new(&spec.program);
         cmd.args(&spec.args)
             .current_dir(&spec.working_dir)
@@ -179,7 +184,7 @@ impl ProcessLauncher {
         let pid = child.id().unwrap_or(0);
         let proc_start_time_ns = query_proc_start_time_ns(pid);
 
-        // Step 3: Record RUNNING with OS PID + start time; on failure, kill orphan and mark EXITED.
+        // 步骤 3：写入 `RUNNING`（含 PID + 启动时间戳）；若写库失败必须立刻强杀回收，避免留下脱管孤儿进程。
         if let Err(err) = hook.on_running(&run_id, pid, proc_start_time_ns).await {
             send_force_kill(pid);
             let _ = child.start_kill();
@@ -221,7 +226,7 @@ impl ProcessLauncher {
             );
         }
 
-        // Step 4: Spawn stdout/stderr reader + 50ms redacted log batcher + exit watcher.
+        // 步骤 4：启动后台日志脱敏读取、50ms 批刷盘与退出状态监控任务。
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         spawn_log_and_exit_supervisor(LogSupervisorParams {
@@ -249,7 +254,7 @@ impl ProcessLauncher {
         })
     }
 
-    /// Gracefully stops a running process (process-group SIGTERM -> force kill after `grace_timeout`).
+    /// 触发指定运行的优雅停机：先向独立进程组发终止信号，若超过 `grace_timeout` 仍未退则升级强杀。
     pub async fn stop_run(&self, run_id: &str, grace_timeout: Duration) -> DmcResult<()> {
         let (pid, kill_tx) = {
             let mut active = self.active.lock().await;
@@ -268,7 +273,7 @@ impl ProcessLauncher {
         }
     }
 
-    /// Returns currently tracked live run IDs.
+    /// 返回当前内存中仍在追踪的活跃 `run_id` 列表。
     pub async fn active_run_ids(&self) -> Vec<String> {
         self.active.lock().await.keys().cloned().collect()
     }
@@ -279,12 +284,13 @@ fn send_unix_process_group_signal(pid: u32, sig: i32) {
     extern "C" {
         fn kill(pid: i32, sig: i32) -> i32;
     }
+    // 严格拦截 `pid <= 1` 与超范围值，防止 `-pid` 变成 `0`/`-1` 误向当前进程组或系统广播信号。
     if pid <= 1 || pid > i32::MAX as u32 {
         return;
     }
     let pid_i32 = pid as i32;
-    // SAFETY: `kill` is an async-signal-safe POSIX libc syscall; child was spawned with
-    // `process_group(0)` so `-pid_i32` targets its isolated process group (`pid > 1`).
+    // SAFETY: `kill` 为 async-signal-safe 的 POSIX 系统调用；子进程以 `process_group(0)` 启动，
+    // 因此 `-pid_i32` 精确命中其独立进程组，避免残留孙进程；若整组发送失败再回退单 PID。
     unsafe {
         if kill(-pid_i32, sig) != 0 {
             let _ = kill(pid_i32, sig);
@@ -343,7 +349,7 @@ pub(super) fn send_force_kill(pid: u32) {
     }
 }
 
-/// Queries OS process creation time in nanoseconds using lightweight metadata refresh.
+/// 轻量查询指定 OS 进程的创建时间（纳秒），与 PID 配合防重启或长时间运行后 OS PID 复用误判。
 pub fn query_proc_start_time_ns(pid: u32) -> Option<i64> {
     if pid == 0 {
         return None;

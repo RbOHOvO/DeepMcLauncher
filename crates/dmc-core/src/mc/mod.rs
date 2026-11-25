@@ -1,11 +1,12 @@
-//! Minecraft 核心运行模块（版本清单、公共池自检、加载器安装与脱管 JVM 启动器）。
-//! Minecraft version manifests, shared pool integrity, mod loaders, and detached JVM launcher.
+//! Minecraft 核心运行模块（官方版本清单、共享公共池自检、模组加载器与脱管 JVM 启动器）。
 //!
-//! ## 模块导览 / Submodules
-//! - [`manifest`] & [`rules`]: Mojang 官方版本清单模型、跨平台 `rules` 求值与 Maven 坐标映射
-//! - [`pool`]: `<DataRoot>/pool/` 共享只读池路径定位与启动前快速文件完整性校验
-//! - [`loaders`]: 一加载器一文件（`vanilla` / `fabric` / `neoforge`；M2 平铺扩展 `forge` / `quilt`）
-//! - [`launcher`]: 跨平台 JVM 命令行拼装 (`command`)、50ms 批脱敏日志流 (`log_stream`) 与进程生命周期
+//! 严格与 AI 解耦（INV-01），覆盖从拉取清单、校验资源池、生成加载器补丁到启动/监护游戏进程的全链路。
+//!
+//! ## 子模块导览
+//! - [`manifest`] 与 [`rules`]：Mojang 官方版本清单模型、跨平台 `rules` 求值与安全 Maven 坐标映射
+//! - [`pool`]：`<DataRoot>/pool/` 共享只读池路径定位与启动前快速/并发文件完整性校验
+//! - [`loaders`]：一加载器一文件（`vanilla` / `fabric` / `neoforge`；M2 平铺扩展 `forge` / `quilt`）
+//! - [`launcher`]：跨平台 JVM 命令行拼装（`command`）、50ms 批脱敏日志流（`log_stream`）与进程生命周期管理
 
 pub mod launcher;
 pub mod loaders;

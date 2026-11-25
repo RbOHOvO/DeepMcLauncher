@@ -1,5 +1,7 @@
-//! NeoForge 模组加载器 (`NeoForgeLoader`)：Maven `maven-metadata.xml` 解析、两段/三段 MC 版本前缀匹配与引导配置。
-//! NeoForge mod loader backed by NeoForge Maven metadata and BootstrapLauncher profile generation.
+//! NeoForge 模组加载器（`NeoForgeLoader`）：Maven `maven-metadata.xml` 解析、两段/三段 MC 版本前缀匹配与引导配置。
+//!
+//! 负责从 NeoForge Maven 仓库拉取可用版本并按规则精确筛选，同时支持优先采用远端预展开
+//! `profile.json` 或回退生成标准 `BootstrapLauncher` 安装补丁。
 
 use std::path::PathBuf;
 
@@ -15,9 +17,10 @@ use crate::types::{
     LoaderInstallRequest, LoaderKind, LoaderLibrary, LoaderProfilePatch, LoaderVersion,
 };
 
+/// NeoForge 官方 Maven Releases 仓库根地址。
 pub const NEOFORGE_MAVEN_BASE_URL: &str = "https://maven.neoforged.net/releases";
 
-/// NeoForge mod loader backed by NeoForge Maven metadata.
+/// 基于 NeoForge Maven 元数据与 `BootstrapLauncher` 规范的 NeoForge 模组加载器实现。
 #[derive(Debug, Clone)]
 pub struct NeoForgeLoader {
     client: reqwest::Client,
@@ -25,6 +28,7 @@ pub struct NeoForgeLoader {
 }
 
 impl NeoForgeLoader {
+    /// 使用默认 HTTP 客户端与 NeoForge 官方 Maven 地址构造加载器。
     pub fn new() -> Self {
         Self {
             client: default_http_client(),
@@ -32,6 +36,7 @@ impl NeoForgeLoader {
         }
     }
 
+    /// 复用全局 `NetClient`（继承代理、超时与 DoH 配置）构造 NeoForge 加载器。
     pub fn from_net_client(net_client: &NetClient) -> Self {
         Self {
             client: net_client.http().clone(),
@@ -39,6 +44,7 @@ impl NeoForgeLoader {
         }
     }
 
+    /// 使用自定义 HTTP 客户端与 Maven 根地址构造加载器（用于镜像切换或单测 Mock）。
     pub fn with_base_url(client: reqwest::Client, maven_base_url: impl Into<String>) -> Self {
         Self {
             client,
@@ -53,7 +59,7 @@ impl Default for NeoForgeLoader {
     }
 }
 
-/// Parses `<version>...</version>` entries from Maven `maven-metadata.xml`.
+/// 从 Maven `maven-metadata.xml` 中顺序提取所有 `<version>...</version>` 版本号文本。
 pub fn parse_maven_metadata_versions(xml: &str) -> Vec<String> {
     let mut versions = Vec::new();
     let mut rest = xml;
@@ -71,15 +77,18 @@ pub fn parse_maven_metadata_versions(xml: &str) -> Vec<String> {
     versions
 }
 
-/// Maps Minecraft version to NeoForge version prefix:
-/// - `1.21` (2-segment `1.X`) -> `21.0.` (never falsely matching `21.1.x` or `21.4.x`)
-/// - `1.21.1` (3-segment `1.X.Y`) -> `21.1.`
-/// - `26.1` (year-numbered release) -> `26.1.`
+/// 判断 NeoForge 版本号是否匹配目标 Minecraft 版本。
+///
+/// NeoForge 版本前缀映射规则：
+/// - 两段式 `1.X`（如 `1.21`）必须映射为 `21.0.`，绝不能简写为 `21.`，否则会把 `1.21.1`（`21.1.x`）与 `1.21.4`（`21.4.x`）误混进来；
+/// - 三段式 `1.X.Y`（如 `1.21.1`）去头 `"1."` 映射为 `21.1.`；
+/// - 新年份版本（如 `26.1`）直接保留完整前缀映射为 `26.1.`。
 pub fn neoforge_matches_mc_version(neoforge_version: &str, mc_version: &str) -> bool {
     let trimmed = mc_version.trim();
     if trimmed.is_empty() {
         return true;
     }
+    // 关键规则：MC `1.21` 对应 NeoForge `21.0.*`，补齐 `.0.` 避免与 `21.1.*` 等小版本串号。
     let expected_prefix = if let Some(stripped) = trimmed.strip_prefix("1.") {
         if stripped.contains('.') {
             format!("{stripped}.")
@@ -121,7 +130,7 @@ impl ModLoader for NeoForgeLoader {
                 }
             })
             .collect();
-        // Present newest versions first.
+        // Maven XML 通常按发布时间升序排列，反转后让最新版本排在列表最前供前端默认选中。
         list.reverse();
         Ok(list)
     }
@@ -142,7 +151,7 @@ impl ModLoader for NeoForgeLoader {
         let installer_url = format!("{base}/{rel}");
         let installer_path: PathBuf = req.pool_dir.join("libraries").join(&rel);
 
-        // Optional remote profile JSON check (propagating `ErrorCode::Cancelled` explicitly).
+        // 先探测可选的远端预展开 `profile.json`；若是用户主动取消必须显式向上返回，绝不能被回退分支吞掉。
         let profile_url = format!("{base}/net/neoforged/neoforge/{ver}/profile.json");
         match fetch_text_cancellable(&self.client, &profile_url, &cancel).await {
             Ok(body) => {
@@ -178,7 +187,7 @@ impl ModLoader for NeoForgeLoader {
             Err(_) => {}
         }
 
-        // Standard NeoForge BootstrapLauncher profile referencing the installer artifact.
+        // 无预展开 `profile.json` 时，回退为指向官方 installer JAR 的标准 `BootstrapLauncher` 补丁。
         Ok(LoaderProfilePatch {
             loader: LoaderKind::NeoForge,
             loader_version: ver.clone(),

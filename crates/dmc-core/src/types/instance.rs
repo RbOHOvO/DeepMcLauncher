@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{DmcError, DmcResult};
 
-/// Supported Minecraft mod loaders (M1: Vanilla/Fabric/NeoForge; M2: Forge/Quilt).
+/// 支持的 Minecraft 模组加载器类型（M1：Vanilla / Fabric / NeoForge；M2：Forge / Quilt）。
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
 )]
@@ -36,7 +36,7 @@ impl fmt::Display for LoaderKind {
     }
 }
 
-/// Java selection strategy per instance.
+/// 实例级 Java 选择策略（`Auto` 按版本清单自动匹配，`Custom` 指定本地路径）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum JavaMode {
@@ -45,7 +45,7 @@ pub enum JavaMode {
     Custom,
 }
 
-/// JVM memory allocation mode per instance.
+/// 实例级 JVM 内存分配模式（`Auto` 自适应系统内存，`Fixed` 固定上限）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum MemoryMode {
@@ -54,7 +54,7 @@ pub enum MemoryMode {
     Fixed,
 }
 
-/// Desktop window behavior after launching Minecraft.
+/// 启动游戏后桌面启动器窗口的行为（保持 / 最小化 / 隐藏）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum LauncherBehavior {
@@ -64,7 +64,7 @@ pub enum LauncherBehavior {
     Hide,
 }
 
-/// Minecraft version and loader section of `instance.toml`.
+/// `instance.toml` 的 `[game]` 段：游戏本体版本与模组加载器标识。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct GameSpec {
     pub mc_version: String,
@@ -73,7 +73,7 @@ pub struct GameSpec {
     pub loader_version: String,
 }
 
-/// Runtime and window settings section of `instance.toml`.
+/// `instance.toml` 的 `[runtime]` 段：Java、内存、窗口尺寸、直连服与附加 JVM 参数。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RuntimeSpec {
     #[serde(default)]
@@ -130,14 +130,14 @@ impl Default for RuntimeSpec {
     }
 }
 
-/// Account override section of `instance.toml`.
+/// `instance.toml` 的 `[account]` 段：单实例专属账号覆写配置。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct InstanceAccountSpec {
     #[serde(default)]
     pub override_account_id: String,
 }
 
-/// Lifecycle hooks section of `instance.toml` (Level 2 Confirm on modify; ignored in clones).
+/// `instance.toml` 的 `[hooks]` 段：启动前后宿主机命令钩子（修改命中 L2 中危，隔离副本内默认禁用）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct HooksSpec {
     #[serde(default)]
@@ -147,13 +147,13 @@ pub struct HooksSpec {
 }
 
 impl HooksSpec {
-    /// Returns `true` when neither `pre_launch` nor `post_exit` contains any non-whitespace script.
+    /// 当 `pre_launch` 与 `post_exit` 均无有效非空脚本时返回 `true`。
     pub fn is_empty(&self) -> bool {
         self.pre_launch.trim().is_empty() && self.post_exit.trim().is_empty()
     }
 }
 
-/// Playtime and last-played statistics section of `instance.toml`.
+/// `instance.toml` 的 `[stats]` 段：累计游玩时长与最近游玩时间戳。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct InstanceStats {
     #[serde(default)]
@@ -162,7 +162,7 @@ pub struct InstanceStats {
     pub last_played_at: Option<String>,
 }
 
-/// Single-source-of-truth instance configuration persisted at `<DataRoot>/instances/<id>/instance.toml`.
+/// 正式实例单源真值总配置，持久化于 `<DataRoot>/instances/<id>/instance.toml`（含单调递增 `mutation_rev`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct InstanceConfig {
     #[serde(default = "super::default_schema_version")]
@@ -190,8 +190,10 @@ pub struct InstanceConfig {
 }
 
 impl InstanceConfig {
+    /// 当前支持的最高 `instance.toml` 配置结构版本号。
     pub const CURRENT_SCHEMA_VERSION: u32 = 1;
 
+    /// 创建新实例默认配置（初始 `mutation_rev = 0`）。
     pub fn new(
         id: impl Into<String>,
         name: impl Into<String>,
@@ -215,7 +217,7 @@ impl InstanceConfig {
         }
     }
 
-    /// Validates `schema_version` bounds before reading or persisting `instance.toml`.
+    /// 读写 `instance.toml` 前校验 `schema_version` 是否在受支持范围内。
     pub fn validate(&self) -> DmcResult<()> {
         if self.schema_version == 0 || self.schema_version > Self::CURRENT_SCHEMA_VERSION {
             return Err(DmcError::invalid_params(format!(

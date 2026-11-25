@@ -1,4 +1,7 @@
-//! 实例元数据快照、流式有界备份解压、`pending_op.json` 与 `.deleting-*` 墓碑日志（Instance journal & tombstone helpers）。
+//! 实例元数据快照、流式有界备份解压、`pending_op.json` 与 `.deleting-*` 墓碑日志。
+//!
+//! 保障正式实例修改遵循「先写快照与 `pending_op.json` → 写穿替换 `instance.toml` → 撕毁日志」的防半残顺序，
+//! 并在恢复时以流式三道字节上限（16 MiB 压缩 / 16 MiB 解压 / 4 MiB 单条目）拦截损坏或超大归档。
 
 use std::fs;
 use std::io::{self, BufReader, Read};
@@ -20,11 +23,11 @@ pub(super) const PENDING: &str = "pending_op.json";
 pub(super) const ARCHIVE: &str = "configs.tar.zst";
 pub(super) const KIND: &str = "save_instance_config";
 
-/// Maximum accepted byte size for a single `instance.toml` (4 MiB).
+/// 单个 `instance.toml` 允许读取和解压的最大字节预算（4 MiB）。
 pub const MAX_INSTANCE_TOML_BYTES: u64 = 4 * 1024 * 1024;
-/// Maximum accepted compressed byte size for a metadata snapshot archive (16 MiB).
+/// 元数据快照压缩包 `configs.tar.zst` 的最大压缩字节预算（16 MiB）。
 pub const MAX_SNAPSHOT_ARCHIVE_BYTES: u64 = 16 * 1024 * 1024;
-/// Maximum accepted total decompressed byte stream for a metadata snapshot archive (16 MiB).
+/// 元数据快照压缩包解压后的总字节流预算（16 MiB，防 zstd 解压炸弹耗尽内存）。
 pub const MAX_SNAPSHOT_UNCOMPRESSED_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_JOURNAL_JSON_BYTES: u64 = 1024 * 1024;
 const MAX_DELETION_MARKER_BYTES: u64 = 64 * 1024;
@@ -139,8 +142,7 @@ pub(super) fn snapshot(
     })
 }
 
-/// Streams `configs.tar.zst` directly from a verified file descriptor under strict byte budgets
-/// (<= 16 MiB compressed, <= 16 MiB total decompressed, <= 4 MiB `instance.toml`).
+/// 直接从已校验文件描述符流式解压 `configs.tar.zst`，严控压缩输入、解压总流与单条目三道字节上限（零整包驻留内存）。
 pub(super) fn read_backup(snap: &MetadataDir) -> DmcResult<Vec<u8>> {
     let (file, compressed_len) = snap
         .open_file(ARCHIVE)

@@ -1,5 +1,8 @@
-//! 可选 JSON DoH 解析、`reqwest::dns::Resolve` 热替换集成、代理主机名绕过与严格空 `A` 记录策略。
-//! Optional JSON DoH resolver wired into `reqwest::dns::Resolve` with `bypass_host` and hot-swap.
+//! 可选 JSON DNS-over-HTTPS（DoH）解析器，直接接入 `reqwest::dns::Resolve` 传输层并支持代理域名绕过。
+//!
+//! 用于缓解部分网络环境下 Mojang/生态域名的本地 DNS 污染，同时守住两条关键边界：
+//! - **`bypass_host` 防死锁与防内网泄露**：配置的代理主机名与 `localhost` 直接走系统 DNS，绝不发往公网 DoH；
+//! - **严格尊重回退开关**：当 `fallback_to_system_dns = false` 且 DoH 返回空 `A` 记录时直接报错，绝不静默穿透回系统 DNS。
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -15,18 +18,22 @@ use crate::error::{DmcError, DmcResult};
 use crate::net::proxy::{redact_url_userinfo, sanitize_reqwest_error};
 use crate::types::{NetworkSettings, ProxyKind};
 
-/// Default Mainland-friendly JSON DNS-over-HTTPS endpoint (RFC 8427 JSON format).
+/// 默认国内友好的 RFC 8427 JSON 格式 DoH 解析端点（阿里公共 DNS）。
 pub const DEFAULT_DOH_JSON_ENDPOINT: &str = "https://dns.alidns.com/resolve";
 
-/// Maximum cached domain entries in [`DohResolverState`] before evicting expired / oldest items.
+/// DoH 内存 TTL 缓存的最大域名条数上限，满额时优先淘汰已过期或最早过期的记录。
 const MAX_DOH_CACHE_ENTRIES: usize = 512;
 
-/// DNS-over-HTTPS (DoH) runtime switch with instant fallback to OS system DNS.
+/// DNS-over-HTTPS（DoH）运行时配置，支持超时控制与失败回退系统 DNS 开关。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DohConfig {
+    /// 是否启用 JSON DoH 解析。
     pub enabled: bool,
+    /// RFC 8427 JSON DoH 查询端点 URL。
     pub endpoint_url: String,
+    /// 单次 DoH 查询超时毫秒数（最低钳制为 200ms）。
     pub timeout_ms: u64,
+    /// DoH 请求失败或无 `A` 记录时是否允许回退到操作系统原生 DNS。
     pub fallback_to_system_dns: bool,
 }
 
@@ -42,6 +49,7 @@ impl Default for DohConfig {
 }
 
 impl DohConfig {
+    /// 从全局 `NetworkSettings` 提取并填充默认端点的 `DohConfig`。
     pub fn from_network_settings(settings: &NetworkSettings) -> Self {
         let endpoint = settings
             .doh_url
@@ -192,6 +200,7 @@ impl DohResolverState {
         cancel: &CancellationToken,
     ) -> DmcResult<Vec<Ipv4Addr>> {
         let cfg = self.config();
+        // 未启用 DoH，或目标域名正是本机回环 / 用户代理主机本身时，直接交由系统 DNS 解析，防死锁与泄露。
         if !cfg.enabled || self.is_bypass_host(domain) {
             return Ok(Vec::new());
         }
@@ -311,6 +320,7 @@ impl DohResolverState {
             }
         }
 
+        // 若仅返回 AAAA 等非 IPv4 记录导致 `addrs` 为空：仅在允许回退时走系统 DNS，否则必须报错防止 DNS 泄露。
         if addrs.is_empty() {
             if cfg.fallback_to_system_dns {
                 return Ok(Vec::new());

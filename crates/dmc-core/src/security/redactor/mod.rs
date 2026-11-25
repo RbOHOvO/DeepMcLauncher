@@ -1,6 +1,7 @@
-//! Shared text redaction for game logs, tool outputs/artifacts, session journals,
-//! outbound model requests and individual text files in crash exports (INV-04).
-//! 5 出口全局脱敏引擎：Aho-Corasick 批量词典（单次构建）+ 结构化令牌/代理账密/`<USER_HOME>` 遮蔽。
+//! 5 出口全局敏感信息脱敏引擎（`Redactor`，守卫 INV-04）。
+//!
+//! 统一为 ① 游戏日志 ② 工具结果与外置产物 ③ 会话 JSONL ④ LLM 请求 ⑤ 崩溃导出 ZIP 提供一致脱敏：
+//! 先以 `LeftmostLongest` Aho-Corasick 自动机精确遮蔽已登记秘密，再遮蔽代理 URL 账密、命令行/Bearer/野生令牌与 `<USER_HOME>`。
 
 mod exits;
 
@@ -15,13 +16,18 @@ use crate::types::RedactedSecret;
 
 pub use exits::{redact_single_url, redact_urls_in_text, MAX_STREAM_LINE_BYTES};
 
-/// Every public text exit uses the same policy and live secret dictionary.
+/// 统一的 5 大对外文本出口标识（所有出口共享同一实时秘密词典与结构化脱敏策略）。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RedactionExit {
+    /// 游戏进程实时标准输出/错误日志流。
     GameLog,
+    /// 工具返回结果与落盘外置大产物（`artifact`）。
     ToolResult,
+    /// 会话持久化日记（Session JSONL）。
     SessionJsonl,
+    /// 发往远端大模型的请求载荷。
     LlmRequest,
+    /// 崩溃诊断导出 ZIP 内的全部文本文件。
     CrashExport,
 }
 
@@ -65,7 +71,7 @@ impl Dictionary {
     }
 }
 
-/// Clones share registrations. Formatting a redactor never formats its dictionary.
+/// 线程安全的共享脱敏器（克隆句柄共享同一实时秘密词典，`Debug` 输出永不打印任何词典内容）。
 #[derive(Clone)]
 pub struct Redactor {
     pub(super) dictionary: Arc<RwLock<Dictionary>>,
@@ -128,6 +134,7 @@ fn sanitize_kind(kind: &str) -> &str {
 }
 
 impl Redactor {
+    /// 指定宿主机用户主目录构造脱敏器（自动预编译正反斜杠、双反斜杠转义与 URL 编码变体以替换为 `<USER_HOME>`）。
     pub fn with_home(home: &str) -> Self {
         let slash = home.replace('\\', "/");
         let slash = slash.trim_end_matches('/');
@@ -163,13 +170,12 @@ impl Redactor {
         }
     }
 
-    /// Register each decrypted or newly issued value before it can reach an exit.
+    /// 在秘密值可能接触任何出口前将其注册进实时词典（空串忽略）。
     pub fn register(&self, kind: &str, secret: &str) {
         self.register_batch(&[(kind, secret)]);
     }
 
-    /// Registers a batch of `(kind, secret)` pairs, deduplicating first and rebuilding the
-    /// Aho-Corasick automaton at most once (and taking only a read lock when all already exist, B4).
+    /// 批量登记 `(kind, secret)`：先在读锁下快检是否全部已存在（全命中零写锁开销），有新秘密时去重并仅重建一次 `AhoCorasick`。
     pub fn register_batch(&self, items: &[(&str, &str)]) {
         if items.iter().all(|(_, secret)| secret.is_empty()) {
             return;
@@ -223,6 +229,7 @@ impl Redactor {
         }
     }
 
+    /// 对单段文本依次执行已登记词典匹配与结构化规则（代理 URL、`--accessToken`/`Bearer`、野生密钥、`<USER_HOME>`）脱敏。
     pub fn redact_line(&self, line: &str) -> String {
         let mut registered = Vec::new();
         self.dictionary
@@ -266,12 +273,13 @@ impl Redactor {
         }
     }
 
+    /// 按指定出口对文本执行全局脱敏。
     pub fn redact_for_exit(&self, _exit: RedactionExit, text: &str) -> String {
         self.redact_line(text)
     }
 }
 
-/// Clean a single text payload using the application's shared dictionary.
+/// 使用共享 `Redactor` 清洗单段字符串的便捷函数。
 pub fn redact_line(redactor: &Redactor, text: &str) -> String {
     redactor.redact_line(text)
 }

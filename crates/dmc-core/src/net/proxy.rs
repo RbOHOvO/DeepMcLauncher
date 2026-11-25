@@ -1,5 +1,7 @@
-//! 代理配置、礼貌 User-Agent 规范化与多 URL 账密脱敏辅助（`dmc_core::net::proxy`）。
-//! Proxy setup, polite BMCLAPI User-Agent normalization, and shared URL credential scrubbing.
+//! HTTP/SOCKS5 代理构建、礼貌 `User-Agent` 规范化与 URL 凭据脱敏（`dmc_core::net::proxy`）。
+//!
+//! 负责把用户配置的代理地址与加密保险箱中的账密安全组装为 `reqwest::Proxy`，保证向 BMCLAPI 等公益源发送合规的
+//! `DeepMinecraft/<version>` 标识，并在任何网络异常文本生成前剥离 URL 内嵌的用户名与密码（`INV-04`）。
 
 use std::fmt;
 
@@ -9,19 +11,22 @@ use crate::error::{DmcError, DmcResult};
 use crate::security::redact_urls_in_text;
 use crate::types::{ProxyKind, RedactedSecret};
 
-/// Default polite User-Agent prefix required by BMCLAPI and upstream APIs.
+/// 默认礼貌 `User-Agent` 前缀，满足 BMCLAPI 与上游源对客户端身份标识的要求。
 pub const DEFAULT_USER_AGENT_PREFIX: &str = "DeepMinecraft/";
 
-/// Ephemeral proxy authentication credentials retrieved from `credentials.enc`.
+/// 从 `credentials.enc` 解密加载的内存态代理认证凭据。
 ///
-/// Secrets are wrapped in [`RedactedSecret`] so `Debug` never leaks plaintext.
+/// 密码以 `RedactedSecret` 封装且自定义了 `Debug`，防止日志或调试打印泄露明文账密。
 #[derive(Clone)]
 pub struct ProxyCredentials {
+    /// 代理服务器用户名。
     pub username: String,
+    /// 代理服务器密码（受脱敏包装保护）。
     pub password: RedactedSecret,
 }
 
 impl ProxyCredentials {
+    /// 使用给定的代理用户名与密码构造脱敏保护的 `ProxyCredentials`。
     pub fn new(username: impl Into<String>, password: impl Into<String>) -> Self {
         Self {
             username: username.into(),
@@ -39,14 +44,14 @@ impl fmt::Debug for ProxyCredentials {
     }
 }
 
-/// Scrubs `userinfo` credentials embedded in all URLs within `input`, delegating to
-/// [`crate::security::redact_urls_in_text`] so `net` and `security` share one authority rule (C4).
+/// 遮蔽文本中所有 URL 内嵌的 `userinfo` 账密（按 authority 段最后一个 `@` 切分，兼容含 `@` 的复杂密码）。
+///
+/// 直接复用 `security::redact_urls_in_text`，确保网络层与全局 5 出口脱敏规则完全同源。
 pub fn redact_url_userinfo(input: &str) -> String {
     redact_urls_in_text(input)
 }
 
-/// Normalizes a configured `User-Agent` string so it always carries a polite, non-empty
-/// `DeepMinecraft/<version>` identifier compliant with BMCLAPI requirements.
+/// 规范化 `User-Agent`：剔除控制字符防头注入，并强制保留 `DeepMinecraft/<version>` 前缀。
 pub fn normalize_polite_user_agent(configured: &str) -> String {
     let trimmed: String = configured
         .trim()
@@ -65,7 +70,7 @@ pub fn normalize_polite_user_agent(configured: &str) -> String {
     }
 }
 
-/// Converts a `reqwest::Error` into a redacted `DmcError` guaranteed never to leak URL credentials.
+/// 将 `reqwest::Error` 转换为脱敏后的 `DmcError`，绝不把代理口令或敏感查询串原样带出。
 pub fn sanitize_reqwest_error(context: &str, err: &reqwest::Error) -> DmcError {
     let status_part = err
         .status()
@@ -107,18 +112,21 @@ pub(crate) fn build_reqwest_proxy(
         DmcError::invalid_params("Valid proxy port is required when proxy is enabled.")
     })?;
 
+    // 禁止在 config.toml 的 host 字段偷塞 user:pass@ 或协议头，所有口令必须走 credentials.enc。
     if raw_host.contains('@') || raw_host.contains("://") {
         return Err(DmcError::invalid_params(
             "Proxy host must be a hostname or IP without scheme or embedded credentials.",
         ));
     }
 
+    // SOCKS5 选用 socks5h，让目标域名交由远端代理解析，避免本机 DNS 污染导致连接失败。
     let scheme = match kind {
         ProxyKind::Http => "http",
         ProxyKind::Socks5 => "socks5h",
         ProxyKind::Direct | ProxyKind::System => unreachable!("handled by caller"),
     };
 
+    // 裸 IPv6 地址（含冒号且未加方括号）需补齐 `[...]` 才能拼成合法代理 URL。
     let formatted_host = if raw_host.contains(':') && !raw_host.starts_with('[') {
         format!("[{raw_host}]")
     } else {

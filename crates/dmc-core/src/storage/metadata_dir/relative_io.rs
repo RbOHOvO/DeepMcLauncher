@@ -1,4 +1,6 @@
-//! Unix filesystem operations relative to an open metadata directory descriptor.
+//! Unix 父目录描述符绑定的底层系统调用封装（`openat` / `mkdirat` / `renameat` / `unlinkat`）。
+//!
+//! 全部调用均限定单段文件名且携带 `O_NOFOLLOW | O_NONBLOCK`，既阻止通过软链跳出目录树，又防止被命名管道（FIFO）挂起。
 
 use super::NOFOLLOW;
 use std::{

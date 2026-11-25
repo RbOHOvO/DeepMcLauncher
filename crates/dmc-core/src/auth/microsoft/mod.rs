@@ -1,5 +1,9 @@
-//! Microsoft OAuth, Xbox Live, and Minecraft profile authentication.
-//! 微软双模式（PKCE 浏览器回调 + 设备码）与令牌链鉴权：按 `cred_key` 分桶并发锁并支持代理客户端热替换。
+//! 微软正版双模式登录（本机回环 PKCE 浏览器授权 + 设备码轮询）与 Xbox/Minecraft 令牌链管理。
+//!
+//! 负责从微软 OAuth 2.0 授权一路换取 Xbox Live、XSTS 与 Minecraft Java 版访问令牌及正版角色档案：
+//! - 严禁硬编码真实 `Client ID`（通过显式参数或环境变量 `DMC_MS_CLIENT_ID` 注入，未配时仅在发起微软登录时给出中文指引，`INV-01`/`INV-04`）；
+//! - 启动前按账号 `cred_key` 加锁检查令牌剩余有效期（预留 30s 时钟偏移余量），过期时自动静默刷新并原子回写加密保险箱；
+//! - 内部 `reqwest::Client` 置于 `RwLock` 之后，支持运行时无重启热应用最新的用户代理配置。
 
 use std::sync::{Arc, RwLock};
 
@@ -28,16 +32,25 @@ pub use device_code::{MicrosoftDeviceCode, MicrosoftDeviceLogin};
 use token_chain::OAuthError;
 
 const SCOPE: &str = "XboxLive.signin offline_access";
+/// 令牌到期前提前 30 秒触发静默刷新，防止卡在过期临界点启动游戏后进服立刻报会话无效。
 const REFRESH_SKEW_SECONDS: i64 = 30;
 
+/// 微软 OAuth、Xbox Live、XSTS 与 Minecraft 官方鉴权接口地址集合（默认正式环境，测试可指向本机回环模拟服）。
 #[derive(Debug, Clone)]
 pub struct MicrosoftEndpoints {
+    /// 微软 OAuth 2.0 浏览器授权页地址。
     pub authorize: Url,
+    /// 微软 OAuth 2.0 设备码申请接口地址。
     pub device_code: Url,
+    /// 微软 OAuth 2.0 令牌换取与刷新接口地址。
     pub token: Url,
+    /// Xbox Live 用户身份认证（RPS）接口地址。
     pub xbox_live: Url,
+    /// Xbox 安全令牌服务（XSTS）授权接口地址。
     pub xsts: Url,
+    /// 使用 Xbox 票据换取 Minecraft 访问令牌接口地址。
     pub minecraft_login: Url,
+    /// 查询正版 Minecraft Java 版角色档案与皮肤接口地址。
     pub minecraft_profile: Url,
 }
 
@@ -65,18 +78,22 @@ impl Default for MicrosoftEndpoints {
     }
 }
 
+/// 微软正版登录或静默刷新成功后的完整产物。
 #[derive(Debug)]
 pub struct MicrosoftLoginOutcome {
+    /// 更新了角色名、UUID 与时间戳的账号记录（供写入 `config.toml`）。
     pub account: AccountRecord,
+    /// 可直接用于启动游戏的鉴权参数。
     pub tokens: LaunchAuthTokens,
+    /// 微软 OAuth 刷新令牌（受脱敏包装保护）。
     pub refresh_token: RedactedSecret,
-    /// Minecraft access token expiry in Unix seconds.
+    /// Minecraft 访问令牌过期的 Unix 秒级时间戳。
     pub expires_at: i64,
     profile_id: Uuid,
 }
 
 impl MicrosoftLoginOutcome {
-    /// Pass this to the encrypted credential adapter under `account.cred_key`.
+    /// 组装需要以 `account.cred_key` 为键加密写入 `AuthCredentialStore` 的私密凭据包。
     pub fn credentials(&self) -> AuthCredentials {
         AuthCredentials::Microsoft {
             profile_id: self.profile_id,
@@ -88,6 +105,7 @@ impl MicrosoftLoginOutcome {
     }
 }
 
+/// 微软正版账号鉴权提供者（支持 PKCE 浏览器登录、设备码登录、自动刷新与代理客户端热替换）。
 #[derive(Clone)]
 pub struct MicrosoftAuthProvider {
     client: Arc<RwLock<Client>>,
@@ -99,8 +117,10 @@ pub struct MicrosoftAuthProvider {
 }
 
 impl MicrosoftAuthProvider {
-    /// An explicit client ID takes precedence over runtime and build-time `DMC_MS_CLIENT_ID`.
-    /// Construction also works without an ID so offline launch remains available.
+    /// 使用单次 `ClientBuilder` 创建微软鉴权提供者。
+    ///
+    /// `client_id` 优先级为「显式传参 -> 运行时环境变量 `DMC_MS_CLIENT_ID` -> 编译期 `DMC_MS_CLIENT_ID`」；
+    /// 即使未提供 `client_id` 也能成功构造，确保无微软配置时不影响启动器整体启动与离线游玩（`INV-01`）。
     pub fn new(
         client_id: Option<&str>,
         endpoints: MicrosoftEndpoints,
@@ -110,7 +130,7 @@ impl MicrosoftAuthProvider {
         Self::build_internal(client_id, endpoints, auth_client(http)?, None, credentials)
     }
 
-    /// Initializes the provider with a reusable `ClientBuilder` factory (e.g. bound to user proxy & UA, A17).
+    /// 使用绑定最新网络代理配置的 `AuthClientBuilderFactory` 创建微软鉴权提供者。
     pub fn with_client_factory(
         client_id: Option<&str>,
         endpoints: MicrosoftEndpoints,
@@ -174,14 +194,14 @@ impl MicrosoftAuthProvider {
             .clone()
     }
 
-    /// Hot-swaps the underlying HTTP client with updated proxy / User-Agent settings (A17).
+    /// 热替换底层 `reqwest::Client`（如用户在设置中修改了 HTTP/SOCKS5 代理或礼貌 `User-Agent` 后立即生效）。
     pub fn set_http_client(&self, http: ClientBuilder) -> DmcResult<()> {
         let next = auth_client(http)?;
         *self.client.write().unwrap_or_else(|e| e.into_inner()) = next;
         Ok(())
     }
 
-    /// Rebuilds the underlying HTTP client from the configured `AuthClientBuilderFactory`, if any.
+    /// 若注入了客户端工厂，则按最新网络参数重新构造并热替换底层 HTTP 客户端。
     pub fn reload_http_client(&self) -> DmcResult<()> {
         if let Some(factory) = &self.client_factory {
             self.set_http_client(factory()?)?;
@@ -196,7 +216,7 @@ impl MicrosoftAuthProvider {
         })
     }
 
-    /// Renew an account's Minecraft login without opening a browser.
+    /// 使用已保存的 `refresh_token` 在后台静默续期微软与 Minecraft 登录令牌（无需弹出浏览器）。
     pub async fn refresh(
         &self,
         account: &AccountRecord,

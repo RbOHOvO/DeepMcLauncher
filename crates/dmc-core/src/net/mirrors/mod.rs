@@ -1,5 +1,8 @@
-//! 线程安全下载源注册表（`MirrorRegistry`），支持按镜像独立 `CancellationToken` 热开关切源。
-//! Thread-safe download mirror registry supporting hot enable/disable with per-mirror tokens.
+//! 下载镜像源注册表（`MirrorRegistry`），支持按镜像独立令牌的毫秒级热开关切源（`INV-08`）。
+//!
+//! 每个注册进来的下载源（如 `bmclapi`、`mojang`）都拥有各自独立的并发信号量与 `CancellationToken`：
+//! 当玩家在界面关闭 BMCLAPI 时，只会精准取消 BMCLAPI 的在途请求，让下载器立刻携带已有 `.part` 切往官方源续传，
+//! 绝不误杀其他正常镜像连接；重新开启时会自动换发全新未取消令牌。
 
 pub mod providers;
 
@@ -18,12 +21,16 @@ pub use providers::{
     DEFAULT_BMCLAPI_BASE_URL, MAX_429_BACKOFF,
 };
 
-/// Immutable snapshot of an enabled mirror for a download attempt.
+/// 单次下载尝试读取的已启用镜像源不可变快照。
 #[derive(Clone)]
 pub struct ActiveMirrorSnapshot {
+    /// 镜像策略实现（提供 URL 改写规则与源属性）。
     pub mirror: Arc<dyn DownloadMirror>,
+    /// 叠加用户配置覆盖后的最终生效优先级（数值越大越优先）。
     pub effective_priority: i32,
+    /// 绑定当前启用周期的取消令牌；该源被热关闭时立即触发。
     pub cancel_token: CancellationToken,
+    /// 单镜像独立并发上限信号量，防止单一镜像耗尽连接。
     pub semaphore: Arc<Semaphore>,
 }
 
@@ -47,6 +54,8 @@ struct RegisteredMirrorEntry {
 
 impl RegisteredMirrorEntry {
     fn set_enabled(&mut self, enabled: bool) {
+        // 启用 -> 禁用：立即 cancel 当前令牌以打断该源上的在途流；
+        // 禁用 -> 启用：必须生成全新的 CancellationToken，否则已取消的旧令牌会导致新请求秒退。
         if self.enabled && !enabled {
             self.enabled = false;
             self.cancel_token.cancel();
@@ -62,7 +71,7 @@ struct MirrorRegistryInner {
     priority_order: Vec<String>,
 }
 
-/// Thread-safe registry of download mirrors supporting hot enable/disable (INV-08).
+/// 线程安全的下载镜像源注册表，支持运行时热开关与优先级重排（`INV-08`）。
 pub struct MirrorRegistry {
     inner: RwLock<MirrorRegistryInner>,
 }
@@ -87,6 +96,7 @@ impl Default for MirrorRegistry {
 }
 
 impl MirrorRegistry {
+    /// 创建不含任何下载源的空注册表（供测试或完全自定义装配使用）。
     pub fn empty() -> Self {
         Self {
             inner: RwLock::new(MirrorRegistryInner {
@@ -96,6 +106,7 @@ impl MirrorRegistry {
         }
     }
 
+    /// 根据 `MirrorSettings` 初始化包含内置 `bmclapi` 与 `mojang` 双源的注册表。
     pub fn from_settings(settings: &MirrorSettings) -> Self {
         let registry = Self::empty();
         registry.register_with_priority(
@@ -114,10 +125,12 @@ impl MirrorRegistry {
         registry
     }
 
+    /// 按镜像自身默认优先级注册或替换一个下载源。
     pub fn register(&self, mirror: Arc<dyn DownloadMirror>, enabled: bool) {
         self.register_with_priority(mirror, enabled, None);
     }
 
+    /// 注册或替换下载源并指定显式优先级覆盖值；若同 `id` 旧源存在则先取消其旧令牌。
     pub fn register_with_priority(
         &self,
         mirror: Arc<dyn DownloadMirror>,
@@ -147,7 +160,7 @@ impl MirrorRegistry {
         }
     }
 
-    /// Dynamically enables or disables a mirror, cancelling only its own `CancellationToken`.
+    /// 动态启用或禁用指定镜像源；禁用时仅取消该镜像自己的 `CancellationToken`。
     pub fn set_mirror_enabled(&self, mirror_id: &str, enabled: bool) -> bool {
         let Ok(mut guard) = self.inner.write() else {
             return false;
@@ -159,6 +172,7 @@ impl MirrorRegistry {
         true
     }
 
+    /// 将最新持久化的 `MirrorSettings` 同步应用到内存注册表（更新优先级与启停状态）。
     pub fn apply_settings(&self, settings: &MirrorSettings) {
         if let Ok(mut guard) = self.inner.write() {
             guard.priority_order = settings.priority_order.clone();
@@ -178,6 +192,7 @@ impl MirrorRegistry {
         }
     }
 
+    /// 查询指定 `mirror_id` 当前是否处于启用状态。
     pub fn is_mirror_enabled(&self, mirror_id: &str) -> bool {
         self.inner
             .read()
@@ -186,6 +201,7 @@ impl MirrorRegistry {
             .unwrap_or(false)
     }
 
+    /// 获取指定镜像源当前的取消令牌副本；未注册时返回 `None`。
     pub fn mirror_cancel_token(&self, mirror_id: &str) -> Option<CancellationToken> {
         self.inner
             .read()
@@ -193,6 +209,7 @@ impl MirrorRegistry {
             .and_then(|g| g.entries.get(mirror_id).map(|e| e.cancel_token.clone()))
     }
 
+    /// 判断当前是否至少还有一个已启用的下载源（全关时下载器进入 `PAUSED_NO_MIRROR` 保进度暂停态）。
     pub fn has_any_active_mirror(&self) -> bool {
         self.inner
             .read()
@@ -201,8 +218,7 @@ impl MirrorRegistry {
             .unwrap_or(false)
     }
 
-    /// Returns enabled mirrors ordered by highest effective priority first, then `priority_order`,
-    /// then deterministic lexicographical `id`.
+    /// 返回当前所有已启用镜像的快照列表，按「生效优先级降序 -> `priority_order` 顺序 -> `id` 字典序」稳定排列。
     pub fn active_snapshots(&self) -> Vec<ActiveMirrorSnapshot> {
         let Ok(guard) = self.inner.read() else {
             return Vec::new();

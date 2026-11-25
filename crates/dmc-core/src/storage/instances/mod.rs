@@ -1,6 +1,7 @@
-//! Authoritative instance metadata (`instance.toml`), baseline fingerprint CAS, recoverable
-//! `.deleting-*` cleanup, and `spawn_blocking` non-blocking mutations.
-//! 单源真值实例存储：提供修订号+基线 SHA-256 双重乐观并发校验、半残删除恢复与阻塞池事务。
+//! 单源真值实例存储引擎（`InstanceStore`，对应 `<DataRoot>/instances/<id>/instance.toml`）。
+//!
+//! 每次修改正式实例均持有单实例写锁、同时核验单调递增 `mutation_rev` 与原始 TOML SHA-256 基线指纹（防手改被静默覆盖），
+//! 先拍 `configs.tar.zst` 快照并写 `pending_op.json` 日志再原子替换，全程在阻塞池执行不卡 Tokio 线程（INV-06）。
 
 mod journal;
 mod listing;
@@ -23,11 +24,12 @@ use super::{locks::validate_id, metadata_dir::MetadataDir, AppDb, FsPaths, Insta
 use crate::error::{DmcError, DmcResult, ErrorCode};
 use crate::types::InstanceConfig;
 
-/// Computes the lowercase hex SHA-256 fingerprint of raw `instance.toml` bytes.
+/// 计算原始 `instance.toml` 字节流的小写十六进制 `SHA-256` 基线指纹。
 pub fn compute_toml_fingerprint(bytes: &[u8]) -> String {
     fingerprint(bytes)
 }
 
+/// 负责正式实例创建、双重乐观并发保存、中断恢复与可恢复 L3 删除的持久化仓库。
 #[derive(Debug, Clone)]
 pub struct InstanceStore {
     pub(super) paths: FsPaths,
@@ -35,7 +37,7 @@ pub struct InstanceStore {
 }
 
 impl InstanceStore {
-    /// Initialize the data layout. The caller holds the app-wide writer lock for its session.
+    /// 初始化 `<DataRoot>` 标准目录并做同卷校验（调用方在会话期持有应用单写者锁 `AppLock`）。
     pub fn new(paths: FsPaths, db: Arc<AppDb>) -> DmcResult<Self> {
         paths.ensure_data_dirs()?;
         Ok(Self { paths, db })
@@ -51,10 +53,8 @@ impl InstanceStore {
         Ok(Rc::new(self.base()?.child(id)?))
     }
 
-    /// Checks whether `<DataRoot>/instances/<id>/.dmc/pending_op.json` exists.
-    ///
-    /// Launch paths MUST call this under the instance lock before registering `STARTING`
-    /// so an interrupted write transaction cannot launch or block its own recovery (A2).
+    /// 检查 `<DataRoot>/instances/<id>/.dmc/pending_op.json` 是否存在未收尾的事务日志。
+    /// 启动路径必须在登记 `STARTING` 前调用此检查，防止半残实例带伤启动并反过来锁死恢复流程。
     pub fn has_pending_op(&self, id: &str) -> DmcResult<bool> {
         let instance = self.dir(id)?;
         match instance.child(".dmc") {
@@ -64,7 +64,7 @@ impl InstanceStore {
         }
     }
 
-    /// Returns `INSTANCE_BUSY` if the instance currently holds a residual `pending_op.json`.
+    /// 若目标实例存在未完成的 `pending_op.json`，直接返回 `INSTANCE_BUSY` 提示先执行恢复。
     pub fn require_no_pending_op(&self, id: &str) -> DmcResult<()> {
         if self.has_pending_op(id)? {
             return Err(DmcError::instance_busy(
@@ -74,12 +74,12 @@ impl InstanceStore {
         Ok(())
     }
 
+    /// 加载并校验指定正式实例的 `instance.toml`。
     pub fn load_instance(&self, id: &str) -> DmcResult<InstanceConfig> {
         Ok(self.load_instance_with_fingerprint(id)?.0)
     }
 
-    /// Loads `instance.toml` and returns `(config, raw_toml_sha256_hex)` so callers can detect
-    /// external hand-edits that did not increment `mutation_rev` (A9).
+    /// 加载 `instance.toml` 并同时返回 `(InstanceConfig, 原始 TOML SHA-256)`，用于拦截不改 `mutation_rev` 的外部手改。
     pub fn load_instance_with_fingerprint(&self, id: &str) -> DmcResult<(InstanceConfig, String)> {
         let bytes = self
             .dir(id)?
@@ -89,8 +89,7 @@ impl InstanceStore {
         Ok((config, sha256))
     }
 
-    /// Loads `instance.toml` from an existing isolated clone `<DataRoot>/clones/<clone_id>`
-    /// after validating `clone_id` as a safe non-symlink directory component (A1, A6).
+    /// 校验 `clone_id` 为安全单段目录后，从隔离副本 `<DataRoot>/clones/<clone_id>/instance.toml` 加载配置与指纹。
     pub fn load_clone_with_fingerprint(
         &self,
         clone_id: &str,
@@ -108,6 +107,7 @@ impl InstanceStore {
         Ok((config, fingerprint(&bytes)))
     }
 
+    /// 在 `.creating-<uuid>` 临时目录构建完整实例目录树，落盘成功后通过排他重命名原子发布为正式实例。
     pub async fn create_instance(&self, config: &InstanceConfig) -> DmcResult<()> {
         config.validate()?;
         let guard = InstanceLockManager
@@ -163,16 +163,14 @@ impl InstanceStore {
         result
     }
 
-    /// Reject stale caller revisions, capture the previous on-disk document and increment once.
-    /// The caller's revision advances only after the transaction completes.
+    /// 校验乐观修订号 `mutation_rev`、拍前快照并原子递增保存 `instance.toml`（成功后才推进调用方的 `mutation_rev`）。
     pub async fn save_instance_atomic(&self, config: &mut InstanceConfig) -> DmcResult<()> {
         self.save_instance_with_fingerprint(config, None)
             .await
             .map(|_| ())
     }
 
-    /// Atomically saves `instance.toml` while verifying both `mutation_rev` and optional baseline
-    /// raw TOML SHA-256 fingerprint (`expected_toml_sha256`), returning the new TOML SHA-256 (A9).
+    /// 在单实例写锁内同时核对 `mutation_rev` 与可选的原始 TOML `SHA-256` 指纹，落盘成功后返回新文件指纹。
     pub async fn save_instance_with_fingerprint(
         &self,
         config: &mut InstanceConfig,
@@ -241,8 +239,7 @@ impl InstanceStore {
         Ok((next.mutation_rev, new_fp))
     }
 
-    /// Recover an interrupted metadata save under the write lock. Other operation journals
-    /// belong to their respective recovery services and continue to block writes.
+    /// 在实例写锁下幂等回滚中断的 `save_instance_config` 事务；若属于其他操作日志则继续保持忙碌留交对应恢复器处理。
     pub async fn recover_instance_config(&self, id: &str) -> DmcResult<bool> {
         let guard = InstanceLockManager.acquire_for_write(id, &self.db).await?;
         let store = self.clone();
@@ -300,7 +297,7 @@ impl InstanceStore {
         Ok(true)
     }
 
-    /// Destructive primitive for the trusted desktop dispatcher **after** human L3 approval.
+    /// 经桌面端真人类 L3 红框弹窗确认后执行的底层实例删除原语（持 `acquire_for_delete` 拦截任何运行中关联副本）。
     pub async fn delete_instance_dir(&self, id: &str) -> DmcResult<()> {
         let guard = InstanceLockManager.acquire_for_delete(id, &self.db).await?;
         let store = self.clone();
@@ -320,6 +317,7 @@ impl InstanceStore {
             decode(&dir.read_bounded(CONFIG, MAX_INSTANCE_TOML_BYTES)?, id)?;
             require_idle(dir.ensure_child(".dmc")?.as_ref())?;
         }
+        // 先落盘 `.deleting-<uuid>.json` 墓碑记录，再原子下架原目录，确保中途断电重启后仍能定位并继续清理残留。
         let (tomb_dir, marker_name) = tombstone_names(Uuid::new_v4());
         let record = PendingInstanceDeletion {
             tomb_dir: tomb_dir.clone(),
@@ -340,14 +338,13 @@ impl InstanceStore {
         )
     }
 
-    /// Sweeps verified `.deleting-<uuid>.json` deletion records left behind by an interrupted delete.
-    /// Call while holding `AppLock` during startup or maintenance (A11).
+    /// 扫描并清理上次删除中断遗留的已验证 `.deleting-<uuid>` 目录与记录（须在持有 `AppLock` 时调用）。
     pub fn recover_pending_deletions(&self) -> DmcResult<usize> {
         let base = self.base()?;
         sweep_pending_deletions(&self.paths.instances_dir(), &base)
     }
 
-    /// Async wrapper running [`Self::recover_pending_deletions`] on Tokio's blocking pool.
+    /// 在 Tokio 阻塞池中执行 `recover_pending_deletions`。
     pub async fn recover_pending_deletions_async(&self) -> DmcResult<usize> {
         let store = self.clone();
         tokio::task::spawn_blocking(move || store.recover_pending_deletions())

@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use super::instance::LoaderKind;
 
-/// Version metadata entry returned by `ModLoader::list_versions`.
+/// `ModLoader::list_versions` 返回的单个可用加载器版本条目。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct LoaderVersion {
     pub version: String,
@@ -20,7 +20,7 @@ pub struct LoaderVersion {
     pub released_at: Option<String>,
 }
 
-/// Input parameters for `ModLoader::install_profile`.
+/// `ModLoader::install_profile` 所需的版本与公共共享池目录入参。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct LoaderInstallRequest {
     pub mc_version: String,
@@ -30,7 +30,7 @@ pub struct LoaderInstallRequest {
     pub java_path: Option<PathBuf>,
 }
 
-/// Single classpath library required by a game or loader profile.
+/// 游戏或模组加载器启动所需的单个类路径依赖库描述。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct LoaderLibrary {
     pub name: String,
@@ -43,7 +43,7 @@ pub struct LoaderLibrary {
     pub size: Option<u64>,
 }
 
-/// Launch profile patch produced by installing a mod loader.
+/// 安装模组加载器后生成的启动配置补丁（主类、附加库、JVM/游戏参数与推荐伴生模组）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct LoaderProfilePatch {
     pub loader: LoaderKind,
@@ -59,7 +59,7 @@ pub struct LoaderProfilePatch {
     pub recommended_companion_mods: Vec<String>,
 }
 
-/// Parsed dependency edge extracted from a mod JAR descriptor (M2 inspector).
+/// 从模组 JAR 描述文件中提取的单条依赖关系边（M2 体检器使用）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ParsedModDependency {
     pub target_mod_id: String,
@@ -67,7 +67,7 @@ pub struct ParsedModDependency {
     pub version_range: String,
 }
 
-/// Single mod entry parsed from a JAR archive (M2 inspector).
+/// 从模组 JAR 中解析出的单个 Mod 身份、别名（`provides`）与依赖列表（M2 体检器使用）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ParsedModInfo {
     pub mod_id: String,
@@ -80,7 +80,7 @@ pub struct ParsedModInfo {
     pub dependencies: Vec<ParsedModDependency>,
 }
 
-/// Metadata parsed from a single JAR layer (M2 3-layer Jar-in-Jar inspector).
+/// 单层 JAR 解析产物，含内嵌 Jar-in-Jar 路径与顶层 Java 包名（M2 3 层套娃体检使用）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ParsedJarMeta {
     pub loader: LoaderKind,

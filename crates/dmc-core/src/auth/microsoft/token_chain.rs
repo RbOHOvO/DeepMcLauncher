@@ -1,4 +1,7 @@
-//! Exchanges OAuth tokens for Xbox Live, XSTS and Minecraft credentials and verifies the Java profile.
+//! 微软正版四步换票链路（OAuth 令牌 -> Xbox Live RPS -> XSTS 安全票据 -> Minecraft 令牌与正版角色校验）。
+//!
+//! 将底层协议状态码翻译为玩家一看就懂的中文排错提示（如区分「未创建 Xbox 档案」「未成年家庭组限制」「未购买 Java 版」），
+//! 并在静默续期时强校验远端返回的 UUID 与本地保存角色一致，防止串号覆盖其他账号记录。
 
 use chrono::Utc;
 use reqwest::StatusCode;
@@ -59,6 +62,7 @@ impl MicrosoftAuthProvider {
             })?;
 
         let ticket = self.xbox_ticket(&oauth.access_token).await?;
+        // 以发起请求前的 `started_at` 计算过期时刻，宁可保守提前过期也绝不因网络往返耗时高估令牌剩余寿命。
         let started_at = Utc::now().timestamp();
         let response = send(
             self.http_client()
@@ -246,6 +250,7 @@ async fn xbox_error(response: reqwest::Response, stage: &str) -> DmcError {
         .map_or_else(|| unexpected_status(stage, status), DmcError::auth_failed)
 }
 
+// 将 Xbox / XSTS 返回的十进制 `XErr` 业务码精准映射为可操作的中文处置指引，避免玩家面对一串长数字无从下手。
 pub(super) fn xbox_error_message(xerr: u64) -> Option<&'static str> {
     match xerr {
         2148916233 => Some("该微软账号尚未创建 Xbox 档案，请先登录 Xbox 网站创建档案后重试。"),

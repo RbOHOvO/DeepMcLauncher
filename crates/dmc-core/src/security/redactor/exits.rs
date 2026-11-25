@@ -1,7 +1,7 @@
-//! URL 代理账密脱敏、JSON 树转义前清洗与 64 KiB 单行预算流式脱敏（URL, JSON & bounded stream redaction）。
+//! URL 代理账密结构化遮蔽、JSON 树序列化前清洗与 64 KiB 单行预算流式脱敏。
 //!
-//! 解决多 URL 最后一个 `@` 定位共享（C4）、JSON 字符串转义绕过精确词典匹配（A23）
-//! 以及超长无换行日志流式读取的固定内存预算（B5）。
+//! 统一处理多 URL 最后一个 `@` 定位（含 `@` 密码零泄露）、JSON 引号/反斜杠转义前原文匹配，
+//! 以及无换行巨型日志流式脱敏的固定内存上限与防半截秘密泄露。
 
 use std::io::{ErrorKind, Read, Write};
 use std::sync::LazyLock;
@@ -12,15 +12,17 @@ use serde_json::{Map, Value};
 use super::Redactor;
 use crate::error::DmcResult;
 
-/// Maximum bytes buffered for a single line during [`Redactor::redact_stream`] (64 KiB).
+/// 流式脱敏单行缓冲上限（64 KiB）；超过此长度仍未遇换行的超长行将整行替换为 `<REDACTED:oversized_line>`。
 pub const MAX_STREAM_LINE_BYTES: usize = 64 * 1024;
 const OVERSIZED_LINE_PLACEHOLDER: &[u8] = b"<REDACTED:oversized_line>";
 
+// 注意：不排除 `<` 与 `>`，保证阶段一词典已替换出的 `<REDACTED:...>` 位于 URL 用户名/密码内时仍能完整跨过并合并为 `<REDACTED:proxy_auth>`。
 static AUTHORITY_IN_TEXT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)([a-z][a-z0-9+.-]*://)([^/\s?#"\\']+)"#).expect("valid URL authority regex")
 });
 
 pub(super) fn redact_authority_userinfo(scheme_prefix: &str, authority: &str) -> Option<String> {
+    // 取 authority 中最后一个 `@`，确保口令自身包含 `@` 时也能被完整遮蔽且幂等。
     let pos = authority.rfind('@')?;
     if &authority[..pos] == "<REDACTED:proxy_auth>" {
         return None;
@@ -31,8 +33,7 @@ pub(super) fn redact_authority_userinfo(scheme_prefix: &str, authority: &str) ->
     ))
 }
 
-/// Scrubs userinfo credentials in every `<scheme>://<authority>` URL inside `text`,
-/// masking up to the last `@` in each authority so `@` inside passwords never leaks (INV-04, C4).
+/// 扫描任意文本中的所有 `<scheme>://<authority>` URL，按最后一个 `@` 将账密统一遮蔽为 `<REDACTED:proxy_auth>`。
 pub fn redact_urls_in_text(text: &str) -> String {
     AUTHORITY_IN_TEXT
         .replace_all(text, |m: &Captures<'_>| {
@@ -41,7 +42,7 @@ pub fn redact_urls_in_text(text: &str) -> String {
         .into_owned()
 }
 
-/// Scrubs userinfo credentials from a single URL string up to the last `@` in its authority (C4).
+/// 对单条独立 URL 字符串按 authority 最后一个 `@` 遮蔽内嵌账密（幂等）。
 pub fn redact_single_url(url: &str) -> String {
     let Some(scheme_sep) = url.find("://") else {
         return url.to_owned();
@@ -57,8 +58,8 @@ pub fn redact_single_url(url: &str) -> String {
 }
 
 impl Redactor {
-    /// Recursively scrubs every string (and object key) in a [`serde_json::Value`] tree **before**
-    /// JSON serialization so secrets containing quotes or backslashes cannot evade exact matching (A23).
+    /// 在 JSON 序列化之前递归清洗 `serde_json::Value` 树中的全部字符串值与键，
+    /// 防止含双引号或反斜杠的秘密在转义成 `\"` / `\\` 后绕过词典精确匹配。
     pub fn redact_json_value(&self, value: &mut Value) {
         match value {
             Value::String(text) => {
@@ -87,22 +88,20 @@ impl Redactor {
         }
     }
 
-    /// Serializes `value` into a compact JSON string after scrubbing all string values via [`Self::redact_json_value`].
+    /// 先通过 `redact_json_value` 递归清洗字符串值与键，再序列化为紧凑 JSON 字符串。
     pub fn to_redacted_json_string<T: serde::Serialize>(&self, value: &T) -> DmcResult<String> {
         let mut tree = serde_json::to_value(value)?;
         self.redact_json_value(&mut tree);
         Ok(serde_json::to_string(&tree)?)
     }
 
-    /// Alias for [`Self::redact_stream`] enforcing [`MAX_STREAM_LINE_BYTES`] per line (B5).
+    /// `redact_stream` 的语义别名：对任意字节读取流执行带 64 KiB 单行安全预算的流式脱敏。
     pub fn redact_reader(&self, reader: impl Read, writer: impl Write) -> DmcResult<()> {
         self.redact_stream(reader, writer)
     }
 
-    /// Replaces registered secrets across arbitrary read boundaries, then applies structural rules
-    /// to lines within [`MAX_STREAM_LINE_BYTES`] (64 KiB). Lines exceeding 64 KiB without a newline
-    /// emit `<REDACTED:oversized_line>` and drain safely until `\n` or EOF to prevent OOM and
-    /// partial-secret boundary leaks (B5).
+    /// 跨分块边界流式替换已登记秘密，并对 `MAX_STREAM_LINE_BYTES`（64 KiB）以内的完整行执行结构化脱敏；
+    /// 若单行超过 64 KiB 仍未换行，则整行替换为 `<REDACTED:oversized_line>` 并排空至行尾，兼顾恒定内存与零半截秘密泄露。
     pub fn redact_stream(&self, mut reader: impl Read, mut writer: impl Write) -> DmcResult<()> {
         let mut chunk = [0_u8; 8192];
         let mut pending = Vec::new();

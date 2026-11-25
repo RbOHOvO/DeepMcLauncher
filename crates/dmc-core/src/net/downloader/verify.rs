@@ -1,5 +1,7 @@
-//! `.part` 临时文件路径、流式/共享阻塞池哈希核验、HTTP 206 `Content-Range` 校验与原子 `rename` 落盘。
-//! `.part` staging path, shared `storage::hash` verification, RFC 9110 `Content-Range` guard, and commit.
+//! `.part` 临时路径拼装、RFC 9110 `Content-Range` 边界校验与 `SHA-1`/`SHA-256` 完整性核验后原子转正。
+//!
+//! 全部下载落盘均遵循「先写 `<dest>.part` -> 校验长度与期望哈希 -> `rename` 原子覆盖目标路径」，保证游戏公共池与实例目录
+//! 永远不会残留下到一半的残损 JAR 或 JSON 清单。
 
 use std::path::{Path, PathBuf};
 
@@ -41,8 +43,8 @@ impl StreamingHasher {
     }
 }
 
-/// Validates RFC 9110 `Content-Range: bytes <start>-<end>/<total>` on HTTP 206 responses so
-/// mismatched offsets or sizes never corrupt an existing `.part` file via append.
+/// 严格校验 HTTP `206` 响应头中的 `Content-Range: bytes <start>-<end>/<total>`：
+/// 必须满足 `start == expected_start` 且 `end + 1` 等于完整资源长度，防止错误分片追加污染 `.part`。
 pub(crate) fn validate_206_content_range(
     headers: &HeaderMap,
     expected_start: u64,
@@ -107,8 +109,7 @@ pub(crate) fn validate_206_content_range(
     }
 }
 
-/// Computes the `.part` staging path for a destination file (`<dest_path>.part`) without
-/// clobbering existing file extensions.
+/// 生成目标文件对应的临时续传文件路径（在原路径末尾直接追加 `.part`，不破坏原文件扩展名）。
 pub fn part_path_for(dest_path: &Path) -> PathBuf {
     let mut os = dest_path.as_os_str().to_os_string();
     os.push(".part");
@@ -123,8 +124,7 @@ pub(crate) fn compute_file_sha256_sync(path: &Path) -> DmcResult<String> {
     sha256_file_sync(path)
 }
 
-/// Verifies a file on disk against an expected [`HashSpec`] (`SHA-1` or `SHA-256`), delegating to
-/// [`crate::storage::verify_file_hash`] on Tokio's blocking pool (C3).
+/// 在 Tokio 阻塞线程池上核验磁盘文件的 `SHA-1` 或 `SHA-256` 摘要是否匹配预期 `HashSpec`。
 pub async fn verify_file_hash(path: &Path, expected: &HashSpec) -> DmcResult<bool> {
     crate::storage::verify_file_hash(path, expected).await
 }

@@ -1,5 +1,7 @@
-//! Authenticated, current-user credential storage (`credentials.enc`).
-//! 私有加密凭据保险箱：单把文件锁 + HKDF-SHA256 + XChaCha20-Poly1305，每次调用实时解密不驻留明文快照。
+//! 跨平台零弹窗私有凭据保险箱（`CredentialVault`，`<AppDir>/credentials.enc`，守卫 INV-04）。
+//!
+//! - 密钥模型：Unix 采用强制 `0600` 权限的 `credentials.key`；Windows 采用绑定当前登录用户的免弹窗 DPAPI（`credentials.key.dpapi`）+ 受保护唯一当前用户 DACL；
+//! - 载荷加密：每次写入随机 16 字节盐经 `HKDF-SHA256` 派生密钥 + 随机 24 字节 Nonce `XChaCha20-Poly1305` 认证加密，不在调用间缓存明文表。
 
 mod batch;
 #[cfg(unix)]
@@ -49,6 +51,7 @@ pub(super) struct StoredValue(pub(super) String);
 pub(super) type Entries = BTreeMap<String, StoredValue>;
 pub(super) type MasterKey = Zeroizing<[u8; 32]>;
 
+/// 负责 `<AppDir>/credentials.enc` 排他加锁、实时加解密与 `Redactor` 联动登记的凭据保险箱句柄。
 #[derive(Clone)]
 pub struct CredentialVault {
     pub(super) dir: PathBuf,
@@ -62,7 +65,7 @@ impl fmt::Debug for CredentialVault {
 }
 
 impl CredentialVault {
-    /// Opens or initializes the vault and batch-registers recovered values with `redactor` once.
+    /// 打开或首次初始化凭据保险箱，并将历史全部密文条目一次性批量登记进共享 `Redactor`。
     pub fn open(app_dir: impl AsRef<Path>, redactor: Arc<Redactor>) -> DmcResult<Self> {
         prepare_app_dir(app_dir.as_ref())?;
         let vault = Self {
@@ -102,6 +105,7 @@ impl CredentialVault {
         Ok(vault)
     }
 
+    /// 同步解密并读取单个键对应的私密值（仅确保目标值自身已登记至 `Redactor`，避免重复全库重建自动机）。
     pub fn get(&self, id: &str) -> DmcResult<Option<RedactedSecret>> {
         let _lock = self.lock()?;
         let entries = self.load_entries(&read_key(&self.dir.join(KEY_FILE))?)?;
@@ -114,10 +118,12 @@ impl CredentialVault {
         Ok(found)
     }
 
+    /// 同步写入或覆盖单个私密键值（自动登记至 `Redactor` 并用全新随机盐与 Nonce 重加密整库）。
     pub fn set(&self, id: &str, value: RedactedSecret) -> DmcResult<()> {
         self.update_batch(&[VaultOp::set(id, value)]).map(|_| ())
     }
 
+    /// 同步删除单个私密键，返回该键原先是否存在。
     pub fn remove(&self, id: &str) -> DmcResult<bool> {
         Ok(self.update_batch(&[VaultOp::remove(id)])? > 0)
     }

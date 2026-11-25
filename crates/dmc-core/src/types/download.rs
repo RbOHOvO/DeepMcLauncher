@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-/// Download asset classification for mirror routing.
+/// 下载资源分类（决定镜像 URL 重写规则与并发策略）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AssetKind {
@@ -22,7 +22,7 @@ pub enum AssetKind {
     Tool,
 }
 
-/// Expected cryptographic integrity digest for a downloaded artifact.
+/// 下载产物的密码学完整性期望摘要（SHA-1 / SHA-256）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "algo", content = "hex", rename_all = "lowercase")]
 pub enum HashSpec {
@@ -30,7 +30,7 @@ pub enum HashSpec {
     Sha256(String),
 }
 
-/// Single file download instruction.
+/// 单个文件的下载指令（含目标路径、期望哈希及是否允许走国内镜像）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct DownloadItem {
     pub url: String,
@@ -44,7 +44,7 @@ pub struct DownloadItem {
     pub allow_mirrors: bool,
 }
 
-/// Live progress snapshot for a batch download.
+/// 批量下载进行中的实时进度快照。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct DownloadProgress {
     pub task_id: String,
@@ -55,7 +55,7 @@ pub struct DownloadProgress {
     pub total_files: usize,
 }
 
-/// Completion summary for a batch download.
+/// 批量下载完成后的汇总报告（含复用跳过数与镜像回退官方次数）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct DownloadReport {
     pub task_id: String,

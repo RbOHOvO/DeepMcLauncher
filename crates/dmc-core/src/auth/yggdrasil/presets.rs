@@ -1,4 +1,7 @@
-//! Known skin servers, drag-and-drop URL parsing and API location discovery.
+//! 常见第三方皮肤站预设、拖拽链接（`authlib-injector:yggdrasil-server:...`）解码与 ALI 自动寻址。
+//!
+//! 玩家既可直接选择内置预设（LittleSkin / Blessing Skin / Ely.by），也可把皮肤站网页上的「拖拽到启动器」按钮或首页网址粘贴进来：
+//! 本模块会按 `X-Authlib-Injector-API-Location`（ALI）协议自动追踪最多 5 跳定位真实 API 地址，并逐跳强制校验 HTTPS 安全性。
 
 use reqwest::header::LOCATION;
 use tokio_util::sync::CancellationToken;
@@ -13,6 +16,7 @@ const LINK_PREFIX: &str = "authlib-injector:yggdrasil-server:";
 const ALI_HEADER: &str = "x-authlib-injector-api-location";
 const MAX_DISCOVERY_HOPS: usize = 5;
 
+/// 内置常见合规皮肤站 Yggdrasil API 预设列表，供添加外置账号时一键填充。
 pub const YGGDRASIL_PRESETS: &[YggdrasilPreset] = &[
     YggdrasilPreset {
         name: "LittleSkin",
@@ -28,13 +32,18 @@ pub const YGGDRASIL_PRESETS: &[YggdrasilPreset] = &[
     },
 ];
 
+/// 单个内置皮肤站预设项（显示名称与 HTTPS API 根地址）。
 #[derive(Debug, Clone, Copy)]
 pub struct YggdrasilPreset {
+    /// 面向界面展示的皮肤站名称。
     pub name: &'static str,
+    /// 皮肤站 Yggdrasil API 根地址。
     pub api_url: &'static str,
 }
 
-/// Parse a drag/paste link or an explicit Yggdrasil API URL. Decode the link once, preserving '+'.
+/// 解析皮肤站拖拽协议链接（`authlib-injector:yggdrasil-server:<percent-encoded-url>`）或直接输入的 API 地址。
+///
+/// 按 RFC 3986 仅做单次 `%XX` 百分号解码，严格保留路径中的字面 `+` 号（避免像表单解码那样误把 `+` 变成空格）。
 pub fn parse_yggdrasil_url(input: &str) -> DmcResult<Url> {
     let input = input.trim();
     let Some(encoded) = input.strip_prefix(LINK_PREFIX) else {
@@ -76,6 +85,7 @@ fn invalid_url() -> DmcError {
 }
 
 impl YggdrasilAuthProvider {
+    /// 根据玩家粘贴的皮肤站网址或拖拽链接执行 ALI 自动探测并预取服务器元数据（上限 `MAX_DISCOVERY_HOPS` 跳，逐跳强验 HTTPS）。
     pub async fn discover(
         &self,
         input: &str,

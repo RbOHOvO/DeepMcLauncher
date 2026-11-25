@@ -1,4 +1,7 @@
-//! Embedded SQLite state. Instance configuration lives exclusively in instance.toml.
+//! 嵌入式 SQLite 运行态与辅助索引存储（`AppDb`，`<AppDir>/app.db`）。
+//!
+//! 实例配置真值独占存于 `instance.toml`（INV-06），本库仅承载活跃进程登记（`active_runs` 三域隔离与 PID 出生时间防复用对账）、
+//! 键值缓存与一次性确认令牌（`cache_kv` `DELETE ... RETURNING` 原子防重放），以及 M2 启用的回收区与中文词典表。
 
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
@@ -11,12 +14,14 @@ use crate::types::{ActiveRunRecord, RunState};
 
 mod schema;
 
+/// 嵌入式 SQLite 状态库句柄（内部以互斥锁串行化单连接访问，启动时自动执行迁移与崩溃进程对账）。
 #[derive(Debug)]
 pub struct AppDb {
     connection: Mutex<Connection>,
 }
 
 impl AppDb {
+    /// 打开或初始化 `app.db`，应用 WAL 与版本迁移后立即对账历史 `active_runs` 并清理过期键值。
     pub fn open(path: impl AsRef<Path>) -> DmcResult<Self> {
         let mut connection = Connection::open(path)?;
         schema::initialize(&mut connection)?;
@@ -34,6 +39,7 @@ impl AppDb {
             .map_err(|_| DmcError::internal("Database connection lock was poisoned"))
     }
 
+    /// 在拉起子进程前预先写入 `STARTING` 状态行（崩溃窗口内无出生时间的 `STARTING` 会继续保护实例不被误写）。
     pub fn insert_run_starting(
         &self,
         run_id: &str,
@@ -48,8 +54,8 @@ impl AppDb {
         Ok(())
     }
 
-    /// Records the spawned child `pid` while keeping the row in unverified `STARTING` state
-    /// (`proc_start_time_ns = NULL`) when the OS birth timestamp cannot yet be determined (A3).
+    /// 当子进程已拉起但系统暂无法读取进程出生时间时，仅记录 `pid` 并保留未核实 `STARTING` 状态（`proc_start_time_ns = NULL`），
+    /// 绝不伪造当前墙钟时间戳以免后续对账把仍在运行的 JVM 误判为 PID 复用退出。
     pub fn record_run_starting_pid(&self, run_id: &str, pid: u32) -> DmcResult<()> {
         if pid == 0 {
             return Err(DmcError::invalid_params("Process PID cannot be zero"));
@@ -67,7 +73,7 @@ impl AppDb {
         Ok(())
     }
 
-    /// Queries a single `active_runs` record by primary key `run_id` (including `EXITED`, A8).
+    /// 按主键 `run_id` 查询单条运行记录（包含已转入 `EXITED` 的记录，供停机等待精确核验终态）。
     pub fn get_run(&self, run_id: &str) -> DmcResult<Option<ActiveRunRecord>> {
         Ok(self
             .conn()?
@@ -80,8 +86,7 @@ impl AppDb {
             .optional()?)
     }
 
-    /// Store the OS process birth time as Unix nanoseconds. When using sysinfo,
-    /// convert its whole-second start_time to nanoseconds before calling.
+    /// 记录子进程 `pid` 与内核出生时间（Unix 纳秒，`sysinfo` 秒级时间需先乘 `1_000_000_000`）并转入 `RUNNING`。
     pub fn mark_run_running(
         &self,
         run_id: &str,
@@ -104,6 +109,7 @@ impl AppDb {
         Ok(())
     }
 
+    /// 将指定 `run_id` 标记为已退出（`EXITED`）。
     pub fn mark_run_exited(&self, run_id: &str) -> DmcResult<()> {
         let changed = self.conn()?.execute(
             "UPDATE active_runs SET state = 'EXITED', updated_at = unixepoch() WHERE run_id = ?1",
@@ -115,12 +121,12 @@ impl AppDb {
         Ok(())
     }
 
+    /// 列出全部未退出的运行记录（包含正式实例与全部隔离副本，供全局启动对账使用）。
     pub fn list_non_exited_runs(&self) -> DmcResult<Vec<ActiveRunRecord>> {
         self.query_active_runs("", &[])
     }
 
-    /// Lists active/unverified runs for the formal instance only (`is_clone = 0`),
-    /// ensuring an isolated clone test-run never locks formal instance edits or launches.
+    /// 仅列出指定正式实例自身的活跃/未核实记录（`is_clone = 0`），保证隔离副本试跑绝不锁死正式实例。
     pub fn list_active_for_instance(&self, id: &str) -> DmcResult<Vec<ActiveRunRecord>> {
         self.query_active_runs(
             " AND is_clone = 0 AND instance_id = ?1 COLLATE NOCASE",
@@ -128,8 +134,7 @@ impl AppDb {
         )
     }
 
-    /// Lists active/unverified runs for `instance_id` including any associated isolated clones (`is_clone IN (0, 1)`),
-    /// used by L3 `delete_instance_dir` to prevent deleting a parent instance while a clone is running.
+    /// 列出指定 `instance_id` 及其全部关联隔离副本的活跃记录（供 L3 删除父实例前拦截运行中副本）。
     pub fn list_active_for_instance_including_clones(
         &self,
         id: &str,
@@ -137,7 +142,7 @@ impl AppDb {
         self.query_active_runs(" AND instance_id = ?1 COLLATE NOCASE", &[id])
     }
 
-    /// Lists active/unverified runs for a specific isolated clone (`is_clone = 1 AND clone_id = ?1`).
+    /// 列出指定隔离副本 `clone_id` 的活跃记录（`is_clone = 1`），用于拦截同一副本并发双开。
     pub fn list_active_for_clone(&self, clone_id: &str) -> DmcResult<Vec<ActiveRunRecord>> {
         self.query_active_runs(
             " AND is_clone = 1 AND clone_id = ?1 COLLATE NOCASE",
@@ -160,8 +165,8 @@ impl AppDb {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Keep unverified identities busy. Probe the OS outside a SQLite transaction,
-    /// then compare the observed row before applying the result of the probe.
+    /// 向操作系统探测所有非 `EXITED` 进程的真实存活与出生时间（在 SQLite 事务外采样，再按观测行条件更新）；
+    /// 无出生时间的未核实 `STARTING` 记录保持原状以确保实例锁安全。
     pub fn reconcile_active_runs(&self) -> DmcResult<()> {
         self.reconcile(self.list_non_exited_runs()?)
     }
@@ -220,6 +225,7 @@ impl AppDb {
         Ok(())
     }
 
+    /// 读取未过期的 `cache_kv` 键值项。
     pub fn get(&self, key: &str) -> DmcResult<Option<String>> {
         Ok(self.conn()?.query_row(
             "SELECT value FROM cache_kv WHERE key = ?1 AND (expires_at IS NULL OR expires_at > unixepoch())",
@@ -227,7 +233,7 @@ impl AppDb {
         ).optional()?)
     }
 
-    /// TTL is in seconds. None persists until removal, zero expires immediately.
+    /// 写入带可选秒级 TTL 的 `cache_kv` 条目（`None` 永不过期，`Some(0)` 立即过期）。
     pub fn set_with_ttl(&self, key: &str, value: &str, ttl_secs: Option<u64>) -> DmcResult<()> {
         let now = chrono::Utc::now().timestamp();
         let expires_at = ttl_secs
@@ -244,7 +250,7 @@ impl AppDb {
         Ok(())
     }
 
-    /// Atomically spends the entry even if its expiry or caller's payload check fails.
+    /// 通过 `IMMEDIATE` 事务 + `DELETE ... RETURNING` 原子一次性消费令牌（防并发重放；即使已过期也会立即销毁）。
     pub fn consume_once(&self, key: &str) -> DmcResult<Option<String>> {
         let mut conn = self.conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -262,6 +268,7 @@ impl AppDb {
             .map(|(value, _)| value))
     }
 
+    /// 清理所有已过期的 `cache_kv` 记录并返回删除行数。
     pub fn cleanup_expired(&self) -> DmcResult<usize> {
         Ok(self
             .conn()?

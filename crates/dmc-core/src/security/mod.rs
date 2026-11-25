@@ -1,5 +1,6 @@
-//! Credential storage, shared output redaction, path validation and command risk classification.
-//! 安全与脱敏防线：`credentials.enc` 凭据保险箱、5 出口全局脱敏器、沙盒路径解析与 L1–L3 风险定级。
+//! 安全沙盒、加密凭据保险箱、5 出口全局脱敏与 L1–L3 命令风险定级（`security` 模块总入口）。
+//!
+//! 严守 INV-03（不可伪造 L3 桌面弹窗审批与实例沙盒边界）与 INV-04（私有加密凭据及 `<REDACTED:...>` 全局脱敏）。
 
 pub mod redactor;
 pub mod risk;

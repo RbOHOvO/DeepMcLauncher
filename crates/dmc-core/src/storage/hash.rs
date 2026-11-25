@@ -1,6 +1,7 @@
-//! 流式文件哈希与完整性校验辅助（64 KiB streaming SHA-1 / SHA-256 file hashing）。
+//! 64 KiB 流式文件哈希与完整性校验辅助（SHA-1 / SHA-256 同步与阻塞池异步封装）。
 //!
-//! 统一封装同步与 `spawn_blocking` 异步文件指纹计算及比对，供存储、多源下载、Java 运行时与共享池复用。
+//! 统一封装定长缓冲流式摘要计算，消除下载器、Java 归档校验与共享资源池中的重复哈希循环，
+//! 避免把上百 MiB 的客户端或运行时大文件一次性读入内存。
 
 use std::fs::File;
 use std::io::{ErrorKind, Read};
@@ -12,10 +13,10 @@ use sha2::{Digest, Sha256};
 use crate::error::{DmcError, DmcResult};
 use crate::types::HashSpec;
 
-/// Streaming read buffer size (64 KiB) used across file integrity checks.
+/// 流式计算文件哈希使用的固定分块缓冲大小（64 KiB）。
 pub const HASH_BUFFER_BYTES: usize = 64 * 1024;
 
-/// Synchronously computes the lowercase hex digest of `path` using the algorithm specified by `spec`.
+/// 按 `spec` 指定的算法（SHA-1 或 SHA-256）同步流式计算 `path` 的小写十六进制摘要。
 pub fn hash_file_sync(path: &Path, spec: &HashSpec) -> DmcResult<String> {
     match spec {
         HashSpec::Sha1(_) => sha1_file_sync(path),
@@ -23,7 +24,7 @@ pub fn hash_file_sync(path: &Path, spec: &HashSpec) -> DmcResult<String> {
     }
 }
 
-/// Asynchronously computes the lowercase hex digest of `path` on Tokio's blocking pool.
+/// 在 Tokio 阻塞池中异步流式计算 `path` 的小写十六进制摘要。
 pub async fn hash_file(path: &Path, spec: &HashSpec) -> DmcResult<String> {
     let path = path.to_path_buf();
     let spec = spec.clone();
@@ -32,7 +33,7 @@ pub async fn hash_file(path: &Path, spec: &HashSpec) -> DmcResult<String> {
         .map_err(|err| DmcError::internal(format!("File hash blocking task failed: {err}")))?
 }
 
-/// Synchronously verifies `path` against `expected` (`SHA-1` or `SHA-256`, case-insensitive hex).
+/// 同步校验磁盘文件 `path` 的实际哈希是否与 `expected` 匹配（忽略十六进制大小写）。
 pub fn verify_file_hash_sync(path: &Path, expected: &HashSpec) -> DmcResult<bool> {
     let actual = hash_file_sync(path, expected)?;
     let expected_hex = match expected {
@@ -41,7 +42,7 @@ pub fn verify_file_hash_sync(path: &Path, expected: &HashSpec) -> DmcResult<bool
     Ok(actual.eq_ignore_ascii_case(expected_hex))
 }
 
-/// Asynchronously verifies `path` against `expected` on Tokio's blocking pool.
+/// 在 Tokio 阻塞池中异步校验磁盘文件 `path` 的哈希是否与 `expected` 匹配。
 pub async fn verify_file_hash(path: &Path, expected: &HashSpec) -> DmcResult<bool> {
     let path = path.to_path_buf();
     let expected = expected.clone();
@@ -50,12 +51,12 @@ pub async fn verify_file_hash(path: &Path, expected: &HashSpec) -> DmcResult<boo
         .map_err(|err| DmcError::internal(format!("File hash verification task failed: {err}")))?
 }
 
-/// Synchronously computes the lowercase hex `SHA-1` digest of `path` using a 64 KiB buffer.
+/// 使用 64 KiB 缓冲同步计算文件的 `SHA-1` 小写十六进制摘要。
 pub fn sha1_file_sync(path: &Path) -> DmcResult<String> {
     digest_file::<Sha1>(path)
 }
 
-/// Synchronously computes the lowercase hex `SHA-256` digest of `path` using a 64 KiB buffer.
+/// 使用 64 KiB 缓冲同步计算文件的 `SHA-256` 小写十六进制摘要。
 pub fn sha256_file_sync(path: &Path) -> DmcResult<String> {
     digest_file::<Sha256>(path)
 }

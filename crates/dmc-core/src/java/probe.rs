@@ -1,5 +1,5 @@
-//! 本机与 `<DataRoot>/pool/runtimes/` 公共池 Java 并发扫描、Homebrew 预滤及 64 位版本解析。
-//! Concurrent local/managed Java binary discovery, Homebrew pre-filtering, and 64-bit version parsing.
+//! 本机与 `<DataRoot>/pool/runtimes/` 公共池 64 位 Java 并发扫描、Homebrew 关键词预滤及版本解析。
+//! 磁盘遍历走 `spawn_blocking`，探测限流 4 并发 + 5 秒超时 + `.kill_on_drop(true)`，自动丢弃 32 位 JVM。
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -37,7 +37,7 @@ const HOMEBREW_JAVA_KEYWORDS: &[&str] = &[
     "sapmachine",
 ];
 
-/// Parsed fields from `java -version` or `java -XshowSettings:properties -version`.
+/// 从 `java -version` / `-XshowSettings:properties` 解析出的主版本、完整版本、64 位架构与发行商。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedJavaVersion {
     pub major_version: u32,
@@ -53,29 +53,26 @@ enum ArchClassification {
     Unknown,
 }
 
-/// Parses a Java version string such as `"1.8.0_412"`, `"17.0.12"`, `"21.0.5"`, or `"25.0.1"`.
+/// 从 Java 版本字符串提取主版本号（兼容旧式 `"1.8.0_412"` 与 JEP 223/322 `"17.0.12"`、`"25.0.1"`）。
 pub fn parse_java_major_from_version_str(version: &str) -> Option<u32> {
     let trimmed = version.trim().trim_matches('"');
     if trimmed.is_empty() {
         return None;
     }
 
-    // Legacy Java 1.x numbering (e.g. "1.8.0_412" -> 8, "1.7.0_80" -> 7).
+    // Java 8 及更早采用 `1.x` 编号（例如 `"1.8.0_412"` -> `8`）。
     if let Some(rest) = trimmed.strip_prefix("1.") {
         let minor_part = rest.split(['.', '_', '-', '+']).next()?;
         return minor_part.parse::<u32>().ok().filter(|&v| v > 0);
     }
 
-    // Modern JEP 223 / 322 numbering (e.g. "17.0.12", "21.0.5", "25-ea", "29.0.1").
+    // Java 9+ 采用现代 JEP 223/322 主版本前缀（例如 `"21.0.5"`、`"25-ea"`、`"29.0.1"`）。
     let major_part = trimmed.split(['.', '_', '-', '+']).next()?;
     major_part.parse::<u32>().ok().filter(|&v| v > 0)
 }
 
-/// Parses stdout/stderr from `java -version` or `java -XshowSettings:properties -version`.
-///
-/// Rejects 32-bit JVMs (`x86`/`i386`/`i686`/`arm`/`32-Bit VM`) so they are never misidentified as
-/// 64-bit runtimes, and prioritizes specific distribution vendors (`Temurin`, `Zulu`, etc.) over
-/// generic first-line `openjdk` headers.
+/// 解析 `java -version` / `-XshowSettings:properties` 输出：显式丢弃 32 位 JVM 防大内存崩溃，
+/// 并优先识别具体发行商（如 `Temurin`/`Zulu`）而非首行笼统的 `OpenJDK`。
 pub fn parse_java_version_output(output: &str) -> Option<ParsedJavaVersion> {
     let mut full_version: Option<String> = None;
     let mut arch: Option<TargetArch> = None;
@@ -208,8 +205,7 @@ fn classify_arch_token(token: &str) -> ArchClassification {
     }
 }
 
-/// Probes a single Java executable by running `java -XshowSettings:properties -version`
-/// with `.kill_on_drop(true)` and Windows `CREATE_NO_WINDOW`.
+/// 探测单个 Java 可执行文件（5 秒超时 + `.kill_on_drop(true)` 防僵尸进程，Windows 附 `CREATE_NO_WINDOW` 防黑框闪现）。
 pub async fn probe_java_binary(
     java_path: &Path,
     managed_by_dmc: bool,
@@ -222,12 +218,14 @@ pub async fn probe_java_binary(
     }
 
     let mut cmd = Command::new(java_path);
+    // `.kill_on_drop(true)` 保证 5 秒超时丢弃 Future 时自动杀掉卡死的探测子进程。
     cmd.args(["-XshowSettings:properties", "-version"])
         .stdin(Stdio::null())
         .kill_on_drop(true);
 
     #[cfg(windows)]
     {
+        // 禁止在 GUI 桌面端后台扫描时闪现黑色控制台窗口。
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
@@ -273,7 +271,9 @@ pub async fn probe_java_binary(
     })
 }
 
-/// Collects candidate Java executable paths from managed pool, environment, and OS standard locations.
+/// 按优先级收集候选 Java 可执行路径：`pool/runtimes` 公共池 -> `JAVA_HOME` -> `PATH` -> 系统标准安装目录。
+///
+/// 返回 `(规范化路径, 是否由 DMC 托管)` 并按真实路径去重，避免软链导致重复探测同一份 JVM。
 pub fn discover_java_candidates(data_root: Option<&Path>) -> Vec<(PathBuf, bool)> {
     let exe_name = HostOs::current().java_executable_name();
     let mut results: Vec<(PathBuf, bool)> = Vec::new();
@@ -322,6 +322,7 @@ pub fn discover_java_candidates(data_root: Option<&Path>) -> Vec<(PathBuf, bool)
                 push_candidate(found, false);
             }
         }
+        // 仅深入名称含 Java 关键词的 Homebrew 目录，避免遍历数百个无关 CLI 公式拖慢启动。
         for brew_opt in [Path::new("/opt/homebrew/opt"), Path::new("/usr/local/opt")] {
             if let Ok(entries) = std::fs::read_dir(brew_opt) {
                 for entry in entries.flatten() {
@@ -369,8 +370,7 @@ pub fn discover_java_candidates(data_root: Option<&Path>) -> Vec<(PathBuf, bool)
     results
 }
 
-/// Scans all local and managed Java runtimes off the async thread (`spawn_blocking` discovery +
-/// `buffer_unordered(4)` concurrent probes) and returns deterministically sorted runtimes.
+/// 异步扫描本机与公共池所有 64 位 Java（`spawn_blocking` 遍历 + 4 并发探测），按「托管优先 -> 版本降序」稳定排序。
 pub async fn scan_local_javas(data_root: Option<&Path>) -> Vec<JavaRuntimeInfo> {
     let root_owned = data_root.map(Path::to_path_buf);
     let candidates =

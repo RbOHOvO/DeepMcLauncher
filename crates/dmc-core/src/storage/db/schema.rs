@@ -1,4 +1,8 @@
-//! Configures SQLite durability and applies versioned schema migrations.
+//! 嵌入式 SQLite 连接持久化参数配置与向前迁移脚本（4 张业务表 + 1 张 `trigram` FTS5 虚表，INV-06）。
+//!
+//! - 启动连接固定启用 `WAL`、`synchronous = FULL`、`foreign_keys = ON` 与 `busy_timeout = 5000ms`；
+//! - `zh_mod_fts` 使用 `tokenize='trigram'` 支持无空格中文词组 0ms 子串检索（如搜「械动力」命中「机械动力」），
+//!   并通过 `AFTER INSERT/DELETE/UPDATE` 三枚触发器与主表 `zh_mod_index` 实时同步。
 
 use std::time::Duration;
 

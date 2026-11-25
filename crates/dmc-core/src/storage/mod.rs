@@ -1,5 +1,7 @@
-//! Dual-root filesystem layout, configuration, durable run registry and instance coordination.
-//! 双根存储底座：涵盖路径与同卷校验、`config.toml`、WAL `app.db`、单源真值 `instance.toml` 与流式文件哈希。
+//! 双根文件系统与持久化存储底座（`storage` 模块总入口）。
+//!
+//! 统一收口应用私有根（`<AppDir>`）与游戏数据根（`<DataRoot>`）路径管理、全局配置 `config.toml`、
+//! 嵌入式 WAL `app.db`（进程与回收区/中文索引）、单源真值 `instance.toml` 原子事务以及 64 KiB 流式文件哈希。
 
 pub mod config;
 pub mod db;

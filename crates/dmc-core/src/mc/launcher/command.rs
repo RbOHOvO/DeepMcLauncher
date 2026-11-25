@@ -1,5 +1,7 @@
-//! 跨平台 Minecraft JVM 启动命令行拼装器（自动内存计算、macOS 主线程参数、Windows UTF-8、Quick Play 与脱敏 `Debug`）。
-//! Cross-platform Minecraft JVM command-line builder with token-redacted `Debug` formatting.
+//! 跨平台 Minecraft JVM 启动命令行拼装器（自动内存、macOS 首线程、Windows UTF-8、Quick Play 与脱敏 `Debug`）。
+//!
+//! 将版本清单、模组加载器补丁、登录凭据与实例运行参数组合为完整的进程启动规格，自动处理
+//! `MC <= 1.12.2` 旧清单补参、原生库类路径过滤与单遍防注入变量替换。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -14,17 +16,22 @@ use crate::mc::manifest::{maven_coord_to_rel_path, RuleContext, VersionJson};
 use crate::mc::pool::SharedPool;
 use crate::types::{InstanceConfig, LaunchAuthTokens, LoaderProfilePatch, MemoryMode};
 
-/// Complete launch command specification. Custom `Debug` scrubs `--accessToken` values.
+/// 完整的跨平台启动命令规格；自定义 `Debug` 会自动遮蔽 `--accessToken` 与环境变量值（INV-04）。
 #[derive(Clone, PartialEq, Eq)]
 pub struct LaunchCommandSpec {
+    /// 目标 `java` / `java.exe` 可执行文件绝对路径。
     pub program: PathBuf,
+    /// 传给 JVM 的完整参数序列（JVM 参数 + 主类 + 游戏参数）。
     pub args: Vec<String>,
+    /// 游戏运行工作目录（正式实例或隔离副本的 `game_dir`）。
     pub working_dir: PathBuf,
+    /// 附加子进程环境变量映射。
     pub env: BTreeMap<String, String>,
 }
 
 impl fmt::Debug for LaunchCommandSpec {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // 严禁任何日志或错误上下文意外打印明文 `--accessToken`，统一替换为标准脱敏标记。
         let mut redacted_args = Vec::with_capacity(self.args.len());
         let mut redact_next = false;
         for arg in &self.args {
@@ -50,7 +57,7 @@ impl fmt::Debug for LaunchCommandSpec {
     }
 }
 
-/// Input parameters for assembling a complete Minecraft JVM command line.
+/// 拼装完整 Minecraft JVM 启动命令行所需的全部上下文输入。
 pub struct LaunchBuildInput<'a> {
     pub instance: &'a InstanceConfig,
     pub game_dir: &'a Path,
@@ -65,7 +72,7 @@ pub struct LaunchBuildInput<'a> {
     pub quick_play_override: Option<&'a str>,
 }
 
-/// Computes a safe automatic JVM heap limit in MiB based on total host RAM.
+/// 按宿主机物理总内存计算安全的自动 JVM 最大堆内存（MiB，区间 `1024..=8192`）。
 pub fn compute_auto_memory_mb(total_system_mb: u64) -> u32 {
     let target = if total_system_mb <= 4096 {
         1536
@@ -79,7 +86,7 @@ pub fn compute_auto_memory_mb(total_system_mb: u64) -> u32 {
     target.clamp(1024, 8192)
 }
 
-/// Returns `true` if the Minecraft version supports modern 1.20+ `--quickPlayMultiplayer`.
+/// 判断指定 Minecraft 版本是否支持 1.20+ 现代 `--quickPlayMultiplayer` 直连参数（兼容 `26.1+` 新年份版）。
 pub fn supports_modern_quick_play(mc_version: &str) -> bool {
     match parse_mc_version_tuple(mc_version) {
         Some((major, minor, _)) => major >= 2 || (major == 1 && minor >= 20),
@@ -87,7 +94,7 @@ pub fn supports_modern_quick_play(mc_version: &str) -> bool {
     }
 }
 
-/// Assembles the full cross-platform Minecraft JVM command line.
+/// 组装跨平台 Minecraft JVM 启动命令（含去重类路径、占位符展开、平台必选参数与服务器直连）。
 pub fn build_launch_command(input: &LaunchBuildInput<'_>) -> DmcResult<LaunchCommandSpec> {
     let has_custom_res =
         input.instance.runtime.window_width > 0 && input.instance.runtime.window_height > 0;
@@ -107,7 +114,7 @@ pub fn build_launch_command(input: &LaunchBuildInput<'_>) -> DmcResult<LaunchCom
         rule_ctx = rule_ctx.with_feature("is_quick_play_multiplayer", true);
     }
 
-    // 1. Assemble deduplicated classpath (skipping native-only classifier entries).
+    // 1. 拼装去重后的类路径（加载器库优先于原版库，且跳过仅含 `classifiers`/`natives` 的纯原生库条目）。
     let cp_sep = match input.host.os {
         HostOs::Windows => ";",
         HostOs::MacOs | HostOs::Linux => ":",
@@ -132,6 +139,8 @@ pub fn build_launch_command(input: &LaunchBuildInput<'_>) -> DmcResult<LaunchCom
         }
     }
     for lib in input.version.active_libraries(&rule_ctx) {
+        // 纯原生库（无 `artifact` 但有 `classifiers` 或 `natives`）只负责解压 `.dll`/`.dylib`/`.so`，
+        // 磁盘上不存在无后缀主 JAR，必须排除在 `-cp` 之外。
         let rel_opt = match &lib.downloads {
             Some(downloads) => match &downloads.artifact {
                 Some(artifact) => match &artifact.path {
@@ -152,7 +161,7 @@ pub fn build_launch_command(input: &LaunchBuildInput<'_>) -> DmcResult<LaunchCom
     push_cp(input.pool.client_jar_path(&input.version.id));
     let classpath = cp_entries.join(cp_sep);
 
-    // 2. Placeholder substitution map.
+    // 2. 构建标准 Mojang `${...}` 模板变量表。
     let natives_dir = input.game_dir.join(".dmc").join("natives");
     let natives_dir_str = natives_dir.to_string_lossy().into_owned();
     let asset_index_id = input
@@ -238,7 +247,7 @@ pub fn build_launch_command(input: &LaunchBuildInput<'_>) -> DmcResult<LaunchCom
         jvm_args.push(substitute_vars(raw, &vars));
     }
 
-    // Legacy manifests (<= 1.12.2) omit `arguments.jvm` and require `-Djava.library.path` for LWJGL.
+    // 老版清单（`MC <= 1.12.2`）不含 `arguments.jvm`，必须自动补 `-Djava.library.path` 供 LWJGL 加载原生库。
     if !has_manifest_jvm
         && !jvm_args
             .iter()
@@ -254,7 +263,7 @@ pub fn build_launch_command(input: &LaunchBuildInput<'_>) -> DmcResult<LaunchCom
         ));
     }
 
-    // Platform mandatory flags (strictly deduplicated).
+    // 平台硬性 JVM 参数（严格去重）：macOS GLFW/Cocoa 必须在首线程初始化窗口；Windows 强制 UTF-8 防中文路径乱码。
     if matches!(input.host.os, HostOs::MacOs)
         && !jvm_args.iter().any(|a| a == "-XstartOnFirstThread")
     {
@@ -326,7 +335,7 @@ pub fn build_launch_command(input: &LaunchBuildInput<'_>) -> DmcResult<LaunchCom
     })
 }
 
-/// Single-pass `${...}` placeholder expander (prevents second-order expansion of user values).
+/// 单遍 `${...}` 占位符展开器：绝不对替换后的值做二次扫描，防止用户名或路径中夹带 `${auth_access_token}` 造成凭据泄露。
 pub(crate) fn substitute_vars(template: &str, vars: &BTreeMap<&str, String>) -> String {
     if !template.contains("${") {
         return template.to_string();
@@ -353,7 +362,7 @@ pub(crate) fn substitute_vars(template: &str, vars: &BTreeMap<&str, String>) -> 
     out
 }
 
-/// Splits a Minecraft server address into `(host, port)`, supporting `[ipv6]:port` and bare IPv6.
+/// 拆分服务器地址为 `(host, port)`，兼容 `[ipv6]:port`、无方括号裸 IPv6 与默认 25565 端口。
 pub(crate) fn split_host_port(server: &str) -> (&str, u16) {
     let trimmed = server.trim();
     if let Some(after_bracket) = trimmed.strip_prefix('[') {
@@ -366,7 +375,7 @@ pub(crate) fn split_host_port(server: &str) -> (&str, u16) {
             return (ipv6_host, 25565);
         }
     }
-    // Unbracketed multi-colon strings are bare IPv6 literals (e.g. `::1`, `2001:db8::1`).
+    // 含多个冒号且无方括号时必为裸 IPv6（如 `::1`、`2001:db8::1`），不可按冒号误切端口。
     if trimmed.bytes().filter(|&b| b == b':').count() > 1 {
         return (trimmed, 25565);
     }

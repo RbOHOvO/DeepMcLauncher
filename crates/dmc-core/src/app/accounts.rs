@@ -1,5 +1,7 @@
-//! Account registration, canonical `cred_key` synchronization, and zero-clone launch auth resolution.
-//! 账号与登录编排：统一规范化 `cred_key` 入库、串行提交配置，并在读锁内零整表拷贝解析启动令牌。
+//! 账号登记、规范化 `cred_key` 同步与启动认证编排。
+//!
+//! 统一通过串行配置提交管道更新 `config.toml` 账号元数据，将敏感令牌加密写入 `credentials.enc`，
+//! 并在读锁内仅克隆单条命中账号以解析临时启动令牌。
 
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -15,7 +17,7 @@ use crate::types::{AccountRecord, InstanceAccountSpec, InstanceConfig, LaunchAut
 use super::AppCore;
 
 impl AppCore {
-    /// Creates an offline account and persists it into `config.toml`.
+    /// 创建离线账号（支持自定义 UUID）并持久化写入 `config.toml`。
     pub async fn add_offline_account(
         &self,
         username: impl Into<String>,
@@ -32,8 +34,7 @@ impl AppCore {
         Ok(created.account)
     }
 
-    /// Canonicalizes `account.cred_key` (A18) and inserts or updates `account` in `config.toml`
-    /// through the serialized configuration commit pipeline.
+    /// 规范化 `account.cred_key` 后通过串行提交管道新增或更新 `config.toml` 中的账号记录。
     pub async fn upsert_account(
         &self,
         mut account: AccountRecord,
@@ -57,8 +58,8 @@ impl AppCore {
         .await
     }
 
-    /// Canonicalizes `account.cred_key` in-place so `credentials.enc` and `config.toml` always
-    /// store the exact same trimmed key (A18), encrypting all tokens atomically.
+    /// 原地规范化 `account.cred_key`，先将敏感令牌原子加密写入 `credentials.enc`，
+    /// 再持久化账号元数据到 `config.toml`，保证两端键名严格一致且绝不残留无凭据的脏记录。
     pub async fn save_account_with_credentials(
         &self,
         mut account: AccountRecord,
@@ -69,12 +70,13 @@ impl AppCore {
         let cred_key = normalize_account_cred_key(&mut account)?.ok_or_else(|| {
             DmcError::invalid_params("AccountRecord must define cred_key to store credentials")
         })?;
+        // 先落盘加密凭据再写 `config.toml`，避免配置已指向新账号但密文尚未写入的竞态。
         p.auth_store.save(&cred_key, credentials).await?;
         self.upsert_account(account, set_as_default).await
     }
 
-    /// Resolves the instance's effective account (instance override or global default)
-    /// and prepares ephemeral `LaunchAuthTokens`, registering the access token with `Redactor`.
+    /// 解析指定实例的有效账号（实例专属覆写优先于全局默认号），刷新并准备临时启动令牌，
+    /// 同时将真实访问令牌登记进全局脱敏网关 `Redactor`。
     pub async fn prepare_launch_auth(
         &self,
         instance_id: &str,
@@ -87,8 +89,8 @@ impl AppCore {
             .await
     }
 
-    /// Internal launch helper reusing an already-loaded [`InstanceConfig`] snapshot (A6) and
-    /// cloning ONLY the single resolved [`AccountRecord`] under `config.read()` (C2).
+    /// 供启动流程复用的内部认证辅助：直接复用已加载的 [`InstanceConfig`] 快照，
+    /// 并在 `config.read()` 短读锁内仅克隆命中的单个 [`AccountRecord`]，避免整表拷贝。
     pub(super) async fn prepare_launch_auth_for_instance(
         &self,
         instance: &InstanceConfig,
@@ -122,6 +124,7 @@ impl AppCore {
             .refresh_or_prepare_launch(&selected_account, cancel)
             .await?;
 
+        // 跳过离线占位令牌 `"0"`，避免把普通数字 `0` 误注册进脱敏词典污染全部日志。
         if !tokens.access_token.is_empty() && tokens.access_token != "0" {
             self.redactor.register("mc_token", &tokens.access_token);
         }

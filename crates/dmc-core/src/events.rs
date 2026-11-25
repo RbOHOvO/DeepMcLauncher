@@ -10,23 +10,31 @@ use tokio::sync::broadcast;
 
 use crate::types::RunState;
 
-/// Outer Tauri v2 event name (`dmc:event` avoids dots disallowed by Tauri v2).
+/// Tauri v2 外层统一事件名（`dmc:event` 规避 Tauri v2 禁止事件名带点号 `.` 的限制）。
 pub const TAURI_EVENT_NAME: &str = "dmc:event";
 
+/// 下载与安装任务进度聚合频道（至多每 100ms 推送一帧）。
 pub const TOPIC_TASK_PROGRESS_BATCH: &str = "task.progress_batch";
+/// Minecraft 游戏运行日志批推送频道（每 50ms 打包脱敏推送）。
 pub const TOPIC_MC_LOG_BATCH: &str = "mc.log_batch";
+/// 受管游戏进程状态跃迁频道（启动中、运行中、已退出/崩溃）。
 pub const TOPIC_MC_PROCESS_STATE: &str = "mc.process_state";
+/// 内置 AI 工作台流式输出增量频道（思考链、正文与卡片）。
 pub const TOPIC_AI_STREAM_DELTA: &str = "ai.stream_delta";
+/// 功能开关与前端 UI Slot 能力快照广播频道。
 pub const TOPIC_APP_CAPABILITIES: &str = "app.capabilities";
 
-/// Unified event envelope emitted via Tauri `app.emit("dmc:event", ...)` and `/v1/events` SSE.
+/// 统一事件信封，供 Tauri `app.emit("dmc:event", ...)` 与本机 `/v1/events` SSE 共用。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct DmcEventEnvelope {
+    /// 逻辑事件频道名（如 `mc.log_batch`、`task.progress_batch`）。
     pub topic: String,
+    /// 已脱敏的事件载荷 JSON。
     pub payload: serde_json::Value,
 }
 
 impl DmcEventEnvelope {
+    /// 使用原始 JSON 载荷直接构造事件信封。
     pub fn new(topic: impl Into<String>, payload: serde_json::Value) -> Self {
         Self {
             topic: topic.into(),
@@ -34,6 +42,7 @@ impl DmcEventEnvelope {
         }
     }
 
+    /// 将强类型事件载荷序列化为统一事件信封。
     pub fn from_typed<T: Serialize>(
         topic: impl Into<String>,
         payload: &T,
@@ -45,7 +54,7 @@ impl DmcEventEnvelope {
     }
 }
 
-/// Progress snapshot for a single active download or install task.
+/// 单个活跃下载或安装任务的实时进度快照。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct TaskProgressItem {
     pub task_id: String,
@@ -58,7 +67,7 @@ pub struct TaskProgressItem {
     pub status: String,
 }
 
-/// Aggregated download/task progress pushed at most once every 100ms (`task.progress_batch`).
+/// 100ms 节流聚合后的批量任务进度帧（对应 `task.progress_batch`）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct TaskProgressBatch {
     pub tasks: Vec<TaskProgressItem>,
@@ -66,7 +75,7 @@ pub struct TaskProgressBatch {
     pub dropped_frames: u64,
 }
 
-/// Redacted Minecraft game log lines batched every 50ms (`mc.log_batch`).
+/// 50ms 批打包的已脱敏 Minecraft 日志帧（对应 `mc.log_batch`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct McLogBatch {
     pub run_id: String,
@@ -76,7 +85,7 @@ pub struct McLogBatch {
     pub lines: Vec<String>,
 }
 
-/// Lifecycle transition event for a managed Minecraft JVM process (`mc.process_state`).
+/// 受管 Minecraft JVM 进程生命周期变更事件（对应 `mc.process_state`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct McProcessStateEvent {
     pub run_id: String,
@@ -88,7 +97,7 @@ pub struct McProcessStateEvent {
     pub message: Option<String>,
 }
 
-/// Lightweight UI slot descriptor pushed to the React frontend.
+/// 推送给 React 前端的轻量 UI 插槽描述项（按 `order` 排序渲染）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct UiSlotItem {
     pub slot: String,
@@ -96,39 +105,46 @@ pub struct UiSlotItem {
     pub order: i32,
 }
 
-/// Feature flags & UI slot capability snapshot (`app.capabilities`).
+/// 功能开关状态与前端 UI Slot 能力快照（对应 `app.capabilities`）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AppCapabilitiesEvent {
     pub features: BTreeMap<String, bool>,
     pub ui_slots: Vec<UiSlotItem>,
 }
 
-/// In-process broadcast bus feeding Tauri `dmc:event` and local HTTP `/v1/events` SSE clients.
+/// 进程内多订阅广播总线，向 Tauri `dmc:event` 与本机 HTTP `/v1/events` SSE 扇出事件。
 #[derive(Debug, Clone)]
 pub struct EventBus {
     tx: broadcast::Sender<DmcEventEnvelope>,
 }
 
 impl EventBus {
+    /// 默认广播环形缓冲容量（可吸收短时高频日志/进度突发）。
     pub const DEFAULT_CAPACITY: usize = 1024;
 
+    /// 按指定容量创建事件总线（最小兜底容量为 `16`）。
     pub fn new(capacity: usize) -> Self {
         let (tx, _rx) = broadcast::channel(capacity.max(16));
         Self { tx }
     }
 
+    /// 返回当前活跃订阅者数量（用于判断是否启用零分配快路径）。
     pub fn receiver_count(&self) -> usize {
         self.tx.receiver_count()
     }
 
+    /// 发布已构造好的事件信封；无订阅者时直接返回避免无效入队。
     pub fn publish(&self, event: DmcEventEnvelope) {
+        // 0 订阅快路径：无 GUI/SSE 监听时直接短路，避免高频推送产生无效广播开销。
         if self.tx.receiver_count() == 0 {
             return;
         }
         let _ = self.tx.send(event);
     }
 
+    /// 发布强类型事件载荷；无订阅者时在序列化之前短路，实现零堆分配。
     pub fn publish_typed<T: Serialize>(&self, topic: impl Into<String>, payload: &T) {
+        // 0 订阅零分配短路：在 `serde_json::to_value` 之前提前退出，避免无监听场景白白序列化高频日志与进度。
         if self.tx.receiver_count() == 0 {
             return;
         }
@@ -137,6 +153,7 @@ impl EventBus {
         }
     }
 
+    /// 订阅后续广播事件（每个订阅者拥有独立游标，互不阻塞）。
     pub fn subscribe(&self) -> broadcast::Receiver<DmcEventEnvelope> {
         self.tx.subscribe()
     }

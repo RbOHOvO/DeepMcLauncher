@@ -1,5 +1,6 @@
-//! Fabric 模组加载器 (`FabricLoader`)：对接 Fabric Meta v2 API 并附带 `fabric-api` 推荐前置提示。
-//! Fabric mod loader backed by Fabric Meta v2 API (`/v2/versions/loader/<mc>`).
+//! Fabric 模组加载器（`FabricLoader`）：对接 Fabric Meta v2 API 并附带 `fabric-api` 推荐前置提示。
+//!
+//! 通过 `/v2/versions/loader/<mc>` 查询可用加载器版本，通过 `/profile/json` 生成标准启动补丁。
 
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -14,7 +15,9 @@ use crate::types::{
     LoaderInstallRequest, LoaderKind, LoaderLibrary, LoaderProfilePatch, LoaderVersion,
 };
 
+/// Fabric 官方 Meta v2 API 根地址。
 pub const FABRIC_META_BASE_URL: &str = "https://meta.fabricmc.net";
+/// Fabric 官方 Maven 依赖库根地址。
 pub const FABRIC_MAVEN_BASE_URL: &str = "https://maven.fabricmc.net";
 
 #[derive(Debug, Deserialize)]
@@ -29,16 +32,17 @@ struct FabricLoaderMeta {
     stable: bool,
 }
 
-/// Fabric mod loader backed by Fabric Meta API (`/v2/versions/loader/<mc>`).
+/// 基于 Fabric Meta v2 API（`/v2/versions/loader/<mc>`）的 Fabric 模组加载器实现。
 #[derive(Debug, Clone)]
 pub struct FabricLoader {
     client: reqwest::Client,
     meta_base_url: String,
-    /// When `true`, attaches `"fabric-api"` to `recommended_companion_mods` for one-click install.
+    /// 为 `true` 时会在安装补丁的 `recommended_companion_mods` 中附带 `"fabric-api"` 供一键顺带安装。
     pub include_fabric_api: bool,
 }
 
 impl FabricLoader {
+    /// 使用默认 HTTP 客户端与 Fabric 官方 Meta 地址构造加载器（默认推荐附装 `fabric-api`）。
     pub fn new() -> Self {
         Self {
             client: default_http_client(),
@@ -47,6 +51,7 @@ impl FabricLoader {
         }
     }
 
+    /// 复用全局 `NetClient` 构造 Fabric 加载器，并指定是否推荐伴随安装 `fabric-api`。
     pub fn from_net_client(net_client: &NetClient, include_fabric_api: bool) -> Self {
         Self {
             client: net_client.http().clone(),
@@ -55,6 +60,7 @@ impl FabricLoader {
         }
     }
 
+    /// 使用自定义 HTTP 客户端与 Meta 根地址构造加载器（用于镜像切换或单测 Mock）。
     pub fn with_base_url(
         client: reqwest::Client,
         meta_base_url: impl Into<String>,

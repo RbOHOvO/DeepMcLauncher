@@ -1,5 +1,7 @@
-//! Metadata-driven Java runtime discovery/matching and `authlib-injector.jar` preparation on `AppCore`.
-//! Java 探测匹配与外置登录组件准备：负责本机/公共池 Java 扫描匹配及 `authlib-injector.jar` 校验下载。
+//! Java 探测匹配与外置登录组件准备（`AppCore` 辅助编排）。
+//!
+//! 负责本机及公共池 Java 扫描、按版本清单动态匹配至 Java 25 / Apple Silicon Rosetta 2，
+//! 以及外置登录所需 `authlib-injector.jar` 的存在性校验与哈希下载。
 
 use std::path::{Path, PathBuf};
 
@@ -11,8 +13,8 @@ use crate::types::{AssetKind, DownloadItem, HashSpec, JavaInstallPlan, JavaRunti
 
 use super::AppCore;
 
-/// Verifies that any `-javaagent:<jar>=...` argument produced by Yggdrasil authentication points to
-/// an existing, non-empty JAR on disk before attempting to spawn the JVM (A19).
+/// 启动 JVM 前校验外置登录附加的 `-javaagent:<jar>=...` 文件存在且非空，
+/// 提前返回可行动错误，避免缺失组件导致 JVM 报晦涩启动崩溃。
 pub(super) fn verify_javaagent_jar_present(extra_jvm_args: &[String]) -> DmcResult<()> {
     for arg in extra_jvm_args {
         if let Some(rest) = arg.strip_prefix("-javaagent:") {
@@ -36,6 +38,7 @@ pub(super) fn verify_javaagent_jar_present(extra_jvm_args: &[String]) -> DmcResu
 }
 
 impl AppCore {
+    /// 扫描本机系统路径与 `<DataRoot>/pool/runtimes/` 下已安装的 Java 运行时列表。
     pub async fn probe_local_java(&self) -> DmcResult<Vec<JavaRuntimeInfo>> {
         let data_root = self
             .persistent
@@ -44,6 +47,7 @@ impl AppCore {
         Ok(scan_local_javas(data_root).await)
     }
 
+    /// 扫描本机 Java 并为目标 Minecraft 版本生成元数据驱动匹配/自动安装计划。
     pub async fn match_java_for_mc(
         &self,
         mc_version: &str,
@@ -54,6 +58,7 @@ impl AppCore {
         self.match_java_with_installed(mc_version, required_major, component_name, &installed)
     }
 
+    /// 基于调用方已扫描好的 Java 列表直接规划匹配结果（避免启动流程重复探测）。
     pub fn match_java_with_installed(
         &self,
         mc_version: &str,
@@ -73,8 +78,8 @@ impl AppCore {
         )
     }
 
-    /// Ensures `<DataRoot>/pool/tools/authlib-injector.jar` exists and matches `expected_sha256`,
-    /// downloading it through `MultiSourceDownloader` if missing or outdated (A19).
+    /// 确保 `<DataRoot>/pool/tools/authlib-injector.jar` 存在且匹配 `expected_sha256`；
+    /// 缺失或校验不通过时经多源下载器自动拉取校验。
     pub async fn ensure_authlib_injector_jar(
         &self,
         download_url: &str,

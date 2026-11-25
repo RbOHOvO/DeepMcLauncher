@@ -1,5 +1,7 @@
 //! Mojang 官方运行时清单并发落盘与 Adoptium 压缩包流式下载安装器（`.staging` 原子切换）。
-//! Streaming Adoptium archive installer and concurrent Mojang runtime manifest materializer.
+//!
+//! Adoptium 通道采用边下载边算 SHA-256 的流式写盘，避免百兆压缩包驻留内存；Mojang 通道
+//! 按「先验路径与软链 -> 8 并发下载校验 SHA-1 -> 落软链并原子替换」三阶段防半残与越权写。
 
 use std::path::{Path, PathBuf};
 
@@ -32,8 +34,9 @@ pub use super::catalog::{
 
 const MOJANG_MANIFEST_CONCURRENCY: usize = 8;
 
-/// Streams a Java runtime archive to disk while computing SHA-256 on the fly (never buffering the
-/// whole archive in RAM), then extracts into `dest_dir` via `spawn_blocking` + atomic staging.
+/// 流式下载 Java 运行时压缩包并边写盘边校验 SHA-256，完成后通过 `spawn_blocking` 安全解压并原子切换。
+///
+/// 全程不把百兆压缩包整块读入内存；支持随时响应 `cancel` 取消并清理临时下载文件。
 pub async fn install_java_archive_from_url(
     client: &reqwest::Client,
     url: &str,
@@ -65,7 +68,7 @@ pub async fn install_java_archive_from_url(
     let archive_owned = archive_path.clone();
     let dest_owned = dest_dir.to_path_buf();
     let extract_res = tokio::task::spawn_blocking(move || {
-        // SHA-256 was already verified during streaming above; pass `None` to avoid re-reading 150 MiB.
+        // 上游流式下载已完成 SHA-256 校验，此处传 `None` 避免重复读取 150 MiB 压缩包。
         extract_verified_runtime_archive(&archive_owned, None, format, &dest_owned, os)
     })
     .await
@@ -154,8 +157,10 @@ struct MojangFileJob {
     executable: bool,
 }
 
-/// Materializes a Mojang per-file Java runtime manifest into a `.staging-<ulid>` directory using
-/// bounded concurrency, symlink escape checks, and SHA-1 verification before atomic swap.
+/// 按 Mojang 逐文件运行时清单将 Java 落盘到 `.staging-<ulid>` 并原子切换至 `dest_dir`。
+///
+/// 全程分三阶段：先验所有相对路径与软链目标防越权写，再以 8 并发流式下载并逐个核对 SHA-1，
+/// 全部无误后才落盘软链、恢复执行位并原子提交；任意失败均清理临时目录。
 pub async fn install_mojang_runtime_manifest(
     client: &reqwest::Client,
     manifest: &MojangRuntimeFileManifest,
@@ -195,7 +200,7 @@ async fn populate_mojang_staging(
     let mut file_jobs: Vec<MojangFileJob> = Vec::new();
     let mut link_jobs: Vec<(PathBuf, String)> = Vec::new();
 
-    // Pass 1: Validate every entry path & symlink target upfront before downloading.
+    // 阶段 1：联网前先全量校验每条相对路径与软链目标，防止恶意清单中途写穿 staging 目录。
     for (rel_path, entry) in &manifest.files {
         let target_path = safe_join_relative(staging_dir, Path::new(rel_path))?;
         match entry.entry_type.as_str() {
@@ -227,7 +232,7 @@ async fn populate_mojang_staging(
         }
     }
 
-    // Pass 2: Download files concurrently (`buffer_unordered(8)`), cancelling siblings on error.
+    // 阶段 2：8 并发下载普通文件并校验 SHA-1，任一失败立刻取消子令牌中止其余在途请求。
     let worker_cancel = cancel.child_token();
     let mut stream = stream::iter(file_jobs)
         .map(|job| {
@@ -244,7 +249,7 @@ async fn populate_mojang_staging(
         }
     }
 
-    // Pass 3: Materialize validated relative symlinks and executable permissions.
+    // 阶段 3：文件全部就绪后再落盘相对软链并恢复可执行权限（含 `lib/jspawnhelper`）。
     #[cfg(unix)]
     for (target_path, link_target) in link_jobs {
         if let Some(parent) = target_path.parent() {

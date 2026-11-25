@@ -1,5 +1,7 @@
-//! 单镜像 HTTP `206 Partial Content` 强校验续传、64 KiB 缓冲边写边算哈希与 429 释锁退避。
-//! Validated HTTP 206 Range transfer, 64 KiB buffered streaming hash, and lock-free 429 backoff.
+//! 单镜像 HTTP 流式传输引擎：`206 Partial Content` 强校验续传、64 KiB 缓冲静默刷盘与 `429` 释锁退避。
+//!
+//! 负责单个文件在选定镜像源上的具体落盘过程：支持 `Range` 断点续传、全量下载时边写盘边做内存流式哈希、
+//! 25ms 空闲自动刷盘（保证慢连接被热切源时 `.part` 字节已落盘可供下一源续传）以及 `429` 睡眠前主动归还并发信号量。
 
 use std::path::Path;
 use std::sync::atomic::Ordering;
@@ -131,7 +133,7 @@ impl MultiSourceDownloader {
                     );
                     rate_limit_attempt += 1;
 
-                    // Release both concurrency permits BEFORE sleeping on 429 backoff (B1).
+                    // 在进入 429 退避睡眠前必须先释放单镜像与全局并发信号量，绝不能占着坑位干睡拖慢其他镜像上的文件。
                     drop(resp);
                     drop(mirror_permit);
                     drop(global_permit);
@@ -150,6 +152,7 @@ impl MultiSourceDownloader {
                 )));
             }
 
+            // HTTP 416 说明本地 `.part` 长度已达到或超过远端文件：先尝试直接校验提交，若损坏则清空 `.part` 从头重下一次。
             if status == StatusCode::RANGE_NOT_SATISFIABLE
                 && resume_offset > 0
                 && !retried_after_416
@@ -176,6 +179,7 @@ impl MultiSourceDownloader {
                 )));
             }
 
+            // 追加写入 `.part` 前严格核验 RFC 9110 `Content-Range` 起止偏移与总长，防止残次网关返回错位片段写坏文件。
             if status == StatusCode::PARTIAL_CONTENT {
                 if let Err(reason) =
                     validate_206_content_range(resp.headers(), resume_offset, item.expected_size)
@@ -246,6 +250,7 @@ impl MultiSourceDownloader {
                         return AttemptOutcome::MirrorDisabled;
                     }
                     res = tokio::time::timeout(self.config.chunk_idle_timeout, stream.next()) => res,
+                    // 64 KiB 缓冲兼顾高吞吐；当上游超过 25ms 无新分片且缓冲非空时主动落盘，确保热切源或探针能读到最新 `.part` 进度。
                     () = tokio::time::sleep(std::time::Duration::from_millis(25)), if !writer.buffer().is_empty() => {
                         if let Err(err) = writer.flush().await {
                             return AttemptOutcome::UpstreamFailed(DmcError::from(err));

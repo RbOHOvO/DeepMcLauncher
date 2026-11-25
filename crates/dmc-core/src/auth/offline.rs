@@ -1,4 +1,7 @@
-//! Offline account creation and the UUID algorithm used by the Minecraft server.
+//! 离线模式账号创建与兼容原版服务端 `OfflinePlayer:<name>` 的确定性 UUID 生成。
+//!
+//! 完全零网络依赖、零 AI/微软配置要求（`INV-01`）：使用与 Java 标准库 `UUID.nameUUIDFromBytes` 完全一致的
+//! MD5 v3 算法由玩家名派生固定 UUID，确保局域网联机与离线服中的背包存档始终绑定同一角色。
 
 use std::path::PathBuf;
 
@@ -15,24 +18,30 @@ use crate::types::{AccountKind, AccountRecord, LaunchAuthTokens};
 
 mod md5;
 
-/// Local files associated with an offline account. Persist this alongside the record
-/// to retain the cape path, which has no field in the shared account schema.
+/// 离线账号可选绑定的本地皮肤与披风纹理路径。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OfflineAppearance {
+    /// 本地自定义皮肤 PNG 文件路径。
     pub skin_path: Option<PathBuf>,
+    /// 本地自定义披风 PNG 文件路径。
     pub cape_path: Option<PathBuf>,
 }
 
+/// 创建完成的离线账号记录及其本地外观附加信息。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OfflineAccount {
+    /// 可直接写入 `config.toml` 的通用账号记录。
     pub account: AccountRecord,
+    /// 关联的本地皮肤/披风路径。
     pub appearance: OfflineAppearance,
 }
 
+/// 零网络依赖的离线账号鉴权提供者。
 #[derive(Debug, Clone, Copy, Default)]
 pub struct OfflineAuthProvider;
 
 impl OfflineAuthProvider {
+    /// 校验离线玩家名并创建 `OfflineAccount`（未指定 `custom_uuid` 时自动按原版离线规则派生确定性 UUID）。
     pub fn create_account(
         &self,
         username: impl Into<String>,
@@ -65,7 +74,7 @@ impl OfflineAuthProvider {
     }
 }
 
-/// Equivalent to Java's `UUID.nameUUIDFromBytes` with the UTF-8 Minecraft offline prefix.
+/// 按 Minecraft 原版服务端算法计算 `"OfflinePlayer:<username>"` 的 UUID v3（等价于 Java `UUID.nameUUIDFromBytes`）。
 pub fn offline_uuid(username: &str) -> Uuid {
     let bytes = format!("OfflinePlayer:{username}");
     uuid::Builder::from_md5_bytes(md5::digest(bytes.as_bytes())).into_uuid()

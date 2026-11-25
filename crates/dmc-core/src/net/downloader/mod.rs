@@ -1,5 +1,8 @@
-//! 多源并发下载器门面（`MultiSourceDownloader`），支持运行时并发信号量热替换与 100ms 进度聚合。
-//! Multi-source concurrent downloader facade with hot-swappable concurrency semaphore.
+//! 多源并发下载引擎门面（`MultiSourceDownloader`），统筹并发控制、热切源与 100ms 进度广播。
+//!
+//! 玩家下载整包资源库或单个客户端 JAR 时均经由本门面调度：内部通过双层信号量（全局并发 + 单镜像并发）控制连接数，
+//! 支持运行时无失败热更新最大并发度（`set_max_concurrency`）与镜像源启停（`set_mirror_enabled`），并将高频分片字节增量
+//! 按 100ms 节流合并为 `task.progress_batch` 事件发出，防止海量小文件冲垮前端渲染线程（`INV-08`）。
 
 mod failover;
 mod progress;
@@ -28,19 +31,24 @@ use crate::types::{DownloadItem, DownloadReport, NetworkSettings};
 
 pub use verify::{part_path_for, verify_file_hash};
 
-/// Default progress aggregation interval (100ms per INV-08).
+/// 下载进度的默认节流聚合周期（100ms，遵循 `INV-08` 防高频卡顿）。
 pub const DEFAULT_PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 
-/// Default per-chunk idle read timeout during streaming downloads.
+/// 流式下载过程中相邻两个数据块的最大空闲读取超时（20s），超时自动切往下一候选源续传。
 pub const DEFAULT_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// Tunable runtime parameters for [`MultiSourceDownloader`].
+/// `MultiSourceDownloader` 的并发、超时与限流退避运行参数。
 #[derive(Debug, Clone)]
 pub struct DownloaderConfig {
+    /// 全局最大并发下载连接数（钳制在 `1..=128`）。
     pub global_max_concurrency: usize,
+    /// `task.progress_batch` 事件广播间隔。
     pub progress_interval: Duration,
+    /// 流式分片读取空闲超时时间。
     pub chunk_idle_timeout: Duration,
+    /// 单个镜像遇到 HTTP `429` 时的最大原地礼貌重试次数（超限后切往下一源）。
     pub max_rate_limit_retries: u32,
+    /// 遇到 HTTP `429` 时的初始退避等待基准时长。
     pub rate_limit_base_backoff: Duration,
 }
 
@@ -56,8 +64,7 @@ impl Default for DownloaderConfig {
     }
 }
 
-/// Multi-source concurrent downloader with `.part` HTTP Range resume, SHA-1/SHA-256 verification,
-/// automatic mirror failover, hot mirror cancellation, and 100ms progress aggregation.
+/// 支持多源故障转移、`.part` 断点续传、`SHA-1`/`SHA-256` 强校验与 100ms 进度聚合的并发下载器。
 #[derive(Debug, Clone)]
 pub struct MultiSourceDownloader {
     pub(crate) client: NetClient,
@@ -69,6 +76,7 @@ pub struct MultiSourceDownloader {
 }
 
 impl MultiSourceDownloader {
+    /// 使用显式 `DownloaderConfig` 创建多源下载器。
     pub fn new(
         client: NetClient,
         mirrors: Arc<MirrorRegistry>,
@@ -89,6 +97,7 @@ impl MultiSourceDownloader {
         }
     }
 
+    /// 使用默认并发（16）与 100ms 进度周期创建多源下载器。
     pub fn with_defaults(
         client: NetClient,
         mirrors: Arc<MirrorRegistry>,
@@ -97,20 +106,22 @@ impl MultiSourceDownloader {
         Self::new(client, mirrors, events, DownloaderConfig::default())
     }
 
+    /// 返回底层共享的 `MirrorRegistry` 引用。
     pub fn mirrors(&self) -> &Arc<MirrorRegistry> {
         &self.mirrors
     }
 
+    /// 返回底层共享的 `NetClient` 引用。
     pub fn client(&self) -> &NetClient {
         &self.client
     }
 
-    /// Returns the currently configured maximum global concurrency (`1..=128`).
+    /// 返回当前生效的全局最大下载并发度（范围 `1..=128`）。
     pub fn max_concurrency(&self) -> usize {
         self.global_max_concurrency.load(Ordering::Relaxed)
     }
 
-    /// Infallibly hot-updates global concurrency for subsequent HTTP transfer attempts.
+    /// 运行时无失败热更新全局并发上限；替换内部信号量后，后续发起的单文件传输立即按新上限排队。
     pub fn set_max_concurrency(&self, max_concurrency: usize) {
         let clamped = max_concurrency.clamp(
             NetworkSettings::MIN_CONCURRENCY,
@@ -131,13 +142,12 @@ impl MultiSourceDownloader {
             .clone()
     }
 
-    /// Hot-toggles a mirror (`"bmclapi"` / `"mojang"`). Disabling immediately cancels in-flight
-    /// requests on that mirror so active tasks seamlessly fail over or pause if 0 mirrors remain.
+    /// 热开关指定下载镜像（如 `"bmclapi"` / `"mojang"`）：关闭时立即打断该源在途流并无感切源或转入 `PAUSED_NO_MIRROR`。
     pub fn set_mirror_enabled(&self, mirror_id: &str, enabled: bool) -> bool {
         self.mirrors.set_mirror_enabled(mirror_id, enabled)
     }
 
-    /// Downloads a single file with full multi-mirror failover, `.part` resume, and hash check.
+    /// 下载单个目标文件（完整享受多源自动故障转移、`.part` 续传与哈希核验）。
     pub async fn download_one(
         &self,
         task_id: impl Into<String>,
@@ -154,8 +164,7 @@ impl MultiSourceDownloader {
         self.download_batch(tid, label, vec![item], cancel).await
     }
 
-    /// Downloads a batch of items concurrently, publishing aggregated progress at most once per
-    /// `config.progress_interval` (default 100ms).
+    /// 并发下载一批文件，按 `config.progress_interval`（默认 100ms）节流发布聚合进度帧。
     pub async fn download_batch(
         &self,
         task_id: impl Into<String>,

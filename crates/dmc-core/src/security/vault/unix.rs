@@ -1,4 +1,7 @@
-//! Creates and opens owner-only credential files and directories on Unix.
+//! Unix（macOS / Linux）当前用户私有凭据文件创建与 `0600` 权限强校验。
+//!
+//! 每次读取 `credentials.key` 与 `credentials.enc` 前均通过 `lstat` + `O_NOFOLLOW` + 打开句柄 `fstat`
+//! 双重核验属主 UID、`mode & 0o077 == 0` 以及 `(dev, ino)` 一致性；若权限被放宽立即拒读并提示 `chmod 600`。
 
 use std::fs::{self, File};
 use std::io;

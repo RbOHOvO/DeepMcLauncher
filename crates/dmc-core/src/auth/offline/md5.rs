@@ -1,5 +1,7 @@
-//! RFC 1321 MD5 for Minecraft's legacy offline UUID. UUID v3's namespace-based
-//! constructor hashes an extra 16 bytes, so it cannot implement Java's raw digest.
+//! 专为 Minecraft 离线 UUID 定制的零外部依赖 RFC 1321 MD5 摘要实现。
+//!
+//! 之所以不能直接调用 `uuid::Uuid::new_v3`，是因为标准 UUID v3 会在输入字节前额外拼接 16 字节的命名空间 UUID，
+//! 而 Minecraft 服务端调用的 Java `UUID.nameUUIDFromBytes` 直接对裸 `"OfflinePlayer:<name>"` 算 MD5 再打 v3 版本位。
 
 const SHIFTS: [[u32; 4]; 4] = [
     [7, 12, 17, 22],

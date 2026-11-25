@@ -1,5 +1,8 @@
-//! 官方源（`MojangOfficialMirror`）与国内公益镜像（`BmclapiMirror`）URL 路由重写实现。
-//! Concrete `DownloadMirror` strategies for Mojang Official and BMCLAPI URL rewriting & 429 backoff.
+//! 官方直连源（`MojangOfficialMirror`）与国内公益加速源（`BmclapiMirror`）URL 路由映射实现。
+//!
+//! 负责将 Mojang 版本清单、资源对象、Maven 依赖库、Fabric、NeoForge/Forge 及 `authlib-injector`
+//! 等上游域名精准改写到镜像加速路径；对不支持镜像的第三方地址（如 Modrinth CDN）返回 `None` 自动交回官方直连，
+//! 并提供针对 HTTP `429 Too Many Requests` 的礼貌指数退避算法。
 
 use std::time::Duration;
 
@@ -8,16 +11,16 @@ use async_trait::async_trait;
 use crate::traits::DownloadMirror;
 use crate::types::AssetKind;
 
-/// Official BMCLAPI base endpoint.
+/// BMCLAPI 国内公益镜像默认根地址。
 pub const DEFAULT_BMCLAPI_BASE_URL: &str = "https://bmclapi2.bangbang93.com";
 
-/// Default polite base backoff when BMCLAPI responds with HTTP `429 Too Many Requests`.
+/// 遇到 BMCLAPI 返回 HTTP `429` 限流时的基础礼貌退避等待时长（500ms 起步）。
 pub const DEFAULT_BMCLAPI_429_BASE_BACKOFF: Duration = Duration::from_millis(500);
 
-/// Maximum single sleep cap for `429` Retry-After / exponential backoff.
+/// 单次 HTTP `429` `Retry-After` 或指数退避的最大睡眠上限（10s），防止异常大响应头卡死任务。
 pub const MAX_429_BACKOFF: Duration = Duration::from_secs(10);
 
-/// Mojang / upstream official direct download source (`id = "mojang"`, `is_official = true`).
+/// Mojang 及各生态上游官方直连源（`id = "mojang"`，`is_official = true`），作为所有文件的兜底真值源。
 #[derive(Debug, Clone)]
 pub struct MojangOfficialMirror {
     priority: i32,
@@ -31,6 +34,7 @@ impl Default for MojangOfficialMirror {
 }
 
 impl MojangOfficialMirror {
+    /// 使用指定优先级与单源最大并发数构造官方直连源。
     pub fn new(priority: i32, max_concurrency: usize) -> Self {
         Self {
             priority,
@@ -62,7 +66,7 @@ impl DownloadMirror for MojangOfficialMirror {
     }
 }
 
-/// BMCLAPI domestic mirror (`id = "bmclapi"`, `priority = 100`).
+/// BMCLAPI 国内公益镜像源（`id = "bmclapi"`，默认优先级 `100` 高于官方直连源）。
 #[derive(Debug, Clone)]
 pub struct BmclapiMirror {
     base_url: String,
@@ -83,6 +87,7 @@ impl Default for BmclapiMirror {
 }
 
 impl BmclapiMirror {
+    /// 使用指定优先级与单源最大并发数构造 BMCLAPI 镜像源。
     pub fn new(priority: i32, max_concurrency: usize) -> Self {
         Self {
             priority,
@@ -91,13 +96,13 @@ impl BmclapiMirror {
         }
     }
 
-    /// Overrides the BMCLAPI base URL (e.g. for local `axum` mock servers in tests).
+    /// 覆盖镜像根地址（供本地 `axum` 模拟服集成测试使用）。
     pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
         self.base_url = base_url.into().trim_end_matches('/').to_string();
         self
     }
 
-    /// Registers an additional upstream prefix rewrite rule (used by local mock server tests).
+    /// 注册自定义上游 URL 前缀改写规则（仅在路径边界 `/`、`?` 或完整匹配时生效，防前缀误命中）。
     pub fn with_custom_rewrite(
         mut self,
         upstream_prefix: impl Into<String>,
@@ -109,11 +114,12 @@ impl BmclapiMirror {
         self
     }
 
+    /// 返回当前生效的 BMCLAPI 镜像根地址。
     pub fn base_url(&self) -> &str {
         &self.base_url
     }
 
-    /// Computes polite exponential backoff on HTTP `429 Too Many Requests`, honoring `Retry-After`.
+    /// 计算遇到 HTTP `429 Too Many Requests` 时的礼貌等待时长：优先尊重服务端 `Retry-After` 秒数，否则做指数退避并封顶 `MAX_429_BACKOFF`。
     pub fn compute_rate_limit_backoff(
         attempt: u32,
         retry_after_header: Option<&str>,

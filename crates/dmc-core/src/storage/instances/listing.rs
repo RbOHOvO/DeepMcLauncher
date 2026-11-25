@@ -1,4 +1,4 @@
-//! 容错实例目录扫描与逐项损坏诊断（Fault-tolerant `instances/` enumeration & diagnostics, A13）。
+//! 容错实例目录枚举与逐项损坏诊断（避免单个损坏整合包拖垮整个实例列表）。
 
 use std::fs;
 use std::io;
@@ -11,21 +11,26 @@ use crate::error::{DmcError, DmcResult, ErrorCode};
 use crate::storage::locks::validate_id;
 use crate::types::InstanceConfig;
 
-/// Diagnostic entry describing a single broken instance directory skipped during fault-tolerant listing.
+/// 单个无法正常解析或存在安全违规的实例目录诊断项。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BrokenInstanceDiagnostic {
+    /// `<DataRoot>/instances/` 下的子目录名。
     pub directory_name: String,
+    /// 具体解析失败或沙盒校验错误原因。
     pub error: DmcError,
 }
 
-/// Fault-tolerant instance listing containing healthy instances alongside per-directory diagnostics.
+/// 容错实例枚举结果：同时返回全部完好实例与逐个损坏目录的诊断列表。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstanceListOutcome {
+    /// 按 `id` 字典序排好序的完好实例配置列表。
     pub instances: Vec<InstanceConfig>,
+    /// 按目录名排序的损坏或越界实例诊断项。
     pub broken: Vec<BrokenInstanceDiagnostic>,
 }
 
 impl InstanceStore {
+    /// 严格模式列出全部实例（遇到任一损坏实例即返回其错误，保持旧接口契约兼容）。
     pub fn list_instances(&self) -> DmcResult<Vec<InstanceConfig>> {
         let outcome = self.list_instances_with_diagnostics()?;
         if let Some(first_broken) = outcome.broken.into_iter().next() {
@@ -34,9 +39,8 @@ impl InstanceStore {
         Ok(outcome.instances)
     }
 
-    /// Fault-tolerant instance directory scan (A13):
-    /// propagates root enumeration errors, ignores concurrently deleted entries (`NotFound`) and
-    /// unpublished dot-directories, and isolates per-instance corruption into `broken`.
+    /// 容错扫描 `<DataRoot>/instances/`：保留根目录读取错误，跳过未发布的隐藏目录与并发消失条目，
+    /// 将单个损坏或软链目录隔离进 `broken` 而不中断正常实例展示。
     pub fn list_instances_with_diagnostics(&self) -> DmcResult<InstanceListOutcome> {
         let base = self.base()?;
         let mut instances = Vec::new();

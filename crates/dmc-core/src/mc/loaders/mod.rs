@@ -1,5 +1,6 @@
 //! Minecraft 模组加载器元数据拉取与安装补丁生成（一加载器一文件，M2 直接平铺新增 `forge.rs` / `quilt.rs`）。
-//! Mod loader version metadata fetching and launch profile patch builders.
+//!
+//! 为各加载器提供统一的取消感知 HTTP 文本拉取、脱敏错误封装及通用启动配置 JSON 反序列化模型。
 
 pub mod fabric;
 pub mod neoforge;
@@ -21,12 +22,12 @@ pub use neoforge::{
 };
 pub use vanilla::VanillaLoader;
 
-/// Returns a pre-configured `reqwest::Client` backed by [`NetClient::default`] (with polite
-/// `User-Agent`, connect timeout, and optional DoH resolver).
+/// 返回由 [`NetClient::default`] 构造的标准 `reqwest::Client`（自带合规 `User-Agent`、连接超时与可选 DoH）。
 pub(crate) fn default_http_client() -> reqwest::Client {
     NetClient::default().http().clone()
 }
 
+/// 带取消令牌与超时保护的文本拉取辅助函数；报错时统一经 `redact_url_userinfo` / `sanitize_reqwest_error` 脱敏。
 pub(crate) async fn fetch_text_cancellable(
     client: &reqwest::Client,
     url: &str,
@@ -65,7 +66,7 @@ pub(crate) async fn fetch_text_cancellable(
     }
 }
 
-/// Standard launcher profile JSON subset shared by Fabric / Quilt / pre-extracted NeoForge profiles.
+/// Fabric / Quilt / 预提取 NeoForge 共用的标准启动器 profile JSON 子集模型。
 #[derive(Debug, Deserialize)]
 pub(crate) struct StandardProfileJson {
     #[serde(rename = "mainClass")]

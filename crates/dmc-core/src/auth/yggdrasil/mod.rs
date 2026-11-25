@@ -1,6 +1,9 @@
-//! Yggdrasil provider configuration, strict `204` token validation, per-account refresh locking,
-//! and bounded streaming JSON decoding.
-//! 外置登录提供者：严格 `204 NO_CONTENT` 验活、按账号 `cred_key` 分桶并发锁与 2 MiB 有界流式 JSON。
+//! Yggdrasil 外置皮肤站鉴权提供者（`YggdrasilAuthProvider`）。
+//!
+//! 对接 LittleSkin、Blessing Skin、Ely.by 等兼容 `authlib-injector` 规范的第三方皮肤站：
+//! - **严格 `204` 验活**：`/authserver/validate` 仅将 HTTP `204 No Content` 视为有效令牌，防止校园网认证页返 `200 OK` 被误判通过；
+//! - **并发不串锁**：按规范化 `cred_key` 分桶加锁，锁内通过 `tokio::try_join!` 并行拉取服务器元数据与校验令牌状态；
+//! - **网络热切换**：底层 HTTP 客户端由 `RwLock` 托管，用户在设置中切换代理后无需重启即可作用于外置登录。
 
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -32,6 +35,7 @@ pub use login::{YggdrasilLogin, YggdrasilLoginOutcome, YggdrasilProfile};
 use presets::parse_endpoint;
 pub use presets::{parse_yggdrasil_url, YggdrasilPreset, YGGDRASIL_PRESETS};
 
+/// 外置皮肤站（Yggdrasil / `authlib-injector`）鉴权提供者。
 #[derive(Clone)]
 pub struct YggdrasilAuthProvider {
     client: Arc<RwLock<Client>>,
@@ -42,7 +46,7 @@ pub struct YggdrasilAuthProvider {
 }
 
 impl YggdrasilAuthProvider {
-    /// The launcher supplies the path to its verified authlib-injector JAR.
+    /// 使用单次 `ClientBuilder` 与公共池中已校验的 `authlib-injector.jar` 路径创建提供者。
     pub fn new(
         http: ClientBuilder,
         credentials: Arc<dyn AuthCredentialStore>,
@@ -57,7 +61,7 @@ impl YggdrasilAuthProvider {
         })
     }
 
-    /// Initializes the provider with a reusable `ClientBuilder` factory (e.g. bound to user proxy & UA, A17).
+    /// 使用绑定最新用户代理配置的 `AuthClientBuilderFactory` 创建外置鉴权提供者。
     pub fn with_client_factory(
         factory: AuthClientBuilderFactory,
         credentials: Arc<dyn AuthCredentialStore>,
@@ -80,14 +84,14 @@ impl YggdrasilAuthProvider {
             .clone()
     }
 
-    /// Hot-swaps the underlying HTTP client with updated proxy / User-Agent settings (A17).
+    /// 运行时热替换底层 `reqwest::Client`（使修改后的代理或礼貌 `User-Agent` 立即生效）。
     pub fn set_http_client(&self, http: ClientBuilder) -> DmcResult<()> {
         let next = auth_client(http)?;
         *self.client.write().unwrap_or_else(|e| e.into_inner()) = next;
         Ok(())
     }
 
-    /// Rebuilds the underlying HTTP client from the configured `AuthClientBuilderFactory`, if any.
+    /// 若注入了客户端工厂，则按最新网络参数重建并热替换底层 HTTP 客户端。
     pub fn reload_http_client(&self) -> DmcResult<()> {
         if let Some(factory) = &self.client_factory {
             self.set_http_client(factory()?)?;
@@ -111,7 +115,7 @@ impl YggdrasilAuthProvider {
             "外置登录令牌校验",
         )
         .await?;
-        // A20: Yggdrasil /authserver/validate strictly specifies HTTP 204 No Content on valid token.
+        // Yggdrasil 规范定义 `/authserver/validate` 有效令牌只返 HTTP 204；若返 200（如劫持页）必须按异常处理。
         match response.status() {
             StatusCode::NO_CONTENT => Ok(true),
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Ok(false),

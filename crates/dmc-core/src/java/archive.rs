@@ -1,5 +1,5 @@
 //! Java 运行时压缩包安全解压（`.staging-<ulid>` 原子切换、两遍防软链逃逸与 `jspawnhelper` 赋权）。
-//! Safe runtime archive extraction with atomic staging, two-pass symlink confinement, and Unix `+x`.
+//! 校验 SHA-256、拦截 Zip-Slip/硬链接/两跳软链逃逸，并恢复 Unix `bin/*` 与 `lib/jspawnhelper` `+x` 权限。
 
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -15,16 +15,15 @@ use crate::error::{DmcError, DmcResult};
 use crate::java::platform::HostOs;
 pub(crate) use crate::net::downloader::verify::compute_file_sha256_sync as compute_file_sha256;
 
-/// Archive format supported for Adoptium / custom Java runtime installation.
+/// Adoptium 或自定义 Java 运行时压缩包格式（`Zip` 常见于 Windows，`TarGz` 常见于 macOS/Linux）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArchiveFormat {
     Zip,
     TarGz,
 }
 
-/// Verifies SHA-256 of an archive (when provided), extracts into a sibling `.staging-<ulid>`
-/// directory, restores Unix executable bits (including `lib/jspawnhelper`), and atomically swaps
-/// into `dest_dir`, returning the located `java` executable path.
+/// 校验压缩包 SHA-256（若提供）后安全解压到同级 `.staging-<ulid>` 目录，修复 Unix 可执行位
+/// （含 `lib/jspawnhelper`）再原子替换至 `dest_dir`，最终返回定位到的 `java` 可执行路径。
 pub fn extract_verified_runtime_archive(
     archive_path: &Path,
     expected_sha256: Option<&str>,
@@ -95,6 +94,7 @@ pub(crate) fn create_staging_dir(dest_dir: &Path) -> DmcResult<PathBuf> {
     Ok(staging)
 }
 
+/// 同盘原子替换目标目录：先把旧目录移至 `.old-<ulid>` 备份，新目录切入失败时立即回滚，防半残状态。
 pub(crate) fn commit_staging_dir(staging_dir: &Path, dest_dir: &Path) -> DmcResult<()> {
     let backup = sibling_temp_path(dest_dir, "old")?;
     if dest_dir.exists() {
@@ -127,7 +127,7 @@ pub(crate) fn safe_join_relative(base: &Path, rel: &Path) -> DmcResult<PathBuf> 
     Ok(out)
 }
 
-/// Validates that a relative symlink target created at `link_path` never escapes `root_dir`.
+/// 词法路径栈模拟校验相对软链：拒绝绝对目标与任何弹出越出 `root_dir` 的 `..` 跳转。
 pub(crate) fn validate_symlink_target_in_root(
     root_dir: &Path,
     link_path: &Path,
@@ -227,8 +227,8 @@ fn extract_zip_safe(archive_path: &Path, dest_dir: &Path) -> DmcResult<()> {
     Ok(())
 }
 
-/// Two-pass `.tar.gz` extraction: Pass 1 rejects hardlinks and writes ONLY real directories/files;
-/// Pass 2 validates zero symlink ancestors + canonical confinement before materializing symlinks.
+/// 两遍式 `.tar.gz` 安全解压，阻断硬链接与两跳软链逃逸：Pass 1 硬拒硬链接、仅写普通目录/文件并暂存软链（防前置软链带偏后续写入）；
+/// Pass 2 核验零软链祖先并在落盘后 `canonicalize` 终验，彻底封堵 `a -> b -> ../../etc` 链式逃逸。
 fn extract_targz_safe(archive_path: &Path, dest_dir: &Path) -> DmcResult<()> {
     let mut archive = Archive::new(GzDecoder::new(File::open(archive_path)?));
     let mut deferred_symlinks: Vec<(PathBuf, PathBuf)> = Vec::new();
@@ -302,6 +302,7 @@ fn finalize_symlinks(dest_dir: &Path, deferred: &[(PathBuf, PathBuf)]) -> DmcRes
         #[cfg(not(unix))]
         let _ = link_dest;
     }
+    // 全部软链落盘后逐一规范化复验：阻断单条合法但串接后越出根目录的两跳/多跳软链逃逸。
     #[cfg(unix)]
     for (target, _) in deferred {
         if std::fs::canonicalize(target).is_ok_and(|r| !r.starts_with(&canon_root)) {
@@ -317,7 +318,7 @@ pub(crate) fn locate_java_in_dir(root: &Path, os: HostOs) -> Option<PathBuf> {
         .next()
 }
 
-/// Shared bounded-depth Java binary finder used by both `archive` and `probe`.
+/// 供 `archive` 与 `probe` 复用的有限深度 `java` 可执行文件查找器（兼容 macOS `Contents/Home/bin`）。
 pub(crate) fn collect_java_binaries_under(
     root: &Path,
     exe_name: &str,
@@ -366,6 +367,7 @@ fn mark_runtime_executables(dir: &Path, depth: usize, max_depth: usize) -> DmcRe
         return Ok(());
     }
     let name = dir.file_name().and_then(|n| n.to_str());
+    // ZIP 等归档常丢 Unix 执行位，除 `bin/*` 外必须给 `lib/jspawnhelper`/`jexec` 补 `+x`，否则 JVM 子进程孵化会报错。
     if name == Some("lib") {
         for p in ["jspawnhelper", "jexec"].map(|h| dir.join(h)) {
             if p.symlink_metadata().is_ok_and(|m| m.is_file()) {

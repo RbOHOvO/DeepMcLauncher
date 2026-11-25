@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::DmcError;
 
-/// Dynamic 3-tier security risk classification (`Safe` = L1, `Confirm` = L2, `Critical` = L3).
+/// 动态三级安全风险分级（`Safe` = L1 直放行、`Confirm` = L2 二次确认、`Critical` = L3 桌面 60 秒红框）。
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
 )]
@@ -21,17 +21,17 @@ pub enum RiskLevel {
     Critical,
 }
 
-/// Path sandbox access tier distinguishing player workspace files from protected core metadata.
+/// 路径沙盒访问权限层级，区分普通玩家工作区文件与受核心独占保护的内部元数据。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum SandboxAccessMode {
-    /// Player content only (blocks `instance.toml`, `.dmc/pending_op.json`, `.dmc/snapshots`, `.dmc/sessions`).
+    /// 仅限玩家内容目录（禁止修改 `instance.toml`、`.dmc/pending_op.json`、`.dmc/snapshots`、`.dmc/sessions`）。
     PlayerContent,
-    /// Core internal storage operations permitted to manage instance metadata and snapshots.
+    /// 核心内部存储操作专用层级，允许维护实例配置真值、快照与恢复标记。
     CoreInternal,
 }
 
-/// Unified command invocation request shared across Tauri invoke, local HTTP API, and CLI.
+/// 跨 Tauri `invoke`、本机 HTTP API 与 `dmc` CLI 共享的统一命令调用请求信封。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct CallRequest {
     pub command: String,
@@ -41,7 +41,7 @@ pub struct CallRequest {
     pub confirm_token: Option<String>,
 }
 
-/// Unified command invocation response envelope.
+/// 统一命令调用响应信封（成功携带 `result`，失败携带结构化 `DmcError`）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct CallResponse {
     pub ok: bool,
@@ -52,6 +52,7 @@ pub struct CallResponse {
 }
 
 impl CallResponse {
+    /// 构造成功响应信封。
     pub fn success(result: serde_json::Value) -> Self {
         Self {
             ok: true,
@@ -60,6 +61,7 @@ impl CallResponse {
         }
     }
 
+    /// 构造失败响应信封。
     pub fn failure(error: DmcError) -> Self {
         Self {
             ok: false,
@@ -69,5 +71,5 @@ impl CallResponse {
     }
 }
 
-/// Deterministic schema export map keyed by command id (`BTreeMap` preserves byte stability).
+/// 按命令 ID 字典序排列的确定性 JSON Schema 导出表（`BTreeMap` 守住序列化字节稳定）。
 pub type CommandSchemaMap = BTreeMap<String, serde_json::Value>;

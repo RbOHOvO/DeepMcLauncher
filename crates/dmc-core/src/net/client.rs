@@ -1,5 +1,8 @@
-//! 统一 HTTP 传输客户端（`NetClient`），支持代理/UA/DoH 写盘前预构建与运行时无失败热切换。
-//! Unified `reqwest` HTTP transport client with pre-validated hot-swappable proxy, UA, and DoH.
+//! 统一 HTTP 传输客户端（`NetClient`），支持写盘前预构建校验与写盘后无失败原子热切换。
+//!
+//! 玩家在运行时修改代理、`User-Agent`、DoH 或下载限速时，上层先调用 `prepare_network_rebuild` 在落盘前把所有可能失败的
+//! `reqwest::Client` 构建与参数校验走完；待 `config.toml` 原子落盘成功后，再调用无失败的 `apply_network_rebuild`
+//! 一次性替换内部 `RwLock` 句柄，彻底根除「磁盘已存新配置、内存仍跑旧代理」的脑裂问题。
 
 use std::fmt;
 use std::net::Ipv4Addr;
@@ -23,14 +26,13 @@ pub use crate::net::proxy::{
     DEFAULT_USER_AGENT_PREFIX,
 };
 
-/// Default HTTP connect timeout.
+/// 默认 TCP/TLS 建连超时（10 秒）。
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Default overall HTTP request timeout for metadata/JSON calls.
+/// 元数据与 JSON 接口的默认整包请求超时（30 秒）。
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Pre-built, validated transport bundle produced *before* persisting `config.toml` so applying it
-/// in memory after disk commit cannot fail (preventing split-brain state).
+/// `config.toml` 写盘前预先构建并校验完毕的传输层热替换包，交由 `NetClient::apply_network_rebuild` 无失败提交。
 pub struct PreparedNetworkRebuild {
     http: Client,
     bootstrap_http: Client,
@@ -40,7 +42,7 @@ pub struct PreparedNetworkRebuild {
     speed_limit_bps: Option<u64>,
 }
 
-/// Unified HTTP transport client shared by downloader, auth, Java installer, and content search.
+/// 下载器、加载器清单解析与外围工具共享的统一 HTTP 传输客户端。
 #[derive(Clone)]
 pub struct NetClient {
     initial_http: Client,
@@ -86,7 +88,7 @@ fn configure_proxy_builder(
 }
 
 impl NetClient {
-    /// Builds a `NetClient` from [`NetworkSettings`] and optional decrypted [`ProxyCredentials`].
+    /// 根据 `NetworkSettings` 与可选的解密代理凭据创建默认超时的 `NetClient`。
     pub fn new(
         settings: &NetworkSettings,
         proxy_creds: Option<&ProxyCredentials>,
@@ -99,7 +101,7 @@ impl NetClient {
         )
     }
 
-    /// Builds a `NetClient` with explicit connect and request timeouts.
+    /// 使用自定义建连超时与整包请求超时构造 `NetClient`。
     pub fn with_timeouts(
         settings: &NetworkSettings,
         proxy_creds: Option<&ProxyCredentials>,
@@ -145,8 +147,7 @@ impl NetClient {
         })
     }
 
-    /// Pre-builds and validates replacement `reqwest::Client` instances for updated [`NetworkSettings`]
-    /// before saving `config.toml`, wired to the same live [`DohResolverState`].
+    /// 在写盘前预构建并校验新的 `reqwest::Client` 与 DoH 引导客户端；复用同一份 `DohResolverState` 引用以便写盘后原地切换。
     pub fn prepare_network_rebuild(
         &self,
         settings: &NetworkSettings,
@@ -154,6 +155,7 @@ impl NetClient {
     ) -> DmcResult<PreparedNetworkRebuild> {
         settings.validate()?;
         let user_agent = normalize_polite_user_agent(&settings.user_agent);
+        // DoH 引导客户端不挂载自定义 DNS 解析器，避免解析 DoH 端点自身域名时发生死锁递归。
         let bootstrap_http = configure_proxy_builder(
             Client::builder()
                 .user_agent(&user_agent)
@@ -185,7 +187,7 @@ impl NetClient {
         })
     }
 
-    /// Infallibly commits a [`PreparedNetworkRebuild`] into this `NetClient` after disk persistence.
+    /// 在 `config.toml` 落盘成功后无失败地原子替换内部 HTTP 客户端、UA、DoH 与全局限速配额。
     pub fn apply_network_rebuild(&self, prepared: PreparedNetworkRebuild) {
         self.doh.reconfigure(
             prepared.doh_config,
@@ -198,8 +200,7 @@ impl NetClient {
             .set_limit_bytes_per_sec(prepared.speed_limit_bps);
     }
 
-    /// Builds a `NetClient` from a proxy URL string (`http://...` or `socks5://...`),
-    /// redacting any embedded credentials in error messages.
+    /// 从完整代理 URL（`http://...` 或 `socks5://...`）直接构建 `NetClient`；任何报错均先遮蔽内嵌账密。
     pub fn from_proxy_url(proxy_url: &str, user_agent: Option<&str>) -> DmcResult<Self> {
         let parsed = url::Url::parse(proxy_url).map_err(|_| {
             let masked = redact_url_userinfo(proxy_url);
@@ -261,13 +262,12 @@ impl NetClient {
         })
     }
 
-    /// Returns a borrow of the initial `reqwest::Client` (backward-compatible accessor).
-    /// Prefer [`Self::current_http`] for hot-reloaded proxy/UA transport.
+    /// 返回初始 `reqwest::Client` 借用（供无需跨生命周期热切换的短调用兼容使用）；长生命周期热切换请用 `current_http`。
     pub fn http(&self) -> &Client {
         &self.initial_http
     }
 
-    /// Returns a clone of the currently active (hot-swappable) `reqwest::Client`.
+    /// 获取当前最新热生效的 `reqwest::Client` 句柄（内部连接池通过 `Arc` 共享，克隆为 O(1)）。
     pub fn current_http(&self) -> Client {
         self.active_http
             .read()
@@ -275,6 +275,7 @@ impl NetClient {
             .clone()
     }
 
+    /// 返回当前生效的规范化礼貌 `User-Agent` 字符串。
     pub fn user_agent(&self) -> String {
         self.user_agent
             .read()
@@ -282,29 +283,32 @@ impl NetClient {
             .clone()
     }
 
+    /// 返回元数据/JSON 请求的默认整包超时时间。
     pub fn request_timeout(&self) -> Duration {
         self.request_timeout
     }
 
+    /// 返回全局共享的 `BandwidthLimiter` 引用。
     pub fn limiter(&self) -> &Arc<BandwidthLimiter> {
         &self.limiter
     }
 
+    /// 读取当前生效的 DoH 配置快照。
     pub fn doh_config(&self) -> DohConfig {
         self.doh.config()
     }
 
-    /// Updates DoH configuration at runtime, clearing cached entries when configuration changes.
+    /// 运行时更新 DoH 配置；若配置发生变化则自动清空旧 DNS 缓存。
     pub fn set_doh_config(&self, config: DohConfig) {
         self.doh.set_config(config);
     }
 
-    /// One-click switch back to the operating system's native DNS resolver, clearing cached DoH entries.
+    /// 一键切回操作系统原生 DNS 解析器，并立即清空 DoH 内存缓存。
     pub async fn switch_to_system_dns(&self) {
         self.doh.switch_to_system_dns().await;
     }
 
-    /// Resolves IPv4 `A` records via the configured JSON DoH endpoint when DoH is enabled.
+    /// 当 DoH 启用时通过 JSON DoH 接口解析指定域名的 IPv4 `A` 记录（命中 `bypass_host` 或未启用时返回空列表）。
     pub async fn resolve_via_doh(
         &self,
         domain: &str,
@@ -313,7 +317,7 @@ impl NetClient {
         self.doh.resolve_ipv4(domain, cancel).await
     }
 
-    /// Performs a cancellable GET request returning raw bytes using the live hot-swappable client.
+    /// 使用当前热生效的 HTTP 客户端执行支持取消与全局限速的 GET 请求并返回原始字节。
     pub async fn get_bytes(&self, url: &str, cancel: &CancellationToken) -> DmcResult<Bytes> {
         let client = self.current_http();
         let req_fut = client.get(url).timeout(self.request_timeout).send();
@@ -346,7 +350,7 @@ impl NetClient {
         Ok(bytes)
     }
 
-    /// Performs a cancellable GET request and deserializes the JSON body.
+    /// 执行支持取消与全局限速的 GET 请求并将响应体反序列化为 JSON 类型 `T`。
     pub async fn get_json<T: DeserializeOwned>(
         &self,
         url: &str,

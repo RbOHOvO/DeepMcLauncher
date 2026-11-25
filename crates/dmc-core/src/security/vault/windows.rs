@@ -1,5 +1,7 @@
-//! Security descriptors are supplied at CREATE_NEW time, before a single secret byte is written.
-//! Permission checks operate on the same handle used for reading.
+//! Windows 免弹窗当前用户 DPAPI 主密钥封装与受保护唯一当前用户 DACL 强校验。
+//!
+//! - 在 `CREATE_NEW` 创建文件瞬间即注入 `O:<SID>D:P(A;;FA;;;<SID>)` 受保护安全描述符（阻断父目录继承，写入第 1 字节前即私密）；
+//! - 每次读取均在同一文件句柄上核验 Owner、Protected DACL 与唯一 ACE；主密钥经 `CryptProtectData`（`CRYPTPROTECT_UI_FORBIDDEN`，不设 `LOCAL_MACHINE`）绑定当前登录用户。
 use std::ffi::{c_void, CStr};
 use std::fs::{self, File};
 use std::io;

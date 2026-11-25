@@ -1,5 +1,8 @@
-//! Internal integration adapters bridging decoupled `dmc-core` subsystems.
-//! 内部桥接适配器：凭据箱单事务批量读写（`VaultAuthCredentialStore`）与阻塞池数据库进程生命周期钩子（`DbRunLifecycleHook`）。
+//! 内部子系统桥接适配器（Internal subsystem adapters）。
+//!
+//! 将解耦的 `auth` 与 `mc` 接口桥接到安全凭据箱与 SQLite 持久化层：
+//! - `VaultAuthCredentialStore`：在单次文件锁与单次 AEAD 加解密事务中批量读写整组账号令牌；
+//! - `DbRunLifecycleHook`：通过 Tokio 阻塞池将游戏进程状态同步落库 `active_runs`。
 
 use std::fmt;
 use std::sync::Arc;
@@ -31,11 +34,10 @@ enum StoredAuthMeta {
     },
 }
 
-/// Bridges `auth::AuthCredentialStore` to `security::CredentialVault` and `security::Redactor`.
+/// 将 `auth::AuthCredentialStore` 桥接到加密凭据箱 `CredentialVault` 与脱敏器 `Redactor`。
 ///
-/// Uses [`CredentialVault::get_many_async`] and [`CredentialVault::update_batch_async`] so an entire
-/// account credential bundle is read, updated, or deleted under a single OS file lock, single AEAD
-/// decryption, and single write-through commit on Tokio's blocking pool (A5, B2, B4).
+/// 通过 [`CredentialVault::get_many_async`] 与 [`CredentialVault::update_batch_async`]，
+/// 在单次 OS 文件锁、单次 AEAD 加解密与单次原子提交内完成整组令牌读写，避免半写与频繁磁盘刷盘。
 pub struct VaultAuthCredentialStore {
     vault: Arc<CredentialVault>,
     redactor: Arc<Redactor>,
@@ -49,6 +51,7 @@ impl fmt::Debug for VaultAuthCredentialStore {
 }
 
 impl VaultAuthCredentialStore {
+    /// 创建绑定指定凭据箱与全局脱敏器的认证凭据存储适配器。
     pub fn new(vault: Arc<CredentialVault>, redactor: Arc<Redactor>) -> Self {
         Self { vault, redactor }
     }
@@ -64,7 +67,7 @@ impl VaultAuthCredentialStore {
         Ok(())
     }
 
-    /// Atomically removes all stored metadata and token entries associated with `key`.
+    /// 在单次原子批次中彻底移除 `key` 关联的全部元数据与令牌条目。
     pub async fn remove(&self, key: &str) -> DmcResult<()> {
         Self::validate_lookup_key(key)?;
         let ops: Vec<VaultOp> = ["meta", "access_token", "refresh_token", "client_token"]
@@ -223,7 +226,7 @@ impl AuthCredentialStore for VaultAuthCredentialStore {
     }
 }
 
-/// Bridges `mc::RunLifecycleHook` to SQLite `active_runs` in `AppDb` via `spawn_blocking` (B2).
+/// 将 `mc::RunLifecycleHook` 桥接到 SQLite `active_runs` 表（经 `spawn_blocking` 避免阻塞异步工作线程）。
 pub struct DbRunLifecycleHook {
     db: Arc<AppDb>,
 }
@@ -235,6 +238,7 @@ impl fmt::Debug for DbRunLifecycleHook {
 }
 
 impl DbRunLifecycleHook {
+    /// 创建绑定指定 `AppDb` 的进程生命周期持久化钩子。
     pub fn new(db: Arc<AppDb>) -> Self {
         Self { db }
     }
@@ -268,8 +272,8 @@ impl RunLifecycleHook for DbRunLifecycleHook {
                 .or_else(|| query_proc_start_time_ns(pid));
             match verified_start_ns {
                 Some(start_ns) => db.mark_run_running(&run_id, pid, start_ns),
-                // A3: Never fabricate a wall-clock timestamp; record `pid` while keeping the row
-                // in unverified `STARTING` state (`proc_start_time_ns = NULL`).
+                // 绝不伪造墙上时钟作为进程启动时间：若 OS 未返回可核验启动时间戳，
+                // 仅回填 `pid` 并保持未核实 `STARTING` 态（`proc_start_time_ns = NULL`），防止重启后 PID 复用误放行。
                 None => db.record_run_starting_pid(&run_id, pid),
             }
         })

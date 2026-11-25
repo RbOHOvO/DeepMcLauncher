@@ -1,5 +1,7 @@
-//! 异步无锁快路径 GCRA 全局带宽限速器（带纪元号 `epoch` 与 `Drop` 自动退还守卫）。
-//! Lock-free fast-path GCRA bandwidth limiter with rate-epoch tracking and RAII drop refund.
+//! 全局下载带宽限速器（异步 GCRA 虚拟调度算法，含纪元号 `epoch` 与 `Drop` 自动退账守卫）。
+//!
+//! 当玩家未限速时走 `AtomicU64 == 0` 无锁零开销快路径；开启限速时多下载协程共享同一个理论到达时间 `tat`
+//! 按序排队放行，既避免所有协程同时睡醒造成瞬时突发超速，又保证取消或切源时不会留下“幽灵欠账”。
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -15,9 +17,8 @@ struct LimiterState {
     epoch: u64,
 }
 
-/// RAII guard that automatically refunds unspent `tat` reservation when a sleeping `acquire`
-/// future is cancelled OR dropped by an outer `tokio::select!` (e.g. hot mirror switch), while
-/// ignoring stale epochs if `set_limit_bytes_per_sec` updated the rate in the meantime.
+/// 预扣带宽配额的 RAII 守卫：当 `acquire` Future 因取消或外层 `tokio::select!`（如热关 BMCLAPI）被提前丢弃时，
+/// 自动把尚未睡完的等待时长退回 `tat`，防止后续协程白等不存在的“幽灵配额”。
 struct ReservationDropGuard<'a> {
     state: &'a Mutex<LimiterState>,
     reserved_epoch: u64,
@@ -37,6 +38,8 @@ impl Drop for ReservationDropGuard<'_> {
             .min(self.increment);
         if unspent > Duration::ZERO {
             if let Ok(mut st) = self.state.lock() {
+                // 仅当限速纪元未变时才退回 `tat`；若中途调过 `set_limit_bytes_per_sec` 重置了 `tat`，
+                // 旧纪元的退账必须忽略，否则会把新纪元的 `tat` 误减到过去造成瞬时超速。
                 if st.epoch == self.reserved_epoch {
                     if let Some(adjusted) = st.tat.checked_sub(unspent) {
                         st.tat = adjusted;
@@ -47,7 +50,7 @@ impl Drop for ReservationDropGuard<'_> {
     }
 }
 
-/// Async GCRA global bandwidth limiter shared across all download workers.
+/// 跨全部下载并发协程共享的全局带宽限速器。
 #[derive(Debug)]
 pub struct BandwidthLimiter {
     rate_bytes_per_sec: AtomicU64,
@@ -61,6 +64,7 @@ impl Default for BandwidthLimiter {
 }
 
 impl BandwidthLimiter {
+    /// 创建全局带宽限速器；传入 `None` 或 `Some(0)` 表示不限速。
     pub fn new(limit_bytes_per_sec: Option<u64>) -> Self {
         let rate = limit_bytes_per_sec.unwrap_or(0);
         Self {
@@ -72,8 +76,7 @@ impl BandwidthLimiter {
         }
     }
 
-    /// Updates or disables (`None` / `Some(0)`) the global download speed limit on the fly,
-    /// advancing `epoch` so cancelled sleepers from the previous rate never corrupt new `tat`.
+    /// 运行时动态修改或关闭（`None` / `Some(0)`）全局下载限速，并递增 `epoch` 隔离旧速率下的在途睡眠协程。
     pub fn set_limit_bytes_per_sec(&self, limit_bytes_per_sec: Option<u64>) {
         let next_rate = limit_bytes_per_sec.unwrap_or(0);
         let prev_rate = self.rate_bytes_per_sec.swap(next_rate, Ordering::Relaxed);
@@ -85,6 +88,7 @@ impl BandwidthLimiter {
         }
     }
 
+    /// 返回当前生效的全局每秒字节限速值；未限速时返回 `None`。
     pub fn limit_bytes_per_sec(&self) -> Option<u64> {
         let rate = self.rate_bytes_per_sec.load(Ordering::Relaxed);
         (rate > 0).then_some(rate)
@@ -94,12 +98,12 @@ impl BandwidthLimiter {
         ((rate as f64) * 0.25).max(16_384.0)
     }
 
-    /// Reserves `bytes` against the global bandwidth schedule, sleeping asynchronously if needed
-    /// while respecting `cancel` and refunding unspent time if dropped early.
+    /// 为即将落盘的 `bytes` 字节申请全局带宽配额；超速时按 GCRA 排队异步等待，支持随时取消或 Drop 退账。
     pub async fn acquire(&self, bytes: usize, cancel: &CancellationToken) -> DmcResult<()> {
         if bytes == 0 {
             return Ok(());
         }
+        // 未开启限速时直接无锁返回，不触碰互斥锁。
         if self.rate_bytes_per_sec.load(Ordering::Relaxed) == 0 {
             return Ok(());
         }
@@ -124,6 +128,7 @@ impl BandwidthLimiter {
             let increment = Duration::from_secs_f64(step / rate_f);
             let burst_tolerance = Duration::from_secs_f64(burst / rate_f);
 
+            // 先在极短临界区内推进共享 `tat` 完成排队预占，随后立刻释锁到锁外 `sleep`，保证多协程严格串行错峰。
             let wait_info = {
                 let mut st = self
                     .state

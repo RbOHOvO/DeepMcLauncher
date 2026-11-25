@@ -1,5 +1,7 @@
-//! Trusted instance/clone launch orchestration, per-clone lock isolation, and verified stop.
-//! 启动与运行时编排：受信实例/副本目录解析、`acquire_for_clone` 独立锁、`pending_op` 拦截与停机重对账兜底。
+//! 受信实例/副本启动编排、分域锁隔离与带重对账的停机等待。
+//!
+//! 守住核心安全边界：正式实例与隔离副本分锁互不干扰，正式实例启动与改写共用同一把单实例锁，
+//! 锁内拦截未完成的 `.dmc/pending_op.json`、校验配置乐观锁指纹，并先落盘 `STARTING` 再拉起进程。
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -26,8 +28,8 @@ use super::{AppCore, PersistentState};
 
 const DEFAULT_STOP_GRACE_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Resolves `(config_snapshot, raw_toml_sha256, trusted_game_dir)` from either `<DataRoot>/instances/<id>`
-/// or an existing verified clone `<DataRoot>/clones/<clone_id>` belonging to `instance_id` (A1, A6).
+/// 从受信任根目录解析目标配置、原始 TOML SHA-256 指纹与受限游戏目录；
+/// 副本启动时会校验 `clone_cfg.id == instance_id`，防止跨实例越权借用副本。
 fn resolve_trusted_target(
     p: &PersistentState,
     instance_id: &str,
@@ -62,9 +64,8 @@ impl AppCore {
         Arc::new(move |line: &str| redactor.redact_for_exit(RedactionExit::GameLog, line))
     }
 
-    /// Launches a custom command bound to a validated instance or registered clone under
-    /// `InstanceLockManager` (`acquire_for_clone` for clones, `acquire_for_write` for formal instances),
-    /// enforcing `require_no_pending_op` (A2) and confining `working_dir` strictly to the resolved target (A1).
+    /// 在单实例/单副本锁保护下为指定实例或已登记副本拉起自定义命令：
+    /// 强制执行 `require_no_pending_op` 拦截半残状态，并将 `working_dir` 严格约束在受信目标目录内。
     pub async fn launch_custom_command_for_instance(
         &self,
         instance_id: &str,
@@ -75,6 +76,7 @@ impl AppCore {
     ) -> DmcResult<LaunchHandle> {
         let p = self.persistent()?;
         validate_id(instance_id)?;
+        // 副本走独立锁以免阻塞玩家玩正式实例；正式实例默认走 `acquire_for_write` 与改写共用同把锁。
         let _guard = match clone_id {
             Some(cid) => self.instance_locks.acquire_for_clone(cid, &p.db).await?,
             None if !force_multi_launch => {
@@ -85,6 +87,7 @@ impl AppCore {
             None => self.instance_locks.acquire(instance_id).await?,
         };
 
+        // 正式实例若存在未清理的 `.dmc/pending_op.json`（上次改写中断），必须拒绝启动防脏读。
         if clone_id.is_none() {
             p.instance_store.require_no_pending_op(instance_id)?;
         }
@@ -117,8 +120,9 @@ impl AppCore {
             .await
     }
 
-    /// Full Minecraft launch pipeline with consistent snapshot CAS, full cancellation checks,
-    /// `authlib-injector.jar` verification, and independent per-clone locking (`acquire_for_clone`).
+    /// 完整 Minecraft 启动流水线：
+    /// 锁外完成耗时认证与 Java 探测，进入实例/副本锁后复核 `pending_op` 与配置 CAS 指纹，
+    /// 确认一致后先持久化 `active_runs.state = 'STARTING'` 再拉起脱管 JVM。
     pub async fn launch_instance(
         &self,
         request: &LaunchRequest,
@@ -228,6 +232,7 @@ impl AppCore {
             return Err(DmcError::cancelled("Launch cancelled before process spawn"));
         }
 
+        // 锁内拦截半残标记，并对 `mutation_rev` 与原始 TOML SHA-256 做乐观锁复核，防止准备期间配置已被改写。
         if clone_id.is_none() {
             p.instance_store
                 .require_no_pending_op(&request.instance_id)?;
@@ -254,13 +259,14 @@ impl AppCore {
             .await
     }
 
+    /// 使用默认宽限期（2 秒）优雅停止运行中的游戏进程，并等待退出状态落库。
     pub async fn stop_run(&self, run_id: &str) -> DmcResult<()> {
         self.stop_run_with_timeout(run_id, DEFAULT_STOP_GRACE_TIMEOUT)
             .await
     }
 
-    /// Gracefully stops a running process, using event broadcasts strictly as wakeups while
-    /// propagating DB errors and reconciling if needed before returning (A8, Fix #5b).
+    /// 在指定宽限期内停止进程并确认 SQLite `active_runs` 已持久化为 `EXITED`：
+    /// 仅把事件总线作为即时唤醒信号，数据库报错如实向上透传，必要时触发 OS 进程重对账。
     pub async fn stop_run_with_timeout(
         &self,
         run_id: &str,

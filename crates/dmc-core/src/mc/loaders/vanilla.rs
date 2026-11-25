@@ -1,5 +1,7 @@
-//! 原版 Minecraft (`VanillaLoader`) 官方版本清单拉取与按平台 `rules` 过滤的启动配置生成。
-//! Official Mojang Vanilla loader reading `version_manifest_v2.json` and `<mc_version>.json`.
+//! 原版 Minecraft（`VanillaLoader`）官方版本清单拉取与按平台 `rules` 过滤的启动配置生成。
+//!
+//! 直接对接 Mojang `version_manifest_v2.json` 与单版本 `<mc_version>.json`，生成标准
+//! `LoaderProfilePatch` 供下载引擎与命令行拼装器消费。
 
 use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
@@ -17,7 +19,7 @@ use crate::types::{
     LoaderInstallRequest, LoaderKind, LoaderLibrary, LoaderProfilePatch, LoaderVersion,
 };
 
-/// Official Mojang Vanilla loader reading `version_manifest_v2.json`.
+/// Mojang 官方原版加载器实现，负责拉取 `version_manifest_v2.json` 并解析版本详情。
 #[derive(Debug, Clone)]
 pub struct VanillaLoader {
     client: reqwest::Client,
@@ -25,6 +27,7 @@ pub struct VanillaLoader {
 }
 
 impl VanillaLoader {
+    /// 使用默认 HTTP 客户端与 Mojang 官方清单地址构造原版加载器。
     pub fn new() -> Self {
         Self {
             client: default_http_client(),
@@ -32,6 +35,7 @@ impl VanillaLoader {
         }
     }
 
+    /// 复用全局 `NetClient`（继承代理、超时与 DoH 配置）构造原版加载器。
     pub fn from_net_client(net_client: &NetClient) -> Self {
         Self {
             client: net_client.http().clone(),
@@ -39,6 +43,7 @@ impl VanillaLoader {
         }
     }
 
+    /// 使用自定义 HTTP 客户端与清单 URL 构造加载器（便于镜像切源或本地 Mock 测试）。
     pub fn with_manifest_url(client: reqwest::Client, manifest_url: impl Into<String>) -> Self {
         Self {
             client,
@@ -46,11 +51,13 @@ impl VanillaLoader {
         }
     }
 
+    /// 拉取并反序列化 Mojang 全量版本目录（`version_manifest_v2.json`）。
     pub async fn fetch_manifest(&self, cancel: &CancellationToken) -> DmcResult<VersionManifestV2> {
         let body = fetch_text_cancellable(&self.client, &self.manifest_url, cancel).await?;
         serde_json::from_str(&body).map_err(DmcError::from)
     }
 
+    /// 拉取指定 Minecraft 版本 ID 对应的详细配置 JSON（`<mc_version>.json`）。
     pub async fn fetch_version_json(
         &self,
         mc_version: &str,
@@ -125,6 +132,7 @@ impl ModLoader for VanillaLoader {
                             size: Some(artifact.size),
                         });
                     } else if downloads.classifiers.is_empty() && lib.natives.is_empty() {
+                        // 跳过纯原生库（仅含 `classifiers`/`natives`），避免为无主 JAR 的原生条目拼出 404 Maven 链接。
                         let rel = maven_coord_to_rel_path(&lib.name)?;
                         let base = lib
                             .url

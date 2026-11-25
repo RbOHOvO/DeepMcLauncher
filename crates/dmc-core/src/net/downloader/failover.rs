@@ -1,5 +1,8 @@
-//! 单文件多源自动故障转移、热关镜像无感切源续传与 0 活跃源暂停调度。
-//! Per-item multi-mirror failover loop, hot-disabled mirror seamless switch, and zero-mirror pause.
+//! 单文件多镜像自动故障转移、热关镜像无感切源续传与全源禁用保进度暂停逻辑。
+//!
+//! 对每个下载条目按「已存在成品哈希秒跳过 -> `.part` 残留完整性自愈 -> 按优先级轮询活跃源尝试续传」推进；
+//! 若中途某公益源报错或被玩家手动关闭，保留磁盘 `.part` 字节并自动切往下一优先源发起 `Range` 续传；
+//! 若所有镜像均被关闭，则返回 `PAUSED_NO_MIRROR` 且不删 `.part`，方便重新开镜像后瞬间接着下。
 
 use std::collections::HashSet;
 use std::sync::atomic::Ordering;

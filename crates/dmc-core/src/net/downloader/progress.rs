@@ -1,5 +1,7 @@
-//! 100ms 节流进度聚合与 `EventBus` 批量推送（`task.progress_batch`，守住 INV-08）。
-//! 100ms throttled progress aggregation and `EventBus` publishing (`task.progress_batch`).
+//! 下载进度无锁原子汇总与 100ms 节流广播器（`task.progress_batch`，落实 `INV-08`）。
+//!
+//! 并发下载成百上千个资源对象时，各协程仅通过 `Relaxed` 原子操作累加字节与文件计数，由独立后台定时器每 100ms
+//! 采样一次瞬时速率并向 `EventBus` 发送单帧汇总快照，避免逐 chunk 推送事件阻塞 IPC 与 UI 主线程。
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -81,7 +83,7 @@ impl SharedBatchMetrics {
     }
 }
 
-/// Spawns a background 100ms ticker that publishes aggregated [`TaskProgressBatch`] frames.
+/// 启动后台 100ms 周期定时器，持续向 `EventBus` 发布汇总后的 `TaskProgressBatch` 进度帧。
 pub(crate) fn spawn_progress_ticker(
     events: Option<EventBus>,
     interval: Duration,
@@ -126,7 +128,7 @@ pub(crate) fn spawn_progress_ticker(
     }))
 }
 
-/// Publishes a single terminal or milestone [`TaskProgressBatch`] frame onto `EventBus`.
+/// 向 `EventBus` 发送单帧终态或关键节点（如 `completed`、`cancelled`、`PAUSED_NO_MIRROR`）的 `TaskProgressBatch`。
 pub(crate) fn publish_progress_frame(
     events: &Option<EventBus>,
     metrics: &SharedBatchMetrics,

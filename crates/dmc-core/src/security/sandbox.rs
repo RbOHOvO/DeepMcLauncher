@@ -1,4 +1,7 @@
-//! Instance-relative path validation for both existing files and new descendants.
+//! 实例沙盒相对路径规范化与防逃逸校验（`resolve_in_sandbox`，守卫 INV-03）。
+//!
+//! 同时支持「已存在目标」与「尚不存在的待写子路径」：逐级对已存在前缀做 `lstat` + `canonicalize`
+//! 拦截软链/目录交接点逃逸、悬空软链、Windows 保留设备名及 `..` 穿越，并对 `saves/` 做大小写不敏感保护。
 
 use std::fs;
 use std::io::ErrorKind;
@@ -51,10 +54,10 @@ fn player_content(relative: &Path) -> bool {
     }
 }
 
-/// Resolve an untrusted relative path against an existing, trusted instance root.
-/// Both separators are recognized on every OS. The answer is a point-in-time path
-/// for planning/classification. Sensitive I/O must operate relative to a verified
-/// directory handle to avoid races with subsequent filesystem changes.
+/// 在受信任实例根目录 `root` 内安全解析不可信相对路径 `relative`（跨平台统一识别 `/` 与 `\`）。
+///
+/// - `PlayerContent` 模式仅放行 `mods/`、`config/`、`kubejs/`、`options.txt`、`.dmc/PROJECT.md` 等玩家白名单区，硬拒 `saves/`；
+/// - 逐段检查已存在祖先并做 `canonicalize`，任何指向 `root` 之外或悬空的软链/重解析点均立即返回 `SANDBOX_VIOLATION`。
 pub fn resolve_in_sandbox(
     root: &Path,
     relative: impl AsRef<Path>,
@@ -68,6 +71,7 @@ pub(super) struct ResolvedTarget {
     pub(super) touches_saves: bool,
 }
 
+// 大小写不敏感匹配 `saves/`，覆盖 macOS APFS 与 Windows NTFS 下的 `Saves` / `SAVES` 别名。
 fn under_saves(path: &Path) -> bool {
     path.iter()
         .next()
@@ -115,7 +119,7 @@ pub(super) fn resolve_target(
         target.push(component);
         match fs::symlink_metadata(&target) {
             Ok(_) => {
-                // A dangling link exists to lstat, but not to canonicalize.
+                // 悬空软链在 lstat (symlink_metadata) 下存在，但 canonicalize 会失败，从而在此被精准拦截。
                 target = target.canonicalize().map_err(|_| violation())?;
                 let physical = target.strip_prefix(&root).map_err(|_| violation())?;
                 touches_saves |= under_saves(physical);
@@ -126,6 +130,7 @@ pub(super) fn resolve_target(
                 }
             }
             Err(err) if err.kind() == ErrorKind::NotFound => {
+                // 首个尚不存在的子节点：父目录已完成真实路径校验，安全拼接剩余已清洗的纯相对段。
                 target.extend(parts);
                 break;
             }

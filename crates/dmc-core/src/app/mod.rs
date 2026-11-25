@@ -1,12 +1,13 @@
-//! Application facade (`AppCore`) assembling all `dmc-core` subsystems without AI dependencies (INV-01).
-//! 应用总装门面（零 AI 依赖）：持有 `AppLock` 单写者锁，统一装配存储、安全、网络下载、认证、Java 与启动模块。
+//! 应用总装门面（`AppCore`，严格零 AI 依赖，守住 INV-01）。
 //!
-//! Submodule layout / 子模块导览:
-//! - `adapters`: internal glue bridging `CredentialVault` -> `AuthCredentialStore` and `AppDb` -> `RunLifecycleHook`.
-//! - `instances`: serialized `config.toml` commit, zero-split-brain hot-reload, and locked instance CRUD.
-//! - `accounts`: offline, Microsoft, and Yggdrasil account registration, canonical `cred_key` sync, and launch auth.
-//! - `java_tools`: metadata-driven Java probing/matching and `authlib-injector.jar` preparation.
-//! - `launch`: trusted target resolution, `acquire_for_clone` / `acquire_for_write` launch, and verified stop.
+//! 持有全局单写者锁 `AppLock`，统一装配存储、凭据加密与脱敏、网络下载、三类认证、Java 匹配及游戏启动。
+//!
+//! 子模块导览：
+//! - `adapters`：内部桥接适配器（`CredentialVault` → `AuthCredentialStore`、`AppDb` → `RunLifecycleHook`）；
+//! - `instances`：串行 `config.toml` 提交流水线、防脑裂热重载与单实例写锁 CRUD；
+//! - `accounts`：离线/微软/外置账号登记、`cred_key` 规范化同步与启动令牌解析；
+//! - `java_tools`：元数据驱动 Java 探测匹配与 `authlib-injector.jar` 校验准备；
+//! - `launch`：受信实例/副本目录解析、副本与正式实例分锁启动及带重对账的停机等待。
 
 mod accounts;
 mod adapters;
@@ -38,13 +39,13 @@ use crate::types::{AppConfig, NetworkSettings};
 
 pub use adapters::{DbRunLifecycleHook, VaultAuthCredentialStore};
 
-/// Ergonomic alias for the core detached game process manager.
+/// 核心脱管游戏进程管理器别名。
 pub type ProcessManager = ProcessLauncher;
 
 pub(super) type LiveAuthNetworkState = Arc<StdRwLock<(NetworkSettings, Option<ProxyCredentials>)>>;
 
 pub(super) struct PersistentState {
-    /// Held for the entire lifetime of persistent `AppCore` clones (A4).
+    /// 在持久化 `AppCore` 全生命周期内持有 `<AppDir>/run/app.lock`，阻止多进程并发写库。
     pub(super) _app_lock: AppLock,
     pub(super) paths: FsPaths,
     pub(super) config_store: ConfigStore,
@@ -59,7 +60,7 @@ pub(super) struct PersistentState {
     pub(super) run_hook: Arc<DbRunLifecycleHook>,
 }
 
-/// Central strongly-typed facade of `dmc-core` (zero AI dependencies, INV-01).
+/// `dmc-core` 强类型核心门面（零 AI 依赖，守住 INV-01），供桌面端、CLI 与 `dmc-ai` 共用。
 #[derive(Clone)]
 pub struct AppCore {
     config: Arc<RwLock<AppConfig>>,
@@ -85,15 +86,14 @@ impl fmt::Debug for AppCore {
 }
 
 impl AppCore {
-    /// Opens a full persistent `AppCore` anchored at `paths`:
-    /// 1. Ensures `<AppDir>` and immediately acquires `<AppDir>/run/app.lock` (`AppLock`, A4);
-    /// 2. Loads & validates `config.toml`;
-    /// 3. Opens WAL `app.db` (reconciling `active_runs`) and `InstanceStore` (initializing `<DataRoot>` once, C1);
-    /// 4. Sweeps any interrupted `.deleting-*` instance tombstones (`recover_pending_deletions`, A11);
-    /// 5. Opens `CredentialVault` and wires hot-swappable proxy-aware `NetClient`, `MultiSourceDownloader`,
-    ///    `MicrosoftAuthProvider`, and `YggdrasilAuthProvider` (A17).
+    /// 在指定双根目录 `paths` 上打开完整持久化 `AppCore`：
+    /// 1. 初始化 `<AppDir>` 并立即抢占 `<AppDir>/run/app.lock`（防止双开写穿）；
+    /// 2. 加载并校验 `config.toml`；
+    /// 3. 打开 WAL `app.db`（启动期对账 `active_runs`）并初始化 `InstanceStore`，清扫上次中断残留的 `.deleting-*` 墓碑目录；
+    /// 4. 解锁 `CredentialVault` 自动注册内存脱敏词典，并装配支持代理热重载的下载器与三类登录提供方。
     pub fn open(paths: FsPaths) -> DmcResult<Self> {
         paths.ensure_app_dirs()?;
+        // 必须在打开 SQLite 与写实例存储前先拿住进程级单写者锁，避免双进程并发损坏状态。
         let app_lock = AppLock::acquire(&paths.app_dir)?;
 
         let config_store = ConfigStore::new(&paths.app_dir);
@@ -102,6 +102,7 @@ impl AppCore {
         let db = Arc::new(AppDb::open(paths.db_path())?);
         let instance_locks = InstanceLockManager;
         let instance_store = InstanceStore::new(paths.clone(), Arc::clone(&db))?;
+        // 补清上次删除实例中途崩溃留下的 `.deleting-*` 目录，避免残留垃圾占位。
         instance_store.recover_pending_deletions()?;
 
         let redactor = Arc::new(Redactor::default());
@@ -123,6 +124,7 @@ impl AppCore {
         let auth_store_dyn: Arc<dyn AuthCredentialStore> =
             Arc::clone(&auth_store) as Arc<dyn AuthCredentialStore>;
 
+        // 通过共享读写状态向登录工厂动态暴露最新代理/网络配置，确保热改配置后 Auth 客户端同步生效。
         let live_auth_network: LiveAuthNetworkState =
             Arc::new(StdRwLock::new((config.network.clone(), proxy_creds)));
         let auth_factory = build_auth_client_factory(Arc::clone(&live_auth_network));
@@ -173,7 +175,7 @@ impl AppCore {
         })
     }
 
-    /// Lightweight non-persistent constructor for basic unit tests and skeleton CLI status checks.
+    /// 轻量级非持久化构造函数（仅用于单元测试与骨架 CLI 状态查询，不占用磁盘锁）。
     pub fn new(config: AppConfig) -> Self {
         let events = EventBus::default();
         let redactor = Arc::new(Redactor::default());
@@ -199,7 +201,7 @@ impl AppCore {
         }
     }
 
-    /// Lightweight default constructor (non-persistent; use [`AppCore::open`] for full storage).
+    /// 使用默认配置构造非持久化 `AppCore`（正式运行请调用 [`AppCore::open`]）。
     pub fn with_defaults() -> Self {
         Self::new(AppConfig::default())
     }
@@ -212,70 +214,84 @@ impl AppCore {
         })
     }
 
-    // ── Core Service Accessors ───────────────────────────────────────────────
+    // ── 核心子服务只读访问器 ───────────────────────────────────────────────────
 
+    /// 获取进程内高频事件广播总线。
     pub fn events(&self) -> &EventBus {
         &self.events
     }
 
+    /// 获取 5 出口全局脱敏网关。
     pub fn redactor(&self) -> &Arc<Redactor> {
         &self.redactor
     }
 
+    /// 获取支持热重建的底层 HTTP / 代理 / DoH 网络客户端。
     pub fn net_client(&self) -> &NetClient {
         &self.net_client
     }
 
+    /// 获取下载镜像注册表（管理官方源与 BMCLAPI 独立取消令牌）。
     pub fn mirrors(&self) -> &Arc<MirrorRegistry> {
         &self.mirrors
     }
 
+    /// 获取多源并发下载器（支持热切源与 100ms 进度聚合）。
     pub fn downloader(&self) -> &MultiSourceDownloader {
         &self.downloader
     }
 
+    /// 获取受管脱管 Minecraft 进程管理器。
     pub fn process_manager(&self) -> &ProcessManager {
         &self.process_manager
     }
 
+    /// 获取单实例/单副本异步锁管理器句柄。
     pub fn instance_locks(&self) -> InstanceLockManager {
         self.instance_locks
     }
 
+    /// 获取双根目录路径句柄（非持久化模式返回错误）。
     pub fn paths(&self) -> DmcResult<&FsPaths> {
         Ok(&self.persistent()?.paths)
     }
 
+    /// 获取 WAL SQLite 数据库句柄（非持久化模式返回错误）。
     pub fn db(&self) -> DmcResult<&Arc<AppDb>> {
         Ok(&self.persistent()?.db)
     }
 
+    /// 获取加密凭据箱 `CredentialVault`（非持久化模式返回错误）。
     pub fn vault(&self) -> DmcResult<&Arc<CredentialVault>> {
         Ok(&self.persistent()?.vault)
     }
 
+    /// 获取三类登录统一调度器 `AuthManager`。
     pub fn auth_manager(&self) -> DmcResult<&Arc<AuthManager>> {
         Ok(&self.persistent()?.auth_manager)
     }
 
+    /// 获取桥接凭据箱的认证凭据存储适配器。
     pub fn auth_store(&self) -> DmcResult<&Arc<VaultAuthCredentialStore>> {
         Ok(&self.persistent()?.auth_store)
     }
 
+    /// 获取微软正版登录提供方。
     pub fn microsoft_auth(&self) -> DmcResult<&Arc<MicrosoftAuthProvider>> {
         Ok(&self.persistent()?.microsoft_auth)
     }
 
+    /// 获取外置登录（Yggdrasil / `authlib-injector`）提供方。
     pub fn yggdrasil_auth(&self) -> DmcResult<&Arc<YggdrasilAuthProvider>> {
         Ok(&self.persistent()?.yggdrasil_auth)
     }
 
-    /// Attempts to acquire `<AppDir>/run/app.lock` directly (note `AppCore::open` already holds it).
+    /// 显式尝试抢占 `<AppDir>/run/app.lock`（注意 `AppCore::open` 启动时已默认持有该锁）。
     pub fn acquire_app_lock(&self) -> DmcResult<AppLock> {
         AppLock::acquire(&self.paths()?.app_dir)
     }
 
-    /// Returns the validated root directory of an instance (`<DataRoot>/instances/<instance_id>`, A1).
+    /// 校验 `instance_id` 合法性后返回正式实例根目录 `<DataRoot>/instances/<instance_id>`。
     pub fn instance_dir(&self, instance_id: &str) -> DmcResult<PathBuf> {
         validate_id(instance_id)?;
         Ok(self.paths()?.instances_dir().join(instance_id))

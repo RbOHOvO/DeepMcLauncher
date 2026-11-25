@@ -1,6 +1,7 @@
-//! Serialized global `config.toml` commit, zero-split-brain transport hot-reload, proxy redaction,
-//! and single-instance-locked CRUD operations on `AppCore`.
-//! 实例与全局配置编排：落盘前预构建全部 HTTP/Auth 客户端，落盘后无失败原子切换与能力广播。
+//! 全局配置提交、传输层热重载与单实例锁保护的 CRUD 编排。
+//!
+//! 严格按两阶段提交 `config.toml`：落盘前先预构建并验证全部 HTTP/DoH/Auth 客户端防脑裂，
+//! 落盘后再执行无失败内存切换与 `app.capabilities` 广播。
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -18,20 +19,20 @@ use crate::types::{AppConfig, InstanceConfig, NetworkSettings, RedactedSecret};
 use super::AppCore;
 
 impl AppCore {
-    // ── Serialized Config, Transport Hot-Reload & Capabilities ───────────────
+    // ── 串行配置提交、网络热重载与能力快照 ────────────────────────────────────
 
+    /// 读取当前内存中的全局配置快照（只读副本）。
     pub async fn config_snapshot(&self) -> AppConfig {
         self.config.read().await.clone()
     }
 
-    /// Atomically validates, persists, applies, and broadcasts `next` in serialized commit order.
+    /// 原子校验、持久化并热应用全新配置 `next`（`save_config` 的语义别名）。
     pub async fn replace_config(&self, next: AppConfig) -> DmcResult<()> {
         self.save_config(next).await
     }
 
-    /// Pre-builds & validates all HTTP/DoH/Auth clients *before* persisting `config.toml`, then
-    /// infallibly hot-swaps `NetClient`, `MultiSourceDownloader` concurrency, `MirrorRegistry`,
-    /// and Auth clients, and broadcasts `TOPIC_APP_CAPABILITIES`.
+    /// 落盘前预构建并验证全部 HTTP/DoH/Auth 客户端，落盘后再无失败热切 `NetClient`、
+    /// 下载并发度、镜像表与认证客户端，并广播 `TOPIC_APP_CAPABILITIES`。
     pub async fn save_config(&self, next: AppConfig) -> DmcResult<()> {
         self.commit_config_mutation(
             move |cfg| {
@@ -43,9 +44,8 @@ impl AppCore {
         .await
     }
 
-    /// Hot-toggles a download mirror (`"bmclapi"` / `"mojang"`):
-    /// atomically persists `config.toml`, cancels in-flight connections on that mirror when disabled,
-    /// and broadcasts `TOPIC_APP_CAPABILITIES` under the serialized config commit lock.
+    /// 热开关指定下载镜像（`"bmclapi"` / `"mojang"`）：
+    /// 持久化 `config.toml`，关闭时立即取消该镜像在途连接切回官方源，并广播能力快照。
     pub async fn set_mirror_enabled(&self, mirror_id: &str, enabled: bool) -> DmcResult<()> {
         if self.mirrors.mirror_cancel_token(mirror_id).is_none() {
             return Err(DmcError::not_found(format!(
@@ -73,14 +73,15 @@ impl AppCore {
         mutate: impl FnOnce(&mut AppConfig) -> DmcResult<()>,
         mirror_override: Option<(&str, bool)>,
     ) -> DmcResult<()> {
+        // 全局配置串行提交锁，防止并发保存导致旧配置覆盖新配置或与磁盘乱序。
         let _commit_guard = self.config_commit_lock.lock().await;
 
         let mut candidate = self.config.read().await.clone();
         mutate(&mut candidate)?;
         candidate.validate()?;
 
-        // Phase 1 (Pre-Persist): Pre-build ALL network & auth clients so 100% of failure modes
-        // happen BEFORE writing `config.toml` to disk (zero post-save split-brain!).
+        // 阶段一（落盘前预构建）：把代理凭据读取、NetClient 与 Auth 客户端构造全部提前到写盘之前，
+        // 确保 100% 可失败分支在触碰 `config.toml` 前拦截，彻底杜绝半写脑裂。
         let (prepared_net, prepared_auth) = if let Some(p) = &self.persistent {
             let proxy_creds =
                 load_proxy_credentials_async(&p.vault, &self.redactor, &candidate.network).await?;
@@ -93,7 +94,7 @@ impl AppCore {
                 .map(|c| (c.username.as_str(), &c.password));
             let ms_builder = auth_client_builder_for_network(&candidate.network, auth_pair)?;
             let ygg_builder = auth_client_builder_for_network(&candidate.network, auth_pair)?;
-            // Pre-flight verify exact auth client construction (`redirect(none)` + `timeout(30s)`).
+            // 预演真实登录客户端参数（禁用自动重定向与 30s 超时），确保落盘后切换绝不失败。
             let _preflight_auth = auth_client_builder_for_network(&candidate.network, auth_pair)?
                 .redirect(reqwest::redirect::Policy::none())
                 .referer(false)
@@ -110,7 +111,7 @@ impl AppCore {
             (prepared_net, None)
         };
 
-        // Phase 2 (Post-Persist): Infallible in-memory commit & capabilities broadcast!
+        // 阶段二（落盘后提交）：磁盘已原子生效，以下全部内存态切换与能力广播均不返回业务错误。
         {
             let mut guard = self.config.write().await;
             *guard = candidate.clone();
@@ -143,6 +144,7 @@ impl AppCore {
         Ok(())
     }
 
+    /// 生成当前功能开关与前端 UI Slot 能力快照（供桌面端初始化与 CLI 状态查询）。
     pub async fn capabilities_snapshot(&self) -> AppCapabilitiesEvent {
         let cfg = self.config.read().await;
         Self::build_capabilities(&cfg)
@@ -167,8 +169,9 @@ impl AppCore {
         AppCapabilitiesEvent { features, ui_slots }
     }
 
-    // ── Instance Operations (Single-Instance Lock + mutation_rev + SHA-256) ──
+    // ── 实例 CRUD（单实例写锁 + `mutation_rev` + SHA-256 指纹保护）──────────────
 
+    /// 创建新正式实例目录并原子写入初始 `instance.toml`。
     pub async fn create_instance(&self, config: &InstanceConfig) -> DmcResult<()> {
         self.persistent()?
             .instance_store
@@ -176,26 +179,31 @@ impl AppCore {
             .await
     }
 
+    /// 扫描 `<DataRoot>/instances/` 返回全部正常可读的实例配置列表。
     pub fn list_instances(&self) -> DmcResult<Vec<InstanceConfig>> {
         self.persistent()?.instance_store.list_instances()
     }
 
+    /// 扫描实例目录并同时返回损坏或待恢复实例的诊断清单（避免单个坏文件拖垮整列表）。
     pub fn list_instances_with_diagnostics(&self) -> DmcResult<InstanceListOutcome> {
         self.persistent()?
             .instance_store
             .list_instances_with_diagnostics()
     }
 
+    /// 读取单个正式实例的 `instance.toml` 真值配置。
     pub fn load_instance(&self, id: &str) -> DmcResult<InstanceConfig> {
         self.persistent()?.instance_store.load_instance(id)
     }
 
+    /// 读取单个正式实例配置及其原始 `instance.toml` 内容的 SHA-256 指纹（用于乐观锁 CAS）。
     pub fn load_instance_with_fingerprint(&self, id: &str) -> DmcResult<(InstanceConfig, String)> {
         self.persistent()?
             .instance_store
             .load_instance_with_fingerprint(id)
     }
 
+    /// 在单实例写锁内原子保存 `instance.toml` 并自动递增 `mutation_rev`。
     pub async fn save_instance(&self, config: &mut InstanceConfig) -> DmcResult<()> {
         self.persistent()?
             .instance_store
@@ -203,6 +211,7 @@ impl AppCore {
             .await
     }
 
+    /// 在单实例写锁内先校验期望的原始 TOML 指纹再原子保存，返回写后新 SHA-256。
     pub async fn save_instance_with_fingerprint(
         &self,
         config: &mut InstanceConfig,
@@ -214,6 +223,7 @@ impl AppCore {
             .await
     }
 
+    /// 根据 `.dmc/pending_op.json` 恢复被中断的 `instance.toml` 写操作（有实际恢复返回 `true`）。
     pub async fn recover_instance_config(&self, id: &str) -> DmcResult<bool> {
         self.persistent()?
             .instance_store
@@ -221,7 +231,7 @@ impl AppCore {
             .await
     }
 
-    /// Destructive deletion primitive; caller MUST enforce desktop L3 human approval beforehand.
+    /// 不可逆删除正式实例目录；调用方**必须**先完成桌面端内真人类 L3 60 秒红框审批（INV-03）。
     pub async fn delete_instance_after_approval(&self, id: &str) -> DmcResult<()> {
         self.persistent()?
             .instance_store

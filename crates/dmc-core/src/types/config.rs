@@ -13,15 +13,17 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 use super::auth::AccountRecord;
 use crate::error::{DmcError, DmcResult};
 
-/// Wrapper for in-memory secret strings that zeroizes on drop and never prints plaintext.
+/// 内存敏感字符串封装：析构时自动覆写清零（`ZeroizeOnDrop`），`Debug` / `Display` 永不打印明文。
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct RedactedSecret(String);
 
 impl RedactedSecret {
+    /// 封装明文敏感字符串（令牌、密码或 API Key）。
     pub fn new(value: impl Into<String>) -> Self {
         Self(value.into())
     }
 
+    /// 显式读取内部明文（仅限加密落盘、请求鉴权或脱敏词典注册等受控边界调用）。
     pub fn expose_secret(&self) -> &str {
         &self.0
     }
@@ -39,14 +41,14 @@ impl fmt::Display for RedactedSecret {
     }
 }
 
-/// Single download mirror entry in `config.toml`.
+/// `config.toml` 中单个下载镜像源的开关与优先级配置项。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct MirrorEntry {
     pub enabled: bool,
     pub priority: i32,
 }
 
-/// Download mirror configuration (Mojang official + BMCLAPI).
+/// 下载镜像源总配置（支持 Mojang 官方源与 BMCLAPI 国内镜像热切换）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct MirrorSettings {
     pub bmclapi: MirrorEntry,
@@ -71,7 +73,7 @@ impl Default for MirrorSettings {
     }
 }
 
-/// Network proxy mode.
+/// 网络代理接入模式（直连 / 跟随系统 / HTTP / SOCKS5）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum ProxyKind {
@@ -82,7 +84,7 @@ pub enum ProxyKind {
     Socks5,
 }
 
-/// Network and download transport settings stored in `config.toml`.
+/// 持久化在 `config.toml` 中的网络传输、DoH、代理与并发限速配置。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct NetworkSettings {
     #[serde(default)]
@@ -95,7 +97,7 @@ pub struct NetworkSettings {
     pub proxy_host: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_port: Option<u16>,
-    /// Reference key in `credentials.enc` for proxy username/password; never store plaintext here.
+    /// 指向 `credentials.enc` 中代理账密的引用键名（严禁在此处存明文密码）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_cred_key: Option<String>,
     #[serde(default = "default_max_concurrency")]
@@ -131,10 +133,12 @@ impl Default for NetworkSettings {
 }
 
 impl NetworkSettings {
+    /// 允许配置的最小全局下载并发度。
     pub const MIN_CONCURRENCY: usize = 1;
+    /// 允许配置的最大全局下载并发度（防止过多连接触发镜像限流或耗尽句柄）。
     pub const MAX_CONCURRENCY: usize = 128;
 
-    /// Validates concurrency bounds (`1..=128`) and rejects plaintext proxy/DoH userinfo credentials.
+    /// 校验并发度边界（`1..=128`），并拒绝 `proxy_host` / `doh_url` 中夹带明文账密。
     pub fn validate(&self) -> DmcResult<()> {
         if !(Self::MIN_CONCURRENCY..=Self::MAX_CONCURRENCY).contains(&self.max_concurrency) {
             return Err(DmcError::invalid_params(format!(
@@ -192,7 +196,7 @@ impl NetworkSettings {
     }
 }
 
-/// Per-model reasoning replay strategy metadata (used by `dmc-ai` in M3).
+/// 按模型/供应商配置的思考链回放策略（供 M3 `dmc-ai` 防止 DeepSeek 思考模式报 HTTP 400）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ReasoningReplayPolicy {
@@ -203,7 +207,7 @@ pub enum ReasoningReplayPolicy {
     Omit,
 }
 
-/// Non-secret AI model profile metadata stored in `config.toml` (API key stored in `credentials.enc`).
+/// 持久化在 `config.toml` 中的 AI 模型非敏感元数据（API Key 仅存于 `credentials.enc`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AiProfileMeta {
     pub id: String,
@@ -229,7 +233,7 @@ const fn default_context_window() -> u32 {
     65_536
 }
 
-/// UI preferences persisted in `config.toml`.
+/// 持久化在 `config.toml` 中的桌面视觉与交互偏好（主题、信号色、颜文字与微动效）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct UiSettings {
     #[serde(default = "default_theme")]
@@ -264,7 +268,7 @@ impl Default for UiSettings {
     }
 }
 
-/// Global application configuration persisted in `<AppDir>/config.toml`.
+/// 全局应用总配置，持久化于 `<AppDir>/config.toml`。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AppConfig {
     #[serde(default = "super::default_schema_version")]
@@ -304,9 +308,10 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    /// 当前支持的最高 `config.toml` 配置结构版本号。
     pub const CURRENT_SCHEMA_VERSION: u32 = 1;
 
-    /// Validates `schema_version`, `network` bounds/proxy invariants, and account credential keys.
+    /// 校验 `schema_version`、网络边界/代理红线与全部账号凭据引用键的合法性。
     pub fn validate(&self) -> DmcResult<()> {
         if self.schema_version == 0 || self.schema_version > Self::CURRENT_SCHEMA_VERSION {
             return Err(DmcError::invalid_params(format!(
@@ -329,7 +334,7 @@ impl AppConfig {
         Ok(())
     }
 
-    /// Canonicalizes whitespace-sensitive reference keys (`cred_key`, `proxy_cred_key`) in place.
+    /// 原地裁剪 `proxy_cred_key` 与各账号 `cred_key` 首尾空白，保证配置与凭据箱键名严格对齐。
     pub fn normalize(&mut self) {
         if let Some(key) = &mut self.network.proxy_cred_key {
             let trimmed = key.trim().to_owned();

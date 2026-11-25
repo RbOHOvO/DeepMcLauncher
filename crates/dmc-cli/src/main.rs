@@ -1,4 +1,7 @@
-//! Lightweight `dmc` CLI (M1 skeleton; full online HTTP + offline `dmc-core` dual mode in M2).
+//! 轻量命令行工具 `dmc`（M1 骨架；M2 补全本机 HTTP API 在线转发 + 离线直调 `dmc-core` 双模式）。
+//!
+//! 面向外部 AI 助手与自动化脚本：`stdout` 严格只输出单行标准 JSON 信封，
+//! 并按错误码返回 `0`（成功）/ `1`（业务失败）/ `2`（参数错）/ `3`（需 L2 确认）/ `4`（L3 需桌面确认或被拒）。
 
 use std::process::ExitCode;
 
@@ -74,6 +77,7 @@ async fn main() -> ExitCode {
         },
     };
 
+    // 统一以单行 JSON 信封输出到 stdout，并将业务错误精确映射为 0..=4 退出码供外部脚本判别。
     match outcome {
         Ok(result) => {
             let resp = CallResponse::success(result);

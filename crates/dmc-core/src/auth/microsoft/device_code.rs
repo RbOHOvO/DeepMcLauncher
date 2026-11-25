@@ -1,4 +1,7 @@
-//! Requests a Microsoft device code and polls for authorization until its deadline.
+//! 微软 OAuth 2.0 设备码登录（RFC 8628）：适合无图形浏览器环境或手机扫码辅助授权。
+//!
+//! 先向微软申请一次性短验证码 `user_code` 与验证网址 `verification_uri` 供界面展示；随后在后台按服务端下发的
+//! `interval` 礼貌轮询授权结果（遇 `slow_down` 自动累加 +5s、遇超时自动指数退避），直至授权完成、取消或设备码到期。
 
 use std::time::Duration;
 
@@ -15,6 +18,7 @@ use crate::types::RedactedSecret;
 
 const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
 
+/// 正在等待玩家在任意设备浏览器输入 `user_code` 完成授权的设备码会话。
 pub struct MicrosoftDeviceLogin {
     provider: MicrosoftAuthProvider,
     device_code: RedactedSecret,
@@ -22,15 +26,21 @@ pub struct MicrosoftDeviceLogin {
     display: MicrosoftDeviceCode,
 }
 
+/// 面向前端展示给玩家的微软设备码信息（不含敏感 `device_code` 交换凭据）。
 #[derive(Debug, Clone)]
 pub struct MicrosoftDeviceCode {
+    /// 玩家需要在验证页面输入的一次性短验证码（如 `ABCD-EFGH`）。
     pub user_code: String,
+    /// 微软官方验证页面 URL（已强校验为 HTTPS 或本机回环）。
     pub verification_uri: Url,
+    /// 设备码总有效秒数。
     pub expires_in: u64,
+    /// 服务端建议的轮询间隔秒数（最低兜底 5 秒）。
     pub interval: u64,
 }
 
 impl MicrosoftAuthProvider {
+    /// 向微软发起设备码申请，返回可展示的短验证码与待轮询的 `MicrosoftDeviceLogin` 会话。
     pub async fn begin_device_login(
         &self,
         cancel: CancellationToken,
@@ -77,11 +87,12 @@ impl MicrosoftAuthProvider {
 }
 
 impl MicrosoftDeviceLogin {
+    /// 获取需展示给玩家填写的 `user_code` 与验证网址。
     pub fn code(&self) -> &MicrosoftDeviceCode {
         &self.display
     }
 
-    /// Poll asynchronously after displaying the device code. The session is consumed.
+    /// 异步轮询等待玩家完成设备码授权，成功后自动走完 Xbox -> XSTS -> Minecraft 正版档案校验并消费会话。
     pub async fn complete(self, cancel: CancellationToken) -> DmcResult<MicrosoftLoginOutcome> {
         let oauth = cancellable(&cancel, async {
             timeout_at(self.deadline, self.poll())

@@ -1,5 +1,7 @@
-//! Opens metadata directories relative to verified parents and publishes changes atomically.
-//! 受控元数据目录：绑定父目录描述符（Unix `openat` + `O_NOFOLLOW`）与 Windows 写穿原子替换。
+//! 防重放与防软链替换的受控元数据目录操作（`MetadataDir`）。
+//!
+//! - Unix 基于父目录文件描述符执行相对路径 `openat` + `O_NOFOLLOW` + 目录 `fsync`；
+//! - Windows 保持祖先目录句柄链开启防重命名，并通过 `MoveFileExW(..., MOVEFILE_WRITE_THROUGH)` 保障写穿持久化。
 
 #[cfg(unix)]
 mod relative_io;
