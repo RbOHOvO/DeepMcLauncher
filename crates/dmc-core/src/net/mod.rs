@@ -5,7 +5,7 @@
 //! - [`client`]: 统一 `reqwest` HTTP 客户端与超时封装 / Unified HTTP client.
 //! - [`proxy`]: 代理配置、礼貌 `User-Agent` 与含 `@` 代理口令脱敏 / Proxy & URL redaction.
 //! - [`doh`]: 可选 JSON DoH 解析缓存与一键切回系统 DNS / Optional JSON DoH resolver.
-//! - [`limiter`]: 异步无锁快路径 Token Bucket 全局带宽限速器 / Global bandwidth limiter.
+//! - [`limiter`]: 异步无锁快路径 GCRA 全局带宽限速器 / Lock-free GCRA global bandwidth limiter.
 //! - [`mirrors`]: 官方源 + BMCLAPI 路由重写与独立令牌注册表 / Mirror strategies & registry.
 //! - [`downloader`]: 多源并发下载、`.part` 206 续传、哈希强校验与 100ms 进度聚合 / Downloader.
 

@@ -100,8 +100,8 @@ impl InstanceLockManager {
     }
 }
 
-/// IDs are single portable path components. Names for display live in InstanceConfig::name.
-pub(super) fn validate_id(id: &str) -> DmcResult<()> {
+/// IDs are single portable path components. Names for display live in `InstanceConfig::name`.
+pub fn validate_id(id: &str) -> DmcResult<()> {
     let stem = id.split('.').next().unwrap_or_default();
     let is_device = matches!(
         stem.to_ascii_uppercase().as_str(),

@@ -663,6 +663,150 @@ async fn progress_events_are_throttled_at_100ms_intervals_without_chunk_flooding
     srv.abort();
 }
 
+#[tokio::test]
+async fn bogus_206_content_range_never_corrupts_part_and_fails_over_to_official() {
+    let full_data: Arc<Vec<u8>> = Arc::new((0_u32..4_000).flat_map(|n| n.to_le_bytes()).collect());
+    let resume_at = 4_000_usize;
+    let bmcl_data = Arc::clone(&full_data);
+
+    // Buggy mirror returns HTTP 206 starting at byte 0 instead of requested `resume_at`.
+    let bmcl_router = Router::new().route(
+        "/range_bug.bin",
+        get(move || {
+            let data = Arc::clone(&bmcl_data);
+            async move {
+                (
+                    AxumStatus::PARTIAL_CONTENT,
+                    [
+                        (
+                            header::CONTENT_RANGE,
+                            format!("bytes 0-{}/{}", data.len() - 1, data.len()),
+                        ),
+                        (header::CONTENT_LENGTH, data.len().to_string()),
+                    ],
+                    Bytes::copy_from_slice(&data),
+                )
+                    .into_response()
+            }
+        }),
+    );
+
+    let off_data = Arc::clone(&full_data);
+    let official_router = Router::new().route(
+        "/range_bug.bin",
+        get(move |headers: HeaderMap| {
+            let data = Arc::clone(&off_data);
+            async move { serve_range_bytes(&data, &headers) }
+        }),
+    );
+
+    let (bmcl_addr, bmcl_srv) = spawn_router(bmcl_router).await;
+    let (off_addr, off_srv) = spawn_router(official_router).await;
+    let off_base = format!("http://{off_addr}");
+    let bmcl_base = format!("http://{bmcl_addr}");
+
+    let registry = Arc::new(MirrorRegistry::empty());
+    registry.register(
+        Arc::new(
+            BmclapiMirror::new(100, 4)
+                .with_base_url(&bmcl_base)
+                .with_custom_rewrite(&off_base, &bmcl_base),
+        ),
+        true,
+    );
+    registry.register(Arc::new(MojangOfficialMirror::new(10, 4)), true);
+
+    let downloader = MultiSourceDownloader::with_defaults(NetClient::default(), registry, None);
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dest = tmp.path().join("range_bug.bin");
+    let part = part_path_for(&dest);
+    fs::write(&part, &full_data[..resume_at])
+        .await
+        .expect("seed .part");
+
+    let item = DownloadItem {
+        url: format!("{off_base}/range_bug.bin"),
+        asset_kind: AssetKind::ClientJar,
+        dest_path: dest.clone(),
+        hash: Some(HashSpec::Sha256(sha256_hex(&full_data))),
+        expected_size: Some(full_data.len() as u64),
+        allow_mirrors: true,
+    };
+
+    let report = downloader
+        .download_one("task_206_guard", item, CancellationToken::new())
+        .await
+        .expect("fails over cleanly to official without corrupting .part");
+    assert_eq!(report.completed_files, 1);
+    assert_eq!(report.fallback_to_official_count, 1);
+    assert_eq!(fs::read(&dest).await.unwrap(), *full_data);
+
+    bmcl_srv.abort();
+    off_srv.abort();
+}
+
+#[tokio::test]
+async fn allow_mirrors_false_never_uses_bmclapi_even_when_official_fails() {
+    let bmcl_hits = Arc::new(AtomicUsize::new(0));
+    let bmcl_hits_srv = Arc::clone(&bmcl_hits);
+
+    let bmcl_router = Router::new().route(
+        "/direct.jar",
+        get(move || {
+            let hits = Arc::clone(&bmcl_hits_srv);
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                (AxumStatus::OK, Bytes::from_static(b"wrong-mirror-payload")).into_response()
+            }
+        }),
+    );
+    let official_router = Router::new().route(
+        "/direct.jar",
+        get(|| async { AxumStatus::SERVICE_UNAVAILABLE.into_response() }),
+    );
+
+    let (bmcl_addr, bmcl_srv) = spawn_router(bmcl_router).await;
+    let (off_addr, off_srv) = spawn_router(official_router).await;
+    let off_base = format!("http://{off_addr}");
+    let bmcl_base = format!("http://{bmcl_addr}");
+
+    let registry = Arc::new(MirrorRegistry::empty());
+    registry.register(
+        Arc::new(
+            BmclapiMirror::new(100, 4)
+                .with_base_url(&bmcl_base)
+                .with_custom_rewrite(&off_base, &bmcl_base),
+        ),
+        true,
+    );
+    registry.register(Arc::new(MojangOfficialMirror::new(10, 4)), true);
+
+    let downloader = MultiSourceDownloader::with_defaults(NetClient::default(), registry, None);
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let item = DownloadItem {
+        url: format!("{off_base}/direct.jar"),
+        asset_kind: AssetKind::Mod,
+        dest_path: tmp.path().join("direct.jar"),
+        hash: None,
+        expected_size: None,
+        allow_mirrors: false,
+    };
+
+    let err = downloader
+        .download_one("task_no_mirror_borrow", item, CancellationToken::new())
+        .await
+        .expect_err("must fail when official returns 503 with allow_mirrors = false");
+    assert_eq!(err.code, ErrorCode::NetworkError);
+    assert_eq!(
+        bmcl_hits.load(Ordering::SeqCst),
+        0,
+        "allow_mirrors=false must never touch non-official mirror"
+    );
+
+    bmcl_srv.abort();
+    off_srv.abort();
+}
+
 async fn wait_for_part_bytes(part_path: &Path, min_bytes: u64) {
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {

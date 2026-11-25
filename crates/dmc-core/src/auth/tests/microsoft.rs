@@ -1,3 +1,5 @@
+//! Microsoft OAuth PKCE browser callback, device-code polling, per-account locking and XSTS tests.
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -270,28 +272,54 @@ async fn browser_authorization_code_uses_pkce_and_runs_the_full_chain() {
 }
 
 #[tokio::test]
-async fn browser_rejects_missing_wrong_or_duplicate_state_before_exchange() {
+async fn browser_rejects_missing_wrong_or_duplicate_state_and_keeps_listening() {
     let state = Arc::new(MockState::default());
     let (http, provider, _) = mock_provider(state.clone()).await;
-    for case in 0..3 {
-        let browser = provider.begin_browser_login().await.unwrap();
-        let parameters = browser_parameters(&browser, &http);
-        let mut query = vec![("code", AUTH_CODE)];
-        match case {
-            1 => query.push(("state", "mismatched")),
-            2 => query.extend([("state", parameters.state.as_str()); 2]),
-            _ => {}
-        }
-        let (outcome, response) = tokio::join!(
-            browser.complete(CancellationToken::new()),
-            browser_callback(parameters.redirect, &query),
-        );
-        assert_eq!(response, StatusCode::BAD_REQUEST);
-        let error = outcome.unwrap_err();
-        assert_eq!(error.code, ErrorCode::AuthFailed);
-        assert!(error.message.contains("state 校验失败"));
+
+    // 1. Stray `/` hits with missing, wrong, or duplicate `state` reply 400 and do NOT kill the session (A22),
+    //    so a subsequent valid state-matched callback still completes login cleanly!
+    let browser = provider.begin_browser_login().await.unwrap();
+    let parameters = browser_parameters(&browser, &http);
+    *state.browser.lock().unwrap() = Some(parameters.clone());
+    let authorize_url = browser.authorization_url().clone();
+
+    let complete_task = tokio::spawn(browser.complete(CancellationToken::new()));
+
+    for bad_query in [
+        vec![("code", AUTH_CODE)],
+        vec![("code", AUTH_CODE), ("state", "mismatched")],
+        vec![
+            ("code", AUTH_CODE),
+            ("state", parameters.state.as_str()),
+            ("state", parameters.state.as_str()),
+        ],
+    ] {
+        let status = browser_callback(parameters.redirect.clone(), &bad_query).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
-    assert!(state.grants.lock().unwrap().is_empty());
+    assert!(
+        state.grants.lock().unwrap().is_empty(),
+        "unmatched state must never trigger OAuth exchange"
+    );
+
+    let ok_status = browser_callback(authorize_url, &[]).await;
+    assert_eq!(ok_status, StatusCode::OK);
+    let outcome = complete_task.await.unwrap().unwrap();
+    assert_eq!(outcome.tokens.access_token, MC_TOKEN);
+
+    // 2. A state-matched explicit denial (`error=access_denied`) ends the session immediately with AuthFailed.
+    let denied_session = provider.begin_browser_login().await.unwrap();
+    let denied_params = browser_parameters(&denied_session, &http);
+    let denied_query = [
+        ("state", denied_params.state.as_str()),
+        ("error", "access_denied"),
+    ];
+    let (denied_outcome, denied_status) = tokio::join!(
+        denied_session.complete(CancellationToken::new()),
+        browser_callback(denied_params.redirect, &denied_query),
+    );
+    assert_eq!(denied_status, StatusCode::BAD_REQUEST);
+    assert_eq!(denied_outcome.unwrap_err().code, ErrorCode::AuthFailed);
 }
 
 #[tokio::test]
@@ -447,4 +475,109 @@ async fn microsoft_explains_missing_java_ownership_or_profile() {
         .unwrap_err();
     assert_eq!(error.code, ErrorCode::AuthFailed);
     assert!(error.message.contains("未购买 Minecraft Java 版"));
+}
+
+#[tokio::test]
+async fn padded_cred_key_resolves_canonical_store_entry_and_distinct_accounts_do_not_block() {
+    let slow_entered = Arc::new(tokio::sync::Notify::new());
+    let release_slow = Arc::new(tokio::sync::Notify::new());
+    let slow_entered_route = Arc::clone(&slow_entered);
+    let release_slow_route = Arc::clone(&release_slow);
+
+    let router = Router::new().route(
+        "/oauth/token",
+        post(move || {
+            let slow_entered = Arc::clone(&slow_entered_route);
+            let release_slow = Arc::clone(&release_slow_route);
+            async move {
+                slow_entered.notify_one();
+                release_slow.notified().await;
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "invalid_grant" })),
+                )
+            }
+        }),
+    );
+    let http = MockHttp::start(router).await;
+    let endpoints = MicrosoftEndpoints {
+        authorize: http.url("oauth/authorize"),
+        device_code: http.url("oauth/devicecode"),
+        token: http.url("oauth/token"),
+        xbox_live: http.url("user/authenticate"),
+        xsts: http.url("xsts/authorize"),
+        minecraft_login: http.url("authentication/login_with_xbox"),
+        minecraft_profile: http.url("minecraft/profile"),
+    };
+    let store = Arc::new(MockCredentials::default());
+    let provider = MicrosoftAuthProvider::with_client_factory(
+        Some(CLIENT_ID),
+        endpoints,
+        Arc::new(|| Ok(reqwest::Client::builder().no_proxy())),
+        store.clone(),
+    )
+    .unwrap();
+    provider.reload_http_client().unwrap();
+
+    // Account 1 is expired and will stall on `/oauth/token`.
+    let acc_slow = stored_account();
+    store
+        .save(
+            acc_slow.cred_key.as_deref().unwrap(),
+            &AuthCredentials::Microsoft {
+                profile_id: Uuid::parse_str(PROFILE_UUID).unwrap(),
+                username: "SlowUser".into(),
+                access_token: RedactedSecret::new("expired"),
+                refresh_token: RedactedSecret::new("refresh_slow"),
+                expires_at: Utc::now().timestamp() - 120,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Account 2 has a valid cached token AND a whitespace-padded `cred_key` in AccountRecord (A18, B3).
+    let uuid_fast = Uuid::new_v4();
+    let mut acc_fast = stored_account();
+    acc_fast.id = "ms-fast-id".into();
+    acc_fast.uuid = uuid_fast.simple().to_string();
+    acc_fast.cred_key = Some("  test:ms-fast  ".into());
+    store
+        .save(
+            "test:ms-fast",
+            &AuthCredentials::Microsoft {
+                profile_id: uuid_fast,
+                username: "FastUser".into(),
+                access_token: RedactedSecret::new("cached-fast-token"),
+                refresh_token: RedactedSecret::new("refresh_fast"),
+                expires_at: Utc::now().timestamp() + 3600,
+            },
+        )
+        .await
+        .unwrap();
+
+    let slow_provider = provider.clone();
+    let slow_handle = tokio::spawn(async move {
+        slow_provider
+            .refresh_or_prepare_launch(&acc_slow, CancellationToken::new())
+            .await
+    });
+
+    slow_entered.notified().await;
+
+    // Account 2 MUST complete immediately without waiting on Account 1's per-account lock!
+    let fast_tokens = tokio::time::timeout(
+        Duration::from_secs(2),
+        provider.refresh_or_prepare_launch(&acc_fast, CancellationToken::new()),
+    )
+    .await
+    .expect("second Microsoft account must not be blocked by first account's refresh lock")
+    .unwrap();
+    assert_eq!(fast_tokens.access_token, "cached-fast-token");
+    assert_eq!(fast_tokens.username, "FastUser");
+
+    release_slow.notify_one();
+    assert_eq!(
+        slow_handle.await.unwrap().unwrap_err().code,
+        ErrorCode::AuthFailed
+    );
 }

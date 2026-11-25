@@ -20,7 +20,7 @@ impl MicrosoftAuthProvider {
         form: &[(&str, &str)],
     ) -> Result<OAuthToken, OAuthError> {
         let response = self
-            .client
+            .http_client()
             .post(self.endpoints.token.clone())
             .form(form)
             .send()
@@ -38,13 +38,7 @@ impl MicrosoftAuthProvider {
         if !response.status().is_success() {
             return Err(oauth_error(response, OAUTH_STAGE).await);
         }
-        response.json().await.map_err(|error| {
-            if error.is_timeout() {
-                OAuthError::Timeout
-            } else {
-                OAuthError::Other(DmcError::auth_failed("微软授权换票返回的数据格式有误。"))
-            }
-        })
+        json(response, OAUTH_STAGE).await.map_err(OAuthError::Other)
     }
 
     pub(super) async fn minecraft_login(
@@ -67,7 +61,7 @@ impl MicrosoftAuthProvider {
         let ticket = self.xbox_ticket(&oauth.access_token).await?;
         let started_at = Utc::now().timestamp();
         let response = send(
-            self.client
+            self.http_client()
                 .post(self.endpoints.minecraft_login.clone())
                 .json(&json!({ "identityToken": ticket.expose_secret() })),
             "Minecraft 登录",
@@ -96,7 +90,11 @@ impl MicrosoftAuthProvider {
                     "微软账号返回了不同的 Minecraft 角色，请重新登录。",
                 ));
             }
-            account.clone()
+            let mut cloned = account.clone();
+            if let Some(key) = &mut cloned.cred_key {
+                *key = key.trim().to_owned();
+            }
+            cloned
         } else {
             let id = Uuid::new_v4().to_string();
             AccountRecord {
@@ -125,9 +123,9 @@ impl MicrosoftAuthProvider {
     }
 
     async fn xbox_ticket(&self, oauth_token: &str) -> DmcResult<RedactedSecret> {
+        let http = self.http_client();
         let response = send(
-            self.client
-                .post(self.endpoints.xbox_live.clone())
+            http.post(self.endpoints.xbox_live.clone())
                 .header("x-xbl-contract-version", "1")
                 .json(&json!({
                     "Properties": {
@@ -150,8 +148,7 @@ impl MicrosoftAuthProvider {
         }
 
         let response = send(
-            self.client
-                .post(self.endpoints.xsts.clone())
+            http.post(self.endpoints.xsts.clone())
                 .header("x-xbl-contract-version", "1")
                 .json(&json!({
                     "Properties": { "SandboxId": "RETAIL", "UserTokens": [xbl.token] },
@@ -180,7 +177,7 @@ impl MicrosoftAuthProvider {
 
     async fn minecraft_profile(&self, token: &str) -> DmcResult<MinecraftProfile> {
         let response = send(
-            self.client
+            self.http_client()
                 .get(self.endpoints.minecraft_profile.clone())
                 .bearer_auth(token),
             "Minecraft Java 版角色查询",

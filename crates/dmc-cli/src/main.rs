@@ -40,10 +40,10 @@ enum Commands {
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
-    let core = AppCore::with_defaults();
 
     let outcome = match cli.command {
         Commands::Status => {
+            let core = AppCore::with_defaults();
             let caps = core.capabilities_snapshot().await;
             let payload = serde_json::json!({
                 "version": env!("CARGO_PKG_VERSION"),

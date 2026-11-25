@@ -8,6 +8,8 @@ use std::fmt;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::error::{DmcError, DmcResult};
+
 /// Supported Minecraft mod loaders (M1: Vanilla/Fabric/NeoForge; M2: Forge/Quilt).
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
@@ -144,6 +146,13 @@ pub struct HooksSpec {
     pub post_exit: String,
 }
 
+impl HooksSpec {
+    /// Returns `true` when neither `pre_launch` nor `post_exit` contains any non-whitespace script.
+    pub fn is_empty(&self) -> bool {
+        self.pre_launch.trim().is_empty() && self.post_exit.trim().is_empty()
+    }
+}
+
 /// Playtime and last-played statistics section of `instance.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct InstanceStats {
@@ -181,6 +190,8 @@ pub struct InstanceConfig {
 }
 
 impl InstanceConfig {
+    pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+
     pub fn new(
         id: impl Into<String>,
         name: impl Into<String>,
@@ -202,5 +213,17 @@ impl InstanceConfig {
             hooks: HooksSpec::default(),
             stats: InstanceStats::default(),
         }
+    }
+
+    /// Validates `schema_version` bounds before reading or persisting `instance.toml`.
+    pub fn validate(&self) -> DmcResult<()> {
+        if self.schema_version == 0 || self.schema_version > Self::CURRENT_SCHEMA_VERSION {
+            return Err(DmcError::invalid_params(format!(
+                "Unsupported instance.toml schema_version {} (supported: 1..={})",
+                self.schema_version,
+                Self::CURRENT_SCHEMA_VERSION,
+            )));
+        }
+        Ok(())
     }
 }

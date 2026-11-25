@@ -1,5 +1,5 @@
-//! 统一 HTTP 传输客户端（`NetClient`），集成代理、可选 DoH 与全局带宽限速器。
-//! Unified `reqwest` HTTP transport client integrating proxy, optional DoH, and rate limiting.
+//! 统一 HTTP 传输客户端（`NetClient`），集成代理、可选 DoH `dns_resolver` 与全局带宽限速器。
+//! Unified `reqwest` HTTP transport client integrating proxy, DoH DNS resolver, and rate limiting.
 
 use std::fmt;
 use std::net::Ipv4Addr;
@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use reqwest::{Client, Proxy};
+use reqwest::{Client, ClientBuilder, Proxy};
 use serde::de::DeserializeOwned;
 use tokio_util::sync::CancellationToken;
 
@@ -74,36 +74,49 @@ impl NetClient {
         request_timeout: Duration,
     ) -> DmcResult<Self> {
         let user_agent = normalize_polite_user_agent(&settings.user_agent);
-        let mut builder = Client::builder()
-            .user_agent(&user_agent)
-            .connect_timeout(connect_timeout);
-
-        match settings.proxy_kind {
-            ProxyKind::Direct => {
-                builder = builder.no_proxy();
+        let apply_proxy = |mut b: ClientBuilder| -> DmcResult<ClientBuilder> {
+            match settings.proxy_kind {
+                ProxyKind::Direct => Ok(b.no_proxy()),
+                ProxyKind::System => Ok(b),
+                ProxyKind::Http | ProxyKind::Socks5 => {
+                    let proxy = build_reqwest_proxy(
+                        settings.proxy_kind,
+                        settings.proxy_host.as_deref(),
+                        settings.proxy_port,
+                        proxy_creds,
+                    )?;
+                    b = b.proxy(proxy);
+                    Ok(b)
+                }
             }
-            ProxyKind::System => {}
-            ProxyKind::Http | ProxyKind::Socks5 => {
-                let proxy = build_reqwest_proxy(
-                    settings.proxy_kind,
-                    settings.proxy_host.as_deref(),
-                    settings.proxy_port,
-                    proxy_creds,
-                )?;
-                builder = builder.proxy(proxy);
-            }
-        }
+        };
 
-        let http = builder
-            .build()
-            .map_err(|err| sanitize_reqwest_error("Failed to initialize HTTP client", &err))?;
+        // Bootstrap client resolves the DoH server itself via native OS DNS (preventing recursion).
+        let bootstrap_http = apply_proxy(
+            Client::builder()
+                .user_agent(&user_agent)
+                .connect_timeout(connect_timeout),
+        )?
+        .build()
+        .map_err(|err| sanitize_reqwest_error("Failed to initialize DoH bootstrap client", &err))?;
+
+        let doh = DohResolverState::new(DohConfig::from_network_settings(settings), bootstrap_http);
+
+        let http = apply_proxy(
+            Client::builder()
+                .user_agent(&user_agent)
+                .connect_timeout(connect_timeout)
+                .dns_resolver(Arc::new(doh.clone())),
+        )?
+        .build()
+        .map_err(|err| sanitize_reqwest_error("Failed to initialize HTTP client", &err))?;
 
         Ok(Self {
             http,
             user_agent,
             connect_timeout,
             request_timeout,
-            doh: DohResolverState::new(DohConfig::from_network_settings(settings)),
+            doh,
             limiter: Arc::new(BandwidthLimiter::new(settings.speed_limit_bytes_per_sec)),
         })
     }
@@ -130,16 +143,27 @@ impl NetClient {
             )));
         }
 
-        let proxy = Proxy::all(proxy_url).map_err(|_| {
-            let masked = redact_url_userinfo(proxy_url);
-            DmcError::invalid_params(format!("Failed to configure proxy URL: {masked}"))
-        })?;
+        let make_proxy = || {
+            Proxy::all(proxy_url).map_err(|_| {
+                let masked = redact_url_userinfo(proxy_url);
+                DmcError::invalid_params(format!("Failed to configure proxy URL: {masked}"))
+            })
+        };
 
         let ua = normalize_polite_user_agent(user_agent.unwrap_or(""));
+        let bootstrap_http = Client::builder()
+            .user_agent(&ua)
+            .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
+            .proxy(make_proxy()?)
+            .build()
+            .map_err(|err| sanitize_reqwest_error("Failed to build proxied HTTP client", &err))?;
+
+        let doh = DohResolverState::new(DohConfig::default(), bootstrap_http);
         let http = Client::builder()
             .user_agent(&ua)
             .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
-            .proxy(proxy)
+            .proxy(make_proxy()?)
+            .dns_resolver(Arc::new(doh.clone()))
             .build()
             .map_err(|err| sanitize_reqwest_error("Failed to build proxied HTTP client", &err))?;
 
@@ -148,7 +172,7 @@ impl NetClient {
             user_agent: ua,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
-            doh: DohResolverState::default(),
+            doh,
             limiter: Arc::new(BandwidthLimiter::default()),
         })
     }
@@ -173,7 +197,7 @@ impl NetClient {
         self.doh.config()
     }
 
-    /// Updates DoH configuration at runtime.
+    /// Updates DoH configuration at runtime, clearing cached entries when configuration changes.
     pub fn set_doh_config(&self, config: DohConfig) {
         self.doh.set_config(config);
     }
@@ -189,7 +213,7 @@ impl NetClient {
         domain: &str,
         cancel: &CancellationToken,
     ) -> DmcResult<Vec<Ipv4Addr>> {
-        self.doh.resolve_ipv4(&self.http, domain, cancel).await
+        self.doh.resolve_ipv4(domain, cancel).await
     }
 
     /// Performs a cancellable GET request returning raw bytes (applying rate limiting).

@@ -1,18 +1,19 @@
 //! Microsoft OAuth, Xbox Live, and Minecraft profile authentication.
+//! 微软双模式（PKCE 浏览器回调 + 设备码）与令牌链鉴权：按 `cred_key` 分桶并发锁并支持代理客户端热替换。
 
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use chrono::Utc;
 use reqwest::{Client, ClientBuilder};
-use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 use uuid::Uuid;
 
 use super::{
-    account_uuid, auth_client, cancellable, credential_key, secure_endpoint, AuthCredentialStore,
-    AuthCredentials,
+    account_uuid, auth_client, cancellable, credential_key, load_credentials_compat,
+    secure_endpoint, AuthClientBuilderFactory, AuthCredentialStore, AuthCredentials,
+    KeyedRefreshLocks,
 };
 use crate::error::{DmcError, DmcResult};
 use crate::traits::AuthProvider;
@@ -89,11 +90,12 @@ impl MicrosoftLoginOutcome {
 
 #[derive(Clone)]
 pub struct MicrosoftAuthProvider {
-    client: Client,
+    client: Arc<RwLock<Client>>,
+    client_factory: Option<AuthClientBuilderFactory>,
     client_id: Option<String>,
     endpoints: Arc<MicrosoftEndpoints>,
     credentials: Arc<dyn AuthCredentialStore>,
-    refresh_lock: Arc<Mutex<()>>,
+    refresh_locks: KeyedRefreshLocks,
 }
 
 impl MicrosoftAuthProvider {
@@ -103,6 +105,27 @@ impl MicrosoftAuthProvider {
         client_id: Option<&str>,
         endpoints: MicrosoftEndpoints,
         http: ClientBuilder,
+        credentials: Arc<dyn AuthCredentialStore>,
+    ) -> DmcResult<Self> {
+        Self::build_internal(client_id, endpoints, auth_client(http)?, None, credentials)
+    }
+
+    /// Initializes the provider with a reusable `ClientBuilder` factory (e.g. bound to user proxy & UA, A17).
+    pub fn with_client_factory(
+        client_id: Option<&str>,
+        endpoints: MicrosoftEndpoints,
+        factory: AuthClientBuilderFactory,
+        credentials: Arc<dyn AuthCredentialStore>,
+    ) -> DmcResult<Self> {
+        let initial = auth_client(factory()?)?;
+        Self::build_internal(client_id, endpoints, initial, Some(factory), credentials)
+    }
+
+    fn build_internal(
+        client_id: Option<&str>,
+        endpoints: MicrosoftEndpoints,
+        client: Client,
+        client_factory: Option<AuthClientBuilderFactory>,
         credentials: Arc<dyn AuthCredentialStore>,
     ) -> DmcResult<Self> {
         if [
@@ -135,12 +158,35 @@ impl MicrosoftAuthProvider {
         .map(str::to_owned);
 
         Ok(Self {
-            client: auth_client(http)?,
+            client: Arc::new(RwLock::new(client)),
+            client_factory,
             client_id,
             endpoints: Arc::new(endpoints),
             credentials,
-            refresh_lock: Arc::default(),
+            refresh_locks: KeyedRefreshLocks::default(),
         })
+    }
+
+    pub(super) fn http_client(&self) -> Client {
+        self.client
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Hot-swaps the underlying HTTP client with updated proxy / User-Agent settings (A17).
+    pub fn set_http_client(&self, http: ClientBuilder) -> DmcResult<()> {
+        let next = auth_client(http)?;
+        *self.client.write().unwrap_or_else(|e| e.into_inner()) = next;
+        Ok(())
+    }
+
+    /// Rebuilds the underlying HTTP client from the configured `AuthClientBuilderFactory`, if any.
+    pub fn reload_http_client(&self) -> DmcResult<()> {
+        if let Some(factory) = &self.client_factory {
+            self.set_http_client(factory()?)?;
+        }
+        Ok(())
     }
 
     fn client_id(&self) -> DmcResult<&str> {
@@ -190,14 +236,14 @@ impl AuthProvider for MicrosoftAuthProvider {
         let uuid = account_uuid(&account.uuid)?;
         let (_guard, username, access_token, refresh_token, expires_at) =
             cancellable(&cancel, async {
-                let guard = self.refresh_lock.lock().await;
+                let guard = self.refresh_locks.lock(key).await;
                 let Some(AuthCredentials::Microsoft {
                     profile_id,
                     username,
                     access_token,
                     refresh_token,
                     expires_at,
-                }) = self.credentials.load(key).await?
+                }) = load_credentials_compat(self.credentials.as_ref(), account, key).await?
                 else {
                     return Err(DmcError::auth_failed("找不到微软登录凭据，请重新登录。"));
                 };
@@ -223,7 +269,6 @@ impl AuthProvider for MicrosoftAuthProvider {
             ));
         }
         let outcome = self.refresh(account, &refresh_token, cancel).await?;
-        // Commit the replacement pair together, even if launch is cancelled after exchange.
         self.credentials.save(key, &outcome.credentials()).await?;
         Ok(outcome.tokens)
     }

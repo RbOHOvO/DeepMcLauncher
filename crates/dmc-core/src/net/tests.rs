@@ -1,6 +1,8 @@
-//! Unit tests for `net::client`, `net::doh`, `net::limiter`, and `net::mirrors`.
+//! Unit tests for `net::client`, `net::doh`, `net::limiter`, `net::proxy`, and `net::mirrors`.
 
 use std::net::Ipv4Addr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::routing::get;
@@ -8,11 +10,11 @@ use axum::{Json, Router};
 use tokio_util::sync::CancellationToken;
 
 use crate::net::{
-    normalize_polite_user_agent, redact_url_userinfo, BandwidthLimiter, BmclapiMirror,
+    normalize_polite_user_agent, redact_url_userinfo, BandwidthLimiter, BmclapiMirror, DohConfig,
     MirrorRegistry, NetClient, ProxyCredentials,
 };
 use crate::traits::DownloadMirror;
-use crate::types::{AssetKind, NetworkSettings};
+use crate::types::{AssetKind, NetworkSettings, ProxyKind};
 
 #[test]
 fn user_agent_is_always_polite_and_bmclapi_compliant() {
@@ -28,7 +30,7 @@ fn user_agent_is_always_polite_and_bmclapi_compliant() {
 }
 
 #[test]
-fn proxy_url_redaction_masks_passwords_containing_at_symbol() {
+fn proxy_url_redaction_masks_passwords_with_at_and_multiple_urls() {
     // TV-03: password itself contains '@' and ':'!
     let tricky = "http://alice:p@ss:w@rd!@proxy.internal:8080/v1/test";
     let scrubbed = redact_url_userinfo(tricky);
@@ -39,6 +41,21 @@ fn proxy_url_redaction_masks_passwords_containing_at_symbol() {
     assert!(!scrubbed.contains("p@ss"));
     assert!(!scrubbed.contains("w@rd"));
     assert!(!scrubbed.contains("alice"));
+
+    // Regression A5: multiple URLs in a single message must ALL be redacted.
+    let multi =
+        "Forward failed (http://u1:sec@1@p1.local:8080/a) -> socks5://u2:p@ss@2@p2.local:1080/b";
+    let multi_scrubbed = redact_url_userinfo(multi);
+    assert_eq!(
+        multi_scrubbed,
+        "Forward failed (http://<REDACTED:proxy_auth>@p1.local:8080/a) -> socks5://<REDACTED:proxy_auth>@p2.local:1080/b"
+    );
+    assert!(!multi_scrubbed.contains("u1"));
+    assert!(!multi_scrubbed.contains("sec@1"));
+    assert!(!multi_scrubbed.contains("u2"));
+    assert!(!multi_scrubbed.contains("p@ss@2"));
+    // Idempotency check.
+    assert_eq!(redact_url_userinfo(&multi_scrubbed), multi_scrubbed);
 
     let err = NetClient::from_proxy_url("invalid_scheme://bob:s3cr@t@127.0.0.1:1080", None)
         .expect_err("invalid scheme must fail");
@@ -53,9 +70,9 @@ fn proxy_url_redaction_masks_passwords_containing_at_symbol() {
 }
 
 #[tokio::test]
-async fn token_bucket_rate_limiter_throttles_and_supports_cancel() {
-    // Rate = 20 KiB/s, initial burst = 16 KiB -> acquiring 32 KiB needs ~0.8s wait.
-    let limiter = BandwidthLimiter::new(Some(20 * 1024));
+async fn gcra_rate_limiter_throttles_single_and_concurrent_workers_and_supports_cancel() {
+    // Rate = 20 KiB/s, burst = 16 KiB -> acquiring 24 KiB needs ~400ms wait.
+    let limiter = Arc::new(BandwidthLimiter::new(Some(20 * 1024)));
     let cancel = CancellationToken::new();
 
     let start = Instant::now();
@@ -64,6 +81,27 @@ async fn token_bucket_rate_limiter_throttles_and_supports_cancel() {
         .await
         .expect("acquire within rate limit");
     assert!(start.elapsed() >= Duration::from_millis(250));
+
+    // Regression A1: 6 concurrent workers each acquiring 8 KiB (total 48 KiB) at 64 KiB/s
+    // (burst 16 KiB -> remaining 32 KiB at 64 KiB/s MUST take ~500ms, NOT ~0ms/parallel sleep).
+    let conc_limiter = Arc::new(BandwidthLimiter::new(Some(64 * 1024)));
+    let conc_start = Instant::now();
+    let mut handles = Vec::new();
+    for _ in 0..6 {
+        let lim = Arc::clone(&conc_limiter);
+        let tok = cancel.clone();
+        handles.push(tokio::spawn(async move {
+            lim.acquire(8 * 1024, &tok).await.expect("worker acquire");
+        }));
+    }
+    for h in handles {
+        h.await.expect("join worker");
+    }
+    assert!(
+        conc_start.elapsed() >= Duration::from_millis(420),
+        "concurrent workers bypassed GCRA rate limit: {:?}",
+        conc_start.elapsed()
+    );
 
     // Cancel during wait must abort immediately.
     let cancel_soon = CancellationToken::new();
@@ -80,52 +118,92 @@ async fn token_bucket_rate_limiter_throttles_and_supports_cancel() {
 }
 
 #[tokio::test]
-async fn doh_json_resolver_and_one_click_system_dns_switch_work() {
-    let app = Router::new().route(
-        "/resolve",
-        get(|| async {
-            Json(serde_json::json!({
-                "Status": 0,
-                "Answer": [
-                    { "name": "piston-meta.mojang.com.", "type": 5, "TTL": 120, "data": "alias.mojang.com." },
-                    { "name": "alias.mojang.com.", "type": 1, "TTL": 60, "data": "203.0.113.42" }
-                ]
-            }))
-        }),
-    );
+async fn doh_json_resolver_wires_into_http_transport_clears_cache_and_falls_back() {
+    let doh_hits = Arc::new(AtomicUsize::new(0));
+    let doh_hits_srv = Arc::clone(&doh_hits);
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+    let doh_app = Router::new()
+        .route(
+            "/resolve",
+            get(move || {
+                let hits = Arc::clone(&doh_hits_srv);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    Json(serde_json::json!({
+                        "Status": 0,
+                        "Answer": [
+                            { "name": "doh-routed.invalid.", "type": 1, "TTL": 120, "data": "127.0.0.1" }
+                        ]
+                    }))
+                }
+            }),
+        )
+        .route("/broken-json", get(|| async { "not-valid-json-at-all" }));
+
+    let doh_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind DoH mock");
-    let addr = listener.local_addr().unwrap();
-    let srv = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
+    let doh_addr = doh_listener.local_addr().unwrap();
+    let doh_srv = tokio::spawn(async move {
+        let _ = axum::serve(doh_listener, doh_app).await;
+    });
+
+    let target_app = Router::new().route("/ping", get(|| async { "pong-via-doh" }));
+    let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind target HTTP mock");
+    let target_port = target_listener.local_addr().unwrap().port();
+    let target_srv = tokio::spawn(async move {
+        let _ = axum::serve(target_listener, target_app).await;
     });
 
     let settings = NetworkSettings {
+        proxy_kind: ProxyKind::Direct,
         doh_enabled: true,
-        doh_url: Some(format!("http://{addr}/resolve")),
+        doh_url: Some(format!("http://{doh_addr}/resolve")),
         ..NetworkSettings::default()
     };
     let client = NetClient::new(&settings, None).expect("build client");
     let cancel = CancellationToken::new();
 
-    let ips = client
-        .resolve_via_doh("piston-meta.mojang.com", &cancel)
+    // Regression A2: `.invalid` TLD fails OS DNS, proving HTTP transport uses our DoH `Resolve`!
+    let body = client
+        .get_bytes(
+            &format!("http://doh-routed.invalid:{target_port}/ping"),
+            &cancel,
+        )
         .await
-        .expect("resolve via DoH");
-    assert_eq!(ips, vec![Ipv4Addr::new(203, 0, 113, 42)]);
+        .expect("HTTP request resolved via DoH");
+    assert_eq!(&body[..], b"pong-via-doh");
+    assert_eq!(doh_hits.load(Ordering::SeqCst), 1);
+
+    // Cached lookup does not hit DoH endpoint a second time.
+    let ips_cached = client
+        .resolve_via_doh("doh-routed.invalid", &cancel)
+        .await
+        .expect("cached DoH");
+    assert_eq!(ips_cached, vec![Ipv4Addr::new(127, 0, 0, 1)]);
+    assert_eq!(doh_hits.load(Ordering::SeqCst), 1);
+
+    // `set_doh_config` with a broken JSON endpoint clears stale cache and falls back cleanly.
+    client.set_doh_config(DohConfig {
+        enabled: true,
+        endpoint_url: format!("http://{doh_addr}/broken-json"),
+        timeout_ms: 2_000,
+        fallback_to_system_dns: true,
+    });
+    let fallback_ips = client
+        .resolve_via_doh("doh-routed.invalid", &cancel)
+        .await
+        .expect("broken DoH JSON falls back when fallback_to_system_dns = true");
+    assert!(fallback_ips.is_empty());
 
     // One-click switch back to OS system DNS disables DoH and clears cache.
     client.switch_to_system_dns().await;
     assert!(!client.doh_config().enabled);
-    let after_switch = client
-        .resolve_via_doh("piston-meta.mojang.com", &cancel)
-        .await
-        .expect("system DNS passthrough");
-    assert!(after_switch.is_empty());
 
-    srv.abort();
+    doh_srv.abort();
+    target_srv.abort();
 }
 
 #[test]

@@ -1,11 +1,12 @@
-//! 代理配置、礼貌 User-Agent 规范化与 URL 账密脱敏辅助（`dmc_core::net::proxy`）。
-//! Proxy setup, polite BMCLAPI User-Agent normalization, and credential-safe URL/error scrubbing.
+//! 代理配置、礼貌 User-Agent 规范化与多 URL 账密脱敏辅助（`dmc_core::net::proxy`）。
+//! Proxy setup, polite BMCLAPI User-Agent normalization, and shared URL credential scrubbing.
 
 use std::fmt;
 
 use reqwest::Proxy;
 
 use crate::error::{DmcError, DmcResult};
+use crate::security::redact_urls_in_text;
 use crate::types::{ProxyKind, RedactedSecret};
 
 /// Default polite User-Agent prefix required by BMCLAPI and upstream APIs.
@@ -38,27 +39,10 @@ impl fmt::Debug for ProxyCredentials {
     }
 }
 
-/// Scrubs any `userinfo` credentials embedded in URLs (using the last `@` in the authority
-/// component so passwords containing `@` are 100% masked, honoring INV-04).
+/// Scrubs `userinfo` credentials embedded in all URLs within `input`, delegating to
+/// [`crate::security::redact_urls_in_text`] so `net` and `security` share one authority rule (C4).
 pub fn redact_url_userinfo(input: &str) -> String {
-    let Some(scheme_sep) = input.find("://") else {
-        return input.to_string();
-    };
-    let authority_start = scheme_sep + 3;
-    let rest = &input[authority_start..];
-    let authority_end_rel = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let authority = &rest[..authority_end_rel];
-
-    let Some(last_at) = authority.rfind('@') else {
-        return input.to_string();
-    };
-
-    let mut out = String::with_capacity(input.len() + 16);
-    out.push_str(&input[..authority_start]);
-    out.push_str("<REDACTED:proxy_auth>@");
-    out.push_str(&authority[last_at + 1..]);
-    out.push_str(&rest[authority_end_rel..]);
-    out
+    redact_urls_in_text(input)
 }
 
 /// Normalizes a configured `User-Agent` string so it always carries a polite, non-empty

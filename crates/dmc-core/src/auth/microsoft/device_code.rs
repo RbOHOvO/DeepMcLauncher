@@ -39,7 +39,7 @@ impl MicrosoftAuthProvider {
             let client_id = self.client_id()?;
             let started_at = Instant::now();
             let response = send(
-                self.client
+                self.http_client()
                     .post(self.endpoints.device_code.clone())
                     .form(&[("client_id", client_id), ("scope", SCOPE)]),
                 "微软设备码申请",

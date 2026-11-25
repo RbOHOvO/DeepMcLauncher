@@ -1,5 +1,7 @@
-//! 元数据驱动的 Java 版本与芯片架构动态匹配器（支持 MC 26.1 / Java 25 及 Apple Silicon Rosetta 2）。
-//! Metadata-driven Java version and CPU architecture planner.
+//! 元数据驱动的 Java 版本与芯片架构动态匹配器（支持 MC 26.1 / Java 25、数字段版本号比较与 Rosetta 2）。
+//! Metadata-driven Java version and CPU architecture planner with numeric version ordering.
+
+use std::cmp::Ordering;
 
 use crate::error::{DmcError, DmcResult, ErrorCode};
 use crate::java::platform::{HostPlatform, RosettaStatus, ROSETTA_INSTALL_CMD};
@@ -34,6 +36,52 @@ pub fn parse_mc_version_tuple(mc_version: &str) -> Option<(u32, u32, u32)> {
         .and_then(|p| p.parse::<u32>().ok())
         .unwrap_or(0);
     Some((major, minor, patch))
+}
+
+/// Compares two Java version strings by numeric segments (`21.0.10 > 21.0.9`, `1.8.0_412 > 1.8.0_92`,
+/// and GA release `25` > pre-release `25-ea`) rather than lexicographical ASCII order.
+pub fn compare_java_version_strings(a: &str, b: &str) -> Ordering {
+    fn split_version(raw: &str) -> (Vec<u64>, bool, Vec<u64>) {
+        let trimmed = raw.trim().trim_matches('"');
+        let (core_and_pre, build_part) = trimmed.split_once('+').unwrap_or((trimmed, ""));
+        let (core, pre) = core_and_pre
+            .split_once('-')
+            .map_or((core_and_pre, None), |(c, p)| (c, Some(p)));
+        let nums: Vec<u64> = core
+            .split(|c: char| !c.is_ascii_digit())
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| s.parse::<u64>().ok())
+            .collect();
+        let build_nums: Vec<u64> = build_part
+            .split(|c: char| !c.is_ascii_digit())
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| s.parse::<u64>().ok())
+            .collect();
+        (nums, pre.is_some(), build_nums)
+    }
+
+    let (nums_a, pre_a, build_a) = split_version(a);
+    let (nums_b, pre_b, build_b) = split_version(b);
+    let max_len = nums_a.len().max(nums_b.len());
+    for i in 0..max_len {
+        let seg_a = nums_a.get(i).copied().unwrap_or(0);
+        let seg_b = nums_b.get(i).copied().unwrap_or(0);
+        match seg_a.cmp(&seg_b) {
+            Ordering::Equal => {}
+            ord => return ord,
+        }
+    }
+
+    // Non-prerelease (GA) beats `-ea` / `-beta` for the same numeric core.
+    match (!pre_a).cmp(&(!pre_b)) {
+        Ordering::Equal => {}
+        ord => return ord,
+    }
+
+    match build_a.cmp(&build_b) {
+        Ordering::Equal => a.cmp(b),
+        ord => ord,
+    }
 }
 
 /// Returns `true` if the given Minecraft version supports native ARM64 libraries on Apple Silicon.
@@ -99,15 +147,13 @@ pub fn plan_java_runtime(
         .max_by(|a, b| {
             a.managed_by_dmc
                 .cmp(&b.managed_by_dmc)
-                .then_with(|| a.full_version.cmp(&b.full_version))
+                .then_with(|| compare_java_version_strings(&a.full_version, &b.full_version))
         })
         .cloned();
 
     let (download_source, component_name) = if existing_match.is_some() {
         (None, req.mojang_component.clone())
     } else if let Some(component) = req.mojang_component.clone().filter(|c| !c.is_empty()) {
-        // Primary: Mojang runtime manifest; installer transparently falls back to Adoptium if
-        // Mojang does not publish that component for `(os, target_arch)`.
         (Some(JavaInstallSource::MojangRuntime), Some(component))
     } else {
         (

@@ -48,6 +48,38 @@ impl AppDb {
         Ok(())
     }
 
+    /// Records the spawned child `pid` while keeping the row in unverified `STARTING` state
+    /// (`proc_start_time_ns = NULL`) when the OS birth timestamp cannot yet be determined (A3).
+    pub fn record_run_starting_pid(&self, run_id: &str, pid: u32) -> DmcResult<()> {
+        if pid == 0 {
+            return Err(DmcError::invalid_params("Process PID cannot be zero"));
+        }
+        let changed = self.conn()?.execute(
+            "UPDATE active_runs SET pid = ?2, updated_at = unixepoch()
+             WHERE run_id = ?1 AND state = 'STARTING'",
+            params![run_id, pid],
+        )?;
+        if changed == 0 {
+            return Err(DmcError::process_not_found(
+                "No matching STARTING run to attach PID",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Queries a single `active_runs` record by primary key `run_id` (including `EXITED`, A8).
+    pub fn get_run(&self, run_id: &str) -> DmcResult<Option<ActiveRunRecord>> {
+        Ok(self
+            .conn()?
+            .query_row(
+                "SELECT run_id, instance_id, is_clone, clone_id, state, pid, proc_start_time_ns, started_at, updated_at
+                 FROM active_runs WHERE run_id = ?1",
+                [run_id],
+                read_run,
+            )
+            .optional()?)
+    }
+
     /// Store the OS process birth time as Unix nanoseconds. When using sysinfo,
     /// convert its whole-second start_time to nanoseconds before calling.
     pub fn mark_run_running(

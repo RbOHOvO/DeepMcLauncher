@@ -1,20 +1,22 @@
-//! Yggdrasil provider configuration, token validation and refresh for launch.
+//! Yggdrasil provider configuration, strict `204` token validation, per-account refresh locking,
+//! and bounded streaming JSON decoding.
+//! 外置登录提供者：严格 `204 NO_CONTENT` 验活、按账号 `cred_key` 分桶并发锁与 2 MiB 有界流式 JSON。
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use reqwest::{Client, ClientBuilder, Response, StatusCode};
 use serde::Deserialize;
 use serde_json::json;
-use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 use uuid::Uuid;
 
 use super::{
-    account_uuid, auth_client, cancellable, credential_key, json, send, unexpected_status,
-    AuthCredentialStore, AuthCredentials,
+    account_uuid, auth_client, cancellable, credential_key, json_bounded, load_credentials_compat,
+    send, unexpected_status, AuthClientBuilderFactory, AuthCredentialStore, AuthCredentials,
+    KeyedRefreshLocks, MAX_AUTH_JSON_BYTES,
 };
 use crate::error::{DmcError, DmcResult};
 use crate::traits::AuthProvider;
@@ -25,17 +27,18 @@ mod login;
 mod presets;
 
 use injector::metadata;
-pub use injector::YggdrasilServer;
+pub use injector::{YggdrasilServer, MAX_METADATA_BYTES, MAX_PREFETCHED_ARG_BYTES};
 pub use login::{YggdrasilLogin, YggdrasilLoginOutcome, YggdrasilProfile};
 use presets::parse_endpoint;
 pub use presets::{parse_yggdrasil_url, YggdrasilPreset, YGGDRASIL_PRESETS};
 
 #[derive(Clone)]
 pub struct YggdrasilAuthProvider {
-    client: Client,
+    client: Arc<RwLock<Client>>,
+    client_factory: Option<AuthClientBuilderFactory>,
     credentials: Arc<dyn AuthCredentialStore>,
     authlib_injector_jar: PathBuf,
-    refresh_lock: Arc<Mutex<()>>,
+    refresh_locks: KeyedRefreshLocks,
 }
 
 impl YggdrasilAuthProvider {
@@ -46,11 +49,50 @@ impl YggdrasilAuthProvider {
         authlib_injector_jar: PathBuf,
     ) -> DmcResult<Self> {
         Ok(Self {
-            client: auth_client(http)?,
+            client: Arc::new(RwLock::new(auth_client(http)?)),
+            client_factory: None,
             credentials,
             authlib_injector_jar,
-            refresh_lock: Arc::default(),
+            refresh_locks: KeyedRefreshLocks::default(),
         })
+    }
+
+    /// Initializes the provider with a reusable `ClientBuilder` factory (e.g. bound to user proxy & UA, A17).
+    pub fn with_client_factory(
+        factory: AuthClientBuilderFactory,
+        credentials: Arc<dyn AuthCredentialStore>,
+        authlib_injector_jar: PathBuf,
+    ) -> DmcResult<Self> {
+        let initial = auth_client(factory()?)?;
+        Ok(Self {
+            client: Arc::new(RwLock::new(initial)),
+            client_factory: Some(factory),
+            credentials,
+            authlib_injector_jar,
+            refresh_locks: KeyedRefreshLocks::default(),
+        })
+    }
+
+    pub(super) fn http_client(&self) -> Client {
+        self.client
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Hot-swaps the underlying HTTP client with updated proxy / User-Agent settings (A17).
+    pub fn set_http_client(&self, http: ClientBuilder) -> DmcResult<()> {
+        let next = auth_client(http)?;
+        *self.client.write().unwrap_or_else(|e| e.into_inner()) = next;
+        Ok(())
+    }
+
+    /// Rebuilds the underlying HTTP client from the configured `AuthClientBuilderFactory`, if any.
+    pub fn reload_http_client(&self) -> DmcResult<()> {
+        if let Some(factory) = &self.client_factory {
+            self.set_http_client(factory()?)?;
+        }
+        Ok(())
     }
 
     async fn validate(
@@ -60,7 +102,7 @@ impl YggdrasilAuthProvider {
         client_token: &RedactedSecret,
     ) -> DmcResult<bool> {
         let response = send(
-            self.client
+            self.http_client()
                 .post(auth_url(api_url, "validate"))
                 .json(&json!({
                     "accessToken": access_token.expose_secret(),
@@ -69,8 +111,9 @@ impl YggdrasilAuthProvider {
             "外置登录令牌校验",
         )
         .await?;
+        // A20: Yggdrasil /authserver/validate strictly specifies HTTP 204 No Content on valid token.
         match response.status() {
-            status if status.is_success() => Ok(true),
+            StatusCode::NO_CONTENT => Ok(true),
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Ok(false),
             status => Err(unexpected_status("外置登录令牌校验", status)),
         }
@@ -91,7 +134,7 @@ impl YggdrasilAuthProvider {
             payload["selectedProfile"] = json!(profile);
         }
         let response = send(
-            self.client
+            self.http_client()
                 .post(auth_url(api_url, "refresh"))
                 .json(&payload),
             "外置登录令牌刷新",
@@ -122,14 +165,14 @@ impl AuthProvider for YggdrasilAuthProvider {
         let uuid = account_uuid(&account.uuid)?;
         let (_guard, server, access_token, client_token, username, is_valid) =
             cancellable(&cancel, async {
-                let guard = self.refresh_lock.lock().await;
+                let guard = self.refresh_locks.lock(key).await;
                 let Some(AuthCredentials::Yggdrasil {
                     api_url: saved_url,
                     profile_id,
                     username,
                     access_token,
                     client_token,
-                }) = self.credentials.load(key).await?
+                }) = load_credentials_compat(self.credentials.as_ref(), account, key).await?
                 else {
                     return Err(DmcError::auth_failed("找不到外置登录凭据，请重新登录。"));
                 };
@@ -164,7 +207,6 @@ impl AuthProvider for YggdrasilAuthProvider {
         let (username, access_token) = if is_valid {
             (username, access_token)
         } else {
-            // A refresh may invalidate the old token. Finish saving the replacement if it succeeds.
             if cancel.is_cancelled() {
                 return Err(DmcError::cancelled("登录已取消。"));
             }
@@ -223,7 +265,7 @@ async fn token_response(
         status if !status.is_success() => return Err(unexpected_status(stage, status)),
         _ => {}
     }
-    let result: TokenResponse = json(response, stage).await?;
+    let result: TokenResponse = json_bounded(response, MAX_AUTH_JSON_BYTES, stage).await?;
     if result.access_token.is_empty() || result.client_token != client_token.expose_secret() {
         return Err(DmcError::auth_failed(format!("{stage}返回了无效的令牌。")));
     }

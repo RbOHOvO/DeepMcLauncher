@@ -157,3 +157,27 @@ fn restart_preserves_starting_and_retires_a_dead_process() -> DmcResult<()> {
     assert_eq!(exited, "EXITED");
     Ok(())
 }
+
+#[test]
+fn unverified_starting_pid_stays_busy_until_exited_and_get_run_queries_by_id() -> DmcResult<()> {
+    let root = tempdir()?;
+    let db = AppDb::open(root.path().join("app.db"))?;
+    db.insert_run_starting("run_unknown_birth", "inst_1", None)?;
+    db.record_run_starting_pid("run_unknown_birth", 4242)?;
+
+    let row = db.get_run("run_unknown_birth")?.expect("run exists");
+    assert_eq!(row.state, RunState::Starting);
+    assert_eq!(row.pid, Some(4242));
+    assert_eq!(row.proc_start_time_ns, None);
+
+    // Reconcile MUST keep unverified STARTING (proc_start_time_ns = None) busy (A3).
+    db.reconcile_active_runs()?;
+    let still_starting = db.get_run("run_unknown_birth")?.expect("run exists");
+    assert_eq!(still_starting.state, RunState::Starting);
+
+    db.mark_run_exited("run_unknown_birth")?;
+    let finished = db.get_run("run_unknown_birth")?.expect("run exists");
+    assert_eq!(finished.state, RunState::Exited);
+    assert!(db.get_run("missing_run")?.is_none());
+    Ok(())
+}

@@ -1,16 +1,19 @@
 //! Shared text redaction for game logs, tool outputs/artifacts, session journals,
-//! outbound model requests and individual text files in crash exports.
+//! outbound model requests and individual text files in crash exports (INV-04).
+//! 5 出口全局脱敏引擎：Aho-Corasick 批量词典（单次构建）+ 结构化令牌/代理账密/`<USER_HOME>` 遮蔽。
+
+mod exits;
 
 use std::fmt;
-use std::io::{ErrorKind, Read, Write};
 use std::sync::{Arc, LazyLock, RwLock};
 
 use aho_corasick::{AhoCorasick, MatchKind};
 use directories::BaseDirs;
 use regex::{Captures, Regex, RegexBuilder};
 
-use crate::error::DmcResult;
 use crate::types::RedactedSecret;
+
+pub use exits::{redact_single_url, redact_urls_in_text, MAX_STREAM_LINE_BYTES};
 
 /// Every public text exit uses the same policy and live secret dictionary.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -23,7 +26,7 @@ pub enum RedactionExit {
 }
 
 #[derive(Default)]
-struct Dictionary {
+pub(super) struct Dictionary {
     entries: Vec<(RedactedSecret, String)>,
     matcher: Option<AhoCorasick>,
 }
@@ -31,7 +34,7 @@ struct Dictionary {
 impl Dictionary {
     /// Only commit starts for which even the longest registered match can be decided.
     /// A match may consume bytes beyond that boundary.
-    fn replace_prefix(&self, input: &[u8], eof: bool, out: &mut Vec<u8>) -> usize {
+    pub(super) fn replace_prefix(&self, input: &[u8], eof: bool, out: &mut Vec<u8>) -> usize {
         let Some(matcher) = &self.matcher else {
             out.extend_from_slice(input);
             return input.len();
@@ -65,7 +68,7 @@ impl Dictionary {
 /// Clones share registrations. Formatting a redactor never formats its dictionary.
 #[derive(Clone)]
 pub struct Redactor {
-    dictionary: Arc<RwLock<Dictionary>>,
+    pub(super) dictionary: Arc<RwLock<Dictionary>>,
     home: Option<Regex>,
 }
 
@@ -102,8 +105,6 @@ fn url_encode_path(path: &str, keep_separators: bool) -> String {
     encoded
 }
 
-static AUTHORITY: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"(?i)(https?://|socks5h?://)([^/\s?#"\\]+)"#).unwrap());
 static COMMAND_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r#"(?i)(--accessToken(?:[ \t]+|=|["'][ \t]*,[ \t]*)["']?|\bBearer[ \t]+)([^\s"',\]\}]+)"#,
@@ -114,6 +115,17 @@ static WILD_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\b(?:eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|sk-[A-Za-z0-9_-]+|ghp_[A-Za-z0-9]+)")
         .unwrap()
 });
+
+fn sanitize_kind(kind: &str) -> &str {
+    if !kind.is_empty()
+        && kind.len() <= 48
+        && kind.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        kind
+    } else {
+        "secret"
+    }
+}
 
 impl Redactor {
     pub fn with_home(home: &str) -> Self {
@@ -153,36 +165,62 @@ impl Redactor {
 
     /// Register each decrypted or newly issued value before it can reach an exit.
     pub fn register(&self, kind: &str, secret: &str) {
-        if secret.is_empty() {
+        self.register_batch(&[(kind, secret)]);
+    }
+
+    /// Registers a batch of `(kind, secret)` pairs, deduplicating first and rebuilding the
+    /// Aho-Corasick automaton at most once (and taking only a read lock when all already exist, B4).
+    pub fn register_batch(&self, items: &[(&str, &str)]) {
+        if items.iter().all(|(_, secret)| secret.is_empty()) {
             return;
         }
+        {
+            let dict = self.dictionary.read().unwrap();
+            let all_known =
+                items
+                    .iter()
+                    .filter(|(_, secret)| !secret.is_empty())
+                    .all(|(_, secret)| {
+                        dict.entries
+                            .iter()
+                            .any(|(entry, _)| entry.expose_secret() == *secret)
+                    });
+            if all_known {
+                return;
+            }
+        }
+
         let mut dict = self.dictionary.write().unwrap();
-        if dict
-            .entries
-            .iter()
-            .any(|(entry, _)| entry.expose_secret() == secret)
-        {
-            return;
+        let mut added = false;
+        for &(kind, secret) in items {
+            if secret.is_empty() {
+                continue;
+            }
+            if dict
+                .entries
+                .iter()
+                .any(|(entry, _)| entry.expose_secret() == secret)
+            {
+                continue;
+            }
+            let safe_kind = sanitize_kind(kind);
+            dict.entries.push((
+                RedactedSecret::new(secret),
+                format!("<REDACTED:{safe_kind}>"),
+            ));
+            added = true;
         }
-        // Labels are diagnostic categories and must remain plain marker text.
-        let kind = if !kind.is_empty()
-            && kind.len() <= 48
-            && kind.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        {
-            kind
-        } else {
-            "secret"
-        };
-        dict.entries
-            .push((RedactedSecret::new(secret), format!("<REDACTED:{kind}>")));
-        dict.entries
-            .sort_by_key(|(entry, _)| std::cmp::Reverse(entry.expose_secret().len()));
-        dict.matcher = Some(
-            AhoCorasick::builder()
-                .match_kind(MatchKind::LeftmostLongest)
-                .build(dict.entries.iter().map(|(entry, _)| entry.expose_secret()))
-                .expect("secret dictionary capacity"),
-        );
+
+        if added {
+            dict.entries
+                .sort_by_key(|(entry, _)| std::cmp::Reverse(entry.expose_secret().len()));
+            dict.matcher = Some(
+                AhoCorasick::builder()
+                    .match_kind(MatchKind::LeftmostLongest)
+                    .build(dict.entries.iter().map(|(entry, _)| entry.expose_secret()))
+                    .expect("secret dictionary capacity"),
+            );
+        }
     }
 
     pub fn redact_line(&self, line: &str) -> String {
@@ -194,14 +232,8 @@ impl Redactor {
         self.redact_structured(std::str::from_utf8(&registered).expect("UTF-8 redaction markers"))
     }
 
-    fn redact_structured(&self, registered: &str) -> String {
-        let proxies = AUTHORITY.replace_all(registered, |m: &Captures<'_>| {
-            let authority = &m[2];
-            match authority.rfind('@') {
-                Some(pos) => format!("{}<REDACTED:proxy_auth>{}", &m[1], &authority[pos..]),
-                None => m[0].to_owned(),
-            }
-        });
+    pub(super) fn redact_structured(&self, registered: &str) -> String {
+        let proxies = redact_urls_in_text(registered);
         let arguments = COMMAND_TOKEN.replace_all(&proxies, |m: &Captures<'_>| {
             if m[2]
                 .strip_prefix("<REDACTED:")
@@ -237,47 +269,6 @@ impl Redactor {
     pub fn redact_for_exit(&self, _exit: RedactionExit, text: &str) -> String {
         self.redact_line(text)
     }
-
-    /// Replace registered secrets across arbitrary reads, then apply structural rules to
-    /// complete redacted lines. Buffers scale with the longest secret and longest line,
-    /// independent of total archive or log size. Original line endings outside secrets survive.
-    pub fn redact_stream(&self, mut reader: impl Read, mut writer: impl Write) -> DmcResult<()> {
-        let mut chunk = [0u8; 8192];
-        let mut pending = Vec::new();
-        let mut registered = Vec::new();
-        let mut line = Vec::new();
-        loop {
-            let count = match reader.read(&mut chunk) {
-                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-                result => result?,
-            };
-            pending.extend_from_slice(&chunk[..count]);
-            registered.clear();
-            let consumed = self.dictionary.read().unwrap().replace_prefix(
-                &pending,
-                count == 0,
-                &mut registered,
-            );
-            pending.drain(..consumed);
-            for piece in registered.split_inclusive(|&b| b == b'\n') {
-                line.extend_from_slice(piece);
-                if piece.ends_with(b"\n") {
-                    writer.write_all(
-                        self.redact_structured(&String::from_utf8_lossy(&line))
-                            .as_bytes(),
-                    )?;
-                    line.clear();
-                }
-            }
-            if count == 0 {
-                writer.write_all(
-                    self.redact_structured(&String::from_utf8_lossy(&line))
-                        .as_bytes(),
-                )?;
-                return Ok(());
-            }
-        }
-    }
 }
 
 /// Clean a single text payload using the application's shared dictionary.
@@ -286,5 +277,5 @@ pub fn redact_line(redactor: &Redactor, text: &str) -> String {
 }
 
 #[cfg(test)]
-#[path = "tests/redactor.rs"]
+#[path = "../tests/redactor.rs"]
 mod tests;

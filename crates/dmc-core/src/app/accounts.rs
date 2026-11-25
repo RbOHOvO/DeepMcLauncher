@@ -1,13 +1,16 @@
-//! Account registration, encrypted credential synchronization, and launch auth resolution on `AppCore`.
-//! 账号与登录编排：负责离线/微软/外置账号登记、加密凭据入箱与脱敏注册，以及启动前令牌准备。
+//! Account registration, canonical `cred_key` synchronization, and zero-clone launch auth resolution.
+//! 账号与登录编排：统一规范化 `cred_key` 入库、串行提交配置，并在读锁内零整表拷贝解析启动令牌。
 
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::auth::offline::OfflineAppearance;
-use crate::auth::{AuthCredentialStore, AuthCredentials, OfflineAuthProvider};
+use crate::auth::{
+    normalize_account_cred_key, AuthCredentialStore, AuthCredentials, AuthManager,
+    OfflineAuthProvider,
+};
 use crate::error::{DmcError, DmcResult};
-use crate::types::{AccountRecord, InstanceAccountSpec, LaunchAuthTokens};
+use crate::types::{AccountRecord, InstanceAccountSpec, InstanceConfig, LaunchAuthTokens};
 
 use super::AppCore;
 
@@ -29,47 +32,44 @@ impl AppCore {
         Ok(created.account)
     }
 
-    /// Inserts or updates an `AccountRecord` in `config.toml`.
+    /// Canonicalizes `account.cred_key` (A18) and inserts or updates `account` in `config.toml`
+    /// through the serialized configuration commit pipeline.
     pub async fn upsert_account(
         &self,
-        account: AccountRecord,
+        mut account: AccountRecord,
         set_as_default: bool,
     ) -> DmcResult<()> {
-        let mut guard = self.config.write().await;
-        let mut next = guard.clone();
-        if let Some(existing) = next.accounts.iter_mut().find(|a| a.id == account.id) {
-            *existing = account.clone();
-        } else {
-            next.accounts.push(account.clone());
-        }
-        if set_as_default || next.default_account_id.is_none() {
-            next.default_account_id = Some(account.id);
-        }
-        if let Some(p) = &self.persistent {
-            p.config_store.save(&next)?;
-        }
-        *guard = next;
-        Ok(())
+        normalize_account_cred_key(&mut account)?;
+        self.commit_config_mutation(
+            move |next| {
+                if let Some(existing) = next.accounts.iter_mut().find(|a| a.id == account.id) {
+                    *existing = account.clone();
+                } else {
+                    next.accounts.push(account.clone());
+                }
+                if set_as_default || next.default_account_id.is_none() {
+                    next.default_account_id = Some(account.id);
+                }
+                Ok(())
+            },
+            None,
+        )
+        .await
     }
 
-    /// Encrypts `credentials` into `credentials.enc` (registering all tokens with `Redactor`)
-    /// and persists the accompanying non-secret `AccountRecord` into `config.toml`.
+    /// Canonicalizes `account.cred_key` in-place so `credentials.enc` and `config.toml` always
+    /// store the exact same trimmed key (A18), encrypting all tokens atomically.
     pub async fn save_account_with_credentials(
         &self,
-        account: AccountRecord,
+        mut account: AccountRecord,
         credentials: &AuthCredentials,
         set_as_default: bool,
     ) -> DmcResult<()> {
         let p = self.persistent()?;
-        let cred_key = account
-            .cred_key
-            .as_deref()
-            .map(str::trim)
-            .filter(|k| !k.is_empty())
-            .ok_or_else(|| {
-                DmcError::invalid_params("AccountRecord must define cred_key to store credentials")
-            })?;
-        p.auth_store.save(cred_key, credentials).await?;
+        let cred_key = normalize_account_cred_key(&mut account)?.ok_or_else(|| {
+            DmcError::invalid_params("AccountRecord must define cred_key to store credentials")
+        })?;
+        p.auth_store.save(&cred_key, credentials).await?;
         self.upsert_account(account, set_as_default).await
     }
 
@@ -83,6 +83,19 @@ impl AppCore {
     ) -> DmcResult<LaunchAuthTokens> {
         let p = self.persistent()?;
         let instance = p.instance_store.load_instance(instance_id)?;
+        self.prepare_launch_auth_for_instance(&instance, account_id_override, cancel)
+            .await
+    }
+
+    /// Internal launch helper reusing an already-loaded [`InstanceConfig`] snapshot (A6) and
+    /// cloning ONLY the single resolved [`AccountRecord`] under `config.read()` (C2).
+    pub(super) async fn prepare_launch_auth_for_instance(
+        &self,
+        instance: &InstanceConfig,
+        account_id_override: Option<&str>,
+        cancel: CancellationToken,
+    ) -> DmcResult<LaunchAuthTokens> {
+        let p = self.persistent()?;
         let effective_spec = match account_id_override
             .map(str::trim)
             .filter(|id| !id.is_empty())
@@ -90,21 +103,25 @@ impl AppCore {
             Some(override_id) => InstanceAccountSpec {
                 override_account_id: override_id.to_string(),
             },
-            None => instance.account,
+            None => instance.account.clone(),
         };
-        let (default_account_id, accounts) = {
+
+        let selected_account = {
             let cfg = self.config.read().await;
-            (cfg.default_account_id.clone(), cfg.accounts.clone())
+            AuthManager::resolve_account(
+                &effective_spec,
+                cfg.default_account_id.as_deref(),
+                &cfg.accounts,
+            )?
+            .clone()
         };
+
         let tokens = p
             .auth_manager
-            .refresh_or_prepare_launch(
-                &effective_spec,
-                default_account_id.as_deref(),
-                &accounts,
-                cancel,
-            )
+            .provider(selected_account.kind)
+            .refresh_or_prepare_launch(&selected_account, cancel)
             .await?;
+
         if !tokens.access_token.is_empty() && tokens.access_token != "0" {
             self.redactor.register("mc_token", &tokens.access_token);
         }

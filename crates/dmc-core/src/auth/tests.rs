@@ -1,3 +1,5 @@
+//! Unit tests for offline UUIDs, `AuthManager` dispatch, `cred_key` normalization and client builder factory.
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -190,4 +192,40 @@ async fn manager_uses_instance_then_default_and_dispatches_each_kind() {
     .unwrap_err();
     assert_eq!(absent.code, ErrorCode::AuthFailed);
     assert_eq!(unknown.code, ErrorCode::AuthFailed);
+}
+
+#[test]
+fn normalize_cred_key_and_network_client_builder_enforce_invariants() {
+    let mut record = OfflineAuthProvider
+        .create_account("TrimTest", None, OfflineAppearance::default())
+        .unwrap()
+        .account;
+    record.cred_key = Some("  auth:acc_trim_01 \n".to_owned());
+    // Control char '\n' rejected; pure spaces trimmed cleanly.
+    assert!(super::normalize_account_cred_key(&mut record).is_err());
+
+    record.cred_key = Some("  auth:acc_trim_01  ".to_owned());
+    let canonical = super::normalize_account_cred_key(&mut record)
+        .unwrap()
+        .unwrap();
+    assert_eq!(canonical, "auth:acc_trim_01");
+    assert_eq!(record.cred_key.as_deref(), Some("auth:acc_trim_01"));
+
+    let mut net = crate::types::NetworkSettings {
+        proxy_kind: crate::types::ProxyKind::Http,
+        proxy_host: Some("127.0.0.1".to_owned()),
+        proxy_port: Some(7890),
+        user_agent: "CustomLauncher".to_owned(),
+        ..crate::types::NetworkSettings::default()
+    };
+    let secret = crate::types::RedactedSecret::new("p@ss");
+    assert!(super::auth_client_builder_for_network(&net, Some(("alice", &secret))).is_ok());
+
+    net.proxy_host = Some("alice:p@ss@127.0.0.1".to_owned());
+    assert_eq!(
+        super::auth_client_builder_for_network(&net, None)
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidParams
+    );
 }

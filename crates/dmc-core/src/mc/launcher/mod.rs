@@ -1,4 +1,4 @@
-//! 独立脱管 Minecraft 子进程启动与生命周期管理（锁内 `STARTING` 预登记、PID 时间戳防复用与优雅停机 `stop_run`）。
+//! 独立脱管 Minecraft 子进程启动与生命周期管理（锁内 `STARTING` 预登记、进程组停机与 PID 时间戳防复用）。
 //! Detached Minecraft subprocess lifecycle manager (`ProcessLauncher` & `RunLifecycleHook`).
 
 pub mod command;
@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::Utc;
-use sysinfo::{Pid, ProcessesToUpdate, Signal, System};
+use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 use tokio::process::Command;
 use tokio::sync::{oneshot, Mutex};
 
@@ -74,7 +74,7 @@ pub(super) struct ManagedProcessEntry {
 }
 
 /// Manages detached Minecraft subprocesses, `STARTING` persistence ordering,
-/// 50ms redacted log batching, and graceful `stop_run`.
+/// 50ms redacted log batching, and graceful process-group `stop_run`.
 #[derive(Clone)]
 pub struct ProcessLauncher {
     events: EventBus,
@@ -92,7 +92,7 @@ impl ProcessLauncher {
     /// Spawns a detached game process with guaranteed ordering:
     /// 1. Persists `STARTING` via `hook.on_starting` *before* spawning;
     /// 2. Spawns process in an isolated process group (`process_group(0)` / `CREATE_NEW_PROCESS_GROUP`);
-    /// 3. Records `(pid, proc_start_time_ns)` via `hook.on_running`;
+    /// 3. Records `(pid, proc_start_time_ns)` via `hook.on_running` (force-killing + cleaning up on error);
     /// 4. Streams redacted stdout/stderr lines to `.dmc/game_logs/<run_id>.log` and 50ms `McLogBatch` events;
     /// 5. Reports `EXITED` via `hook.on_exited` and `TOPIC_MC_PROCESS_STATE`.
     #[allow(clippy::too_many_arguments)]
@@ -179,8 +179,25 @@ impl ProcessLauncher {
         let pid = child.id().unwrap_or(0);
         let proc_start_time_ns = query_proc_start_time_ns(pid);
 
-        // Step 3: Record RUNNING with OS PID + process start time.
-        hook.on_running(&run_id, pid, proc_start_time_ns).await?;
+        // Step 3: Record RUNNING with OS PID + start time; on failure, kill orphan and mark EXITED.
+        if let Err(err) = hook.on_running(&run_id, pid, proc_start_time_ns).await {
+            send_force_kill(pid);
+            let _ = child.start_kill();
+            let exit_code = child.wait().await.ok().and_then(|s| s.code());
+            let _ = hook.on_exited(&run_id, exit_code).await;
+            self.events.publish_typed(
+                TOPIC_MC_PROCESS_STATE,
+                &McProcessStateEvent {
+                    run_id,
+                    instance_id: instance_id.to_string(),
+                    state: RunState::Exited,
+                    exit_code,
+                    message: Some(format!("aborted launch after on_running failure: {err}")),
+                },
+            );
+            return Err(err);
+        }
+
         self.events.publish_typed(
             TOPIC_MC_PROCESS_STATE,
             &McProcessStateEvent {
@@ -232,7 +249,7 @@ impl ProcessLauncher {
         })
     }
 
-    /// Gracefully stops a running process (SIGTERM -> force kill after `grace_timeout`).
+    /// Gracefully stops a running process (process-group SIGTERM -> force kill after `grace_timeout`).
     pub async fn stop_run(&self, run_id: &str, grace_timeout: Duration) -> DmcResult<()> {
         let (pid, kill_tx) = {
             let mut active = self.active.lock().await;
@@ -257,27 +274,88 @@ impl ProcessLauncher {
     }
 }
 
+#[cfg(unix)]
+fn send_unix_process_group_signal(pid: u32, sig: i32) {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    if pid <= 1 || pid > i32::MAX as u32 {
+        return;
+    }
+    let pid_i32 = pid as i32;
+    // SAFETY: `kill` is an async-signal-safe POSIX libc syscall; child was spawned with
+    // `process_group(0)` so `-pid_i32` targets its isolated process group (`pid > 1`).
+    unsafe {
+        if kill(-pid_i32, sig) != 0 {
+            let _ = kill(pid_i32, sig);
+        }
+    }
+}
+
 pub(super) fn send_graceful_terminate(pid: u32) {
     if pid == 0 {
         return;
     }
-    let mut sys = System::new();
-    let sys_pid = Pid::from_u32(pid);
-    sys.refresh_processes(ProcessesToUpdate::Some(&[sys_pid]), true);
-    if let Some(proc_ref) = sys.process(sys_pid) {
-        if proc_ref.kill_with(Signal::Term).is_none() {
+    #[cfg(unix)]
+    {
+        const SIGTERM: i32 = 15;
+        send_unix_process_group_signal(pid, SIGTERM);
+    }
+    #[cfg(not(unix))]
+    {
+        use sysinfo::Signal;
+        let mut sys = System::new();
+        let sys_pid = Pid::from_u32(pid);
+        sys.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[sys_pid]),
+            true,
+            ProcessRefreshKind::new(),
+        );
+        if let Some(proc_ref) = sys.process(sys_pid) {
+            if proc_ref.kill_with(Signal::Term).is_none() {
+                let _ = proc_ref.kill();
+            }
+        }
+    }
+}
+
+pub(super) fn send_force_kill(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        const SIGKILL: i32 = 9;
+        send_unix_process_group_signal(pid, SIGKILL);
+    }
+    #[cfg(not(unix))]
+    {
+        let mut sys = System::new();
+        let sys_pid = Pid::from_u32(pid);
+        sys.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[sys_pid]),
+            true,
+            ProcessRefreshKind::new(),
+        );
+        if let Some(proc_ref) = sys.process(sys_pid) {
             let _ = proc_ref.kill();
         }
     }
 }
 
-fn query_proc_start_time_ns(pid: u32) -> Option<i64> {
+/// Queries OS process creation time in nanoseconds using lightweight metadata refresh.
+pub fn query_proc_start_time_ns(pid: u32) -> Option<i64> {
     if pid == 0 {
         return None;
     }
     let mut sys = System::new();
     let sys_pid = Pid::from_u32(pid);
-    sys.refresh_processes(ProcessesToUpdate::Some(&[sys_pid]), true);
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[sys_pid]),
+        true,
+        ProcessRefreshKind::new(),
+    );
     sys.process(sys_pid)
+        .filter(|p| p.start_time() > 0)
         .map(|p| (p.start_time() as i64).saturating_mul(1_000_000_000))
 }

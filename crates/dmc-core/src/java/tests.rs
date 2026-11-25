@@ -213,6 +213,12 @@ fn extracts_verified_zip_runtime_and_sets_permissions() {
         writer
             .write_all(b"#!/bin/sh\necho java 25\n")
             .expect("write");
+        writer
+            .start_file("jdk-25/lib/jspawnhelper", options)
+            .expect("start jspawnhelper");
+        writer
+            .write_all(b"#!/bin/sh\necho helper\n")
+            .expect("write jspawnhelper");
         writer.finish().expect("finish zip");
     }
 
@@ -237,9 +243,19 @@ fn extracts_verified_zip_runtime_and_sets_permissions() {
             .permissions()
             .mode();
         assert_ne!(mode & 0o111, 0, "java binary must be executable on Unix");
+        let helper = dest.join("jdk-25/lib/jspawnhelper");
+        let helper_mode = std::fs::metadata(&helper)
+            .expect("jspawnhelper meta")
+            .permissions()
+            .mode();
+        assert_ne!(
+            helper_mode & 0o111,
+            0,
+            "lib/jspawnhelper must be executable on Unix"
+        );
     }
 
-    // Bad SHA-256 must be rejected.
+    // Bad SHA-256 must be rejected and preserve existing `dest`.
     let bad = extract_verified_runtime_archive(
         &zip_path,
         Some("0000000000000000000000000000000000000000000000000000000000000000"),
@@ -249,4 +265,139 @@ fn extracts_verified_zip_runtime_and_sets_permissions() {
     )
     .expect_err("bad sha256 must fail");
     assert_eq!(bad.code, ErrorCode::HashMismatch);
+    assert!(java_bin.is_file());
+}
+
+#[test]
+fn rejects_32bit_arch_prefers_specific_vendor_and_orders_versions_numerically() {
+    // Regression A10③: 32-bit x86/i686 must never be mislabeled as 64-bit X86_64.
+    for arch32 in ["x86", "i386", "i686", "arm", "armv7l"] {
+        let out = format!(
+            "Property settings:\n    java.version = 1.8.0_412\n    os.arch = {arch32}\njava version \"1.8.0_412\""
+        );
+        assert!(
+            parse_java_version_output(&out).is_none(),
+            "32-bit os.arch={arch32} must be rejected"
+        );
+    }
+
+    // Regression A10③: plain `java -version` without property lines still detects Temurin/Zulu over first-line `openjdk`.
+    let plain_temurin = r#"openjdk version "21.0.10" 2026-01-20 LTS
+OpenJDK Runtime Environment Temurin-21.0.10+7 (build 21.0.10+7-LTS)
+OpenJDK 64-Bit Server VM Temurin-21.0.10+7 (build 21.0.10+7-LTS, mixed mode)"#;
+    let parsed = parse_java_version_output(plain_temurin).expect("parse plain temurin");
+    assert_eq!(parsed.vendor, "Eclipse Adoptium");
+    assert_eq!(parsed.full_version, "21.0.10");
+
+    // Regression A10③: numeric version ordering (`21.0.10 > 21.0.9`, `25 > 25-ea`).
+    let mut j9 = sample_java(21, TargetArch::Arm64, true);
+    j9.full_version = "21.0.9".to_string();
+    let mut j10 = sample_java(21, TargetArch::Arm64, true);
+    j10.full_version = "21.0.10".to_string();
+
+    let req = JavaMatchRequest {
+        mc_version: "1.21.1".to_string(),
+        required_java_major: 21,
+        mojang_component: None,
+        host: HostPlatform::new(HostOs::MacOs, TargetArch::Arm64),
+    };
+    let plan = plan_java_runtime(&req, &[j9, j10]).expect("plan 21");
+    assert_eq!(
+        plan.existing_match.expect("matched").full_version,
+        "21.0.10"
+    );
+    assert_eq!(
+        compare_java_version_strings("25", "25-ea"),
+        std::cmp::Ordering::Greater
+    );
+}
+
+#[tokio::test]
+async fn mojang_runtime_manifest_blocks_symlink_escape_and_installs_concurrently() {
+    use axum::{routing::get, Router};
+    use sha1::{Digest as _, Sha1};
+    use std::collections::BTreeMap;
+    use tokio_util::sync::CancellationToken;
+
+    let java_bytes = b"#!/bin/sh\necho mojang-java\n";
+    let java_sha1 = hex::encode(Sha1::digest(java_bytes));
+
+    let router = Router::new().route(
+        "/bin/java",
+        get(|| async { &b"#!/bin/sh\necho mojang-java\n"[..] }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock");
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let evil_dest = tmp.path().join("evil_runtime");
+    let client = crate::net::NetClient::default().http().clone();
+
+    // Regression A10①: symlink target escaping `dest_dir` must fail with SandboxViolation and leave no `evil_dest`.
+    let mut evil_files = BTreeMap::new();
+    evil_files.insert(
+        "bin/escape".to_string(),
+        MojangRuntimeFileEntry {
+            entry_type: "link".to_string(),
+            executable: false,
+            target: Some("../../../etc/passwd".to_string()),
+            downloads: None,
+        },
+    );
+    let evil_err = install_mojang_runtime_manifest(
+        &client,
+        &MojangRuntimeFileManifest { files: evil_files },
+        &evil_dest,
+        HostOs::Linux,
+        CancellationToken::new(),
+    )
+    .await
+    .expect_err("escaping symlink must fail");
+    assert_eq!(evil_err.code, ErrorCode::SandboxViolation);
+    assert!(!evil_dest.exists());
+
+    // Valid manifest with internal relative symlink succeeds atomically.
+    let good_dest = tmp.path().join("good_runtime");
+    let mut good_files = BTreeMap::new();
+    good_files.insert(
+        "Contents/Home/bin/java".to_string(),
+        MojangRuntimeFileEntry {
+            entry_type: "file".to_string(),
+            executable: true,
+            target: None,
+            downloads: Some(MojangRuntimeFileDownloads {
+                raw: MojangRuntimeManifestRef {
+                    sha1: java_sha1,
+                    size: java_bytes.len() as u64,
+                    url: format!("http://{addr}/bin/java"),
+                },
+            }),
+        },
+    );
+    good_files.insert(
+        "Contents/MacOS/java_link".to_string(),
+        MojangRuntimeFileEntry {
+            entry_type: "link".to_string(),
+            executable: false,
+            target: Some("../Home/bin/java".to_string()),
+            downloads: None,
+        },
+    );
+    let installed_java = install_mojang_runtime_manifest(
+        &client,
+        &MojangRuntimeFileManifest { files: good_files },
+        &good_dest,
+        HostOs::MacOs,
+        CancellationToken::new(),
+    )
+    .await
+    .expect("valid mojang manifest installs cleanly");
+    assert!(installed_java.is_file());
+
+    srv.abort();
 }

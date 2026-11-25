@@ -108,7 +108,7 @@ impl MultiSourceDownloader {
             else {
                 return Err(last_error.unwrap_or_else(|| {
                     DmcError::network(format!(
-                        "No remaining mirror succeeded for {}",
+                        "No remaining eligible mirror succeeded for {}",
                         redact_url_userinfo(&item.url)
                     ))
                 }));
@@ -181,13 +181,9 @@ impl MultiSourceDownloader {
         if !item.allow_mirrors {
             let snap = active
                 .iter()
-                .find(|s| s.mirror.is_official() && !failed_mirrors.contains(s.mirror.id()))
-                .or_else(|| {
-                    active
-                        .iter()
-                        .find(|s| !failed_mirrors.contains(s.mirror.id()))
-                })?;
-            return Some((snap.clone(), item.url.clone()));
+                .find(|s| s.mirror.is_official() && !failed_mirrors.contains(s.mirror.id()))?;
+            let rewritten = snap.mirror.rewrite_url(&item.url, item.asset_kind)?;
+            return Some((snap.clone(), rewritten));
         }
 
         for snap in active {
@@ -199,9 +195,6 @@ impl MultiSourceDownloader {
             }
         }
 
-        let fallback_snap = active
-            .iter()
-            .find(|s| !failed_mirrors.contains(s.mirror.id()))?;
-        Some((fallback_snap.clone(), item.url.clone()))
+        None
     }
 }

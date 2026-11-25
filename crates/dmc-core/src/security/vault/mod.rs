@@ -1,9 +1,13 @@
-//! Authenticated, current-user credential storage. No decrypted snapshot is cached between calls.
+//! Authenticated, current-user credential storage (`credentials.enc`).
+//! 私有加密凭据保险箱：单把文件锁 + HKDF-SHA256 + XChaCha20-Poly1305，每次调用实时解密不驻留明文快照。
 
+mod batch;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
 mod windows;
+
+pub use batch::VaultOp;
 
 #[cfg(unix)]
 use unix::{create_private, open_private, prepare_app_dir};
@@ -11,6 +15,7 @@ use unix::{create_private, open_private, prepare_app_dir};
 use windows::{create_private, open_private, prepare_app_dir};
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -30,9 +35,9 @@ use crate::error::{DmcError, DmcResult, ErrorCode};
 use crate::types::RedactedSecret;
 
 #[cfg(unix)]
-const KEY_FILE: &str = "credentials.key";
+pub(super) const KEY_FILE: &str = "credentials.key";
 #[cfg(windows)]
-const KEY_FILE: &str = "credentials.key.dpapi";
+pub(super) const KEY_FILE: &str = "credentials.key.dpapi";
 const DATA_FILE: &str = "credentials.enc";
 const HEADER_LEN: usize = 45;
 const FORMAT: &[u8; 5] = b"DMCC\x01";
@@ -40,17 +45,24 @@ const HKDF_INFO: &[u8] = b"deepminecraft.credentials.v1";
 
 #[derive(Serialize, Deserialize, ZeroizeOnDrop)]
 #[serde(transparent)]
-struct StoredValue(String);
-type Entries = BTreeMap<String, StoredValue>;
-type MasterKey = Zeroizing<[u8; 32]>;
+pub(super) struct StoredValue(pub(super) String);
+pub(super) type Entries = BTreeMap<String, StoredValue>;
+pub(super) type MasterKey = Zeroizing<[u8; 32]>;
 
+#[derive(Clone)]
 pub struct CredentialVault {
-    dir: PathBuf,
-    redactor: Arc<Redactor>,
+    pub(super) dir: PathBuf,
+    pub(super) redactor: Arc<Redactor>,
+}
+
+impl fmt::Debug for CredentialVault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CredentialVault").finish_non_exhaustive()
+    }
 }
 
 impl CredentialVault {
-    /// Opens or initializes the vault and registers recovered values with the shared redactor.
+    /// Opens or initializes the vault and batch-registers recovered values with `redactor` once.
     pub fn open(app_dir: impl AsRef<Path>, redactor: Arc<Redactor>) -> DmcResult<Self> {
         prepare_app_dir(app_dir.as_ref())?;
         let vault = Self {
@@ -78,7 +90,12 @@ impl CredentialVault {
             other => other?,
         };
         if has_data {
-            vault.load(&key)?;
+            let entries = vault.load_entries(&key)?;
+            let batch: Vec<(&str, &str)> = entries
+                .values()
+                .map(|value| ("secret", value.0.as_str()))
+                .collect();
+            vault.redactor.register_batch(&batch);
         } else {
             vault.save(&key, &Entries::new())?;
         }
@@ -87,35 +104,25 @@ impl CredentialVault {
 
     pub fn get(&self, id: &str) -> DmcResult<Option<RedactedSecret>> {
         let _lock = self.lock()?;
-        let entries = self.load(&read_key(&self.dir.join(KEY_FILE))?)?;
-        Ok(entries
+        let entries = self.load_entries(&read_key(&self.dir.join(KEY_FILE))?)?;
+        let found = entries
             .get(id)
-            .map(|value| RedactedSecret::new(value.0.clone())))
+            .map(|value| RedactedSecret::new(value.0.clone()));
+        if let Some(secret) = &found {
+            self.redactor.register("secret", secret.expose_secret());
+        }
+        Ok(found)
     }
 
     pub fn set(&self, id: &str, value: RedactedSecret) -> DmcResult<()> {
-        self.redactor.register("secret", value.expose_secret());
-        let _lock = self.lock()?;
-        let key = read_key(&self.dir.join(KEY_FILE))?;
-        let mut entries = self.load(&key)?;
-        entries.insert(id.to_owned(), StoredValue(value.expose_secret().to_owned()));
-        self.save(&key, &entries)
+        self.update_batch(&[VaultOp::set(id, value)]).map(|_| ())
     }
 
     pub fn remove(&self, id: &str) -> DmcResult<bool> {
-        let _lock = self.lock()?;
-        let key = read_key(&self.dir.join(KEY_FILE))?;
-        let mut entries = self.load(&key)?;
-        let removed = entries.remove(id).is_some();
-        if removed {
-            self.save(&key, &entries)?;
-        }
-        Ok(removed)
+        Ok(self.update_batch(&[VaultOp::remove(id)])? > 0)
     }
 
-    // The lock inode is never replaced. Readers and writers open fresh handles, including when
-    // two launcher processes initialize the same directory at the same time.
-    fn lock(&self) -> DmcResult<File> {
+    pub(super) fn lock(&self) -> DmcResult<File> {
         let path = self.dir.join(".credentials.lock");
         let file = match open_private(&path) {
             Err(err) if err.code == ErrorCode::NotFound => match create_private(&path) {
@@ -129,7 +136,7 @@ impl CredentialVault {
         Ok(file)
     }
 
-    fn load(&self, key: &MasterKey) -> DmcResult<Entries> {
+    pub(super) fn load_entries(&self, key: &MasterKey) -> DmcResult<Entries> {
         let mut bytes = Vec::new();
         open_private(&self.dir.join(DATA_FILE))?.read_to_end(&mut bytes)?;
         if bytes.len() < HEADER_LEN + 16 || !bytes.starts_with(FORMAT) {
@@ -148,14 +155,10 @@ impl CredentialVault {
                 )
                 .map_err(|_| invalid_payload())?,
         );
-        let entries: Entries = serde_json::from_slice(&decoded).map_err(|_| invalid_payload())?;
-        for value in entries.values() {
-            self.redactor.register("secret", &value.0);
-        }
-        Ok(entries)
+        serde_json::from_slice(&decoded).map_err(|_| invalid_payload())
     }
 
-    fn save(&self, key: &MasterKey, entries: &Entries) -> DmcResult<()> {
+    pub(super) fn save(&self, key: &MasterKey, entries: &Entries) -> DmcResult<()> {
         let mut header = [0; HEADER_LEN];
         header[..5].copy_from_slice(FORMAT);
         random_bytes(&mut header[5..])?;
@@ -208,7 +211,7 @@ fn random_bytes(bytes: &mut [u8]) -> DmcResult<()> {
         .map_err(|_| DmcError::internal("System randomness unavailable"))
 }
 
-fn read_key(path: &Path) -> DmcResult<MasterKey> {
+pub(super) fn read_key(path: &Path) -> DmcResult<MasterKey> {
     let mut input = Zeroizing::new(Vec::new());
     open_private(path)?.read_to_end(&mut input)?;
     #[cfg(windows)]
@@ -231,9 +234,13 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> DmcResult<()> {
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&temp, path)?;
+        #[cfg(windows)]
+        windows::replace_file_write_through(&temp, path)?;
         #[cfg(unix)]
-        File::open(dir)?.sync_all()?;
+        {
+            fs::rename(&temp, path)?;
+            File::open(dir)?.sync_all()?;
+        }
         Ok(())
     })();
     if result.is_err() {
@@ -243,5 +250,5 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> DmcResult<()> {
 }
 
 #[cfg(test)]
-#[path = "tests/vault.rs"]
+#[path = "../tests/vault.rs"]
 mod tests;

@@ -1,3 +1,8 @@
+//! 统一结构化错误码与跨层错误转换（Unified error codes, CLI exit mapping & I/O/SQLite conversions）。
+//!
+//! 供 `dmc-core`、`dmc-ai`、`dmc-cli` 与桌面端共用，确保磁盘写满（`DISK_FULL`）、沙盒越界、
+//! L3 审批门禁等错误在所有出口保持一致的机器可读语义。
+
 use std::fmt;
 
 use schemars::JsonSchema;
@@ -191,10 +196,10 @@ impl DmcError {
 
 impl From<std::io::Error> for DmcError {
     fn from(err: std::io::Error) -> Self {
-        if err.kind() == std::io::ErrorKind::NotFound {
-            Self::not_found(err.to_string())
-        } else {
-            Self::internal(format!("I/O error: {err}"))
+        match err.kind() {
+            std::io::ErrorKind::NotFound => Self::not_found(err.to_string()),
+            std::io::ErrorKind::StorageFull => Self::disk_full(format!("Disk full: {err}")),
+            _ => Self::internal(format!("I/O error: {err}")),
         }
     }
 }
@@ -219,6 +224,36 @@ impl From<toml::ser::Error> for DmcError {
 
 impl From<rusqlite::Error> for DmcError {
     fn from(err: rusqlite::Error) -> Self {
-        Self::internal(format!("SQLite error: {err}"))
+        if matches!(
+            &err,
+            rusqlite::Error::SqliteFailure(ffi_err, _)
+                if ffi_err.code == rusqlite::ErrorCode::DiskFull
+        ) {
+            Self::disk_full(format!("SQLite disk full: {err}"))
+        } else {
+            Self::internal(format!("SQLite error: {err}"))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn io_storage_full_and_sqlite_disk_full_map_to_disk_full_code() {
+        let io_full = std::io::Error::new(std::io::ErrorKind::StorageFull, "no space left");
+        let mapped_io = DmcError::from(io_full);
+        assert_eq!(mapped_io.code, ErrorCode::DiskFull);
+
+        let sqlite_full = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
+            Some("database or disk is full".to_string()),
+        );
+        let mapped_sql = DmcError::from(sqlite_full);
+        assert_eq!(mapped_sql.code, ErrorCode::DiskFull);
+
+        let sqlite_other = rusqlite::Error::InvalidQuery;
+        assert_eq!(DmcError::from(sqlite_other).code, ErrorCode::InternalError);
     }
 }

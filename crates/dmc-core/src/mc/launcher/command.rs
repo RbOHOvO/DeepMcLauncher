@@ -88,13 +88,6 @@ pub fn supports_modern_quick_play(mc_version: &str) -> bool {
 }
 
 /// Assembles the full cross-platform Minecraft JVM command line.
-///
-/// Guarantees:
-/// - macOS automatically adds `-XstartOnFirstThread` without duplicates;
-/// - Windows automatically adds `-Dfile.encoding=UTF-8` without duplicates;
-/// - Quick-play switches cleanly between `--quickPlayMultiplayer` (1.20+/26.1) and `--server`/`--port` (<1.20);
-/// - Authlib-injector `auth.extra_jvm_args` and user JVM args are preserved;
-/// - Clones (`is_clone == true`) never invoke `[hooks]`.
 pub fn build_launch_command(input: &LaunchBuildInput<'_>) -> DmcResult<LaunchCommandSpec> {
     let has_custom_res =
         input.instance.runtime.window_width > 0 && input.instance.runtime.window_height > 0;
@@ -108,17 +101,13 @@ pub fn build_launch_command(input: &LaunchBuildInput<'_>) -> DmcResult<LaunchCom
         .filter(|s| !s.is_empty())
         .or_else(|| {
             let configured = input.instance.runtime.quick_play_server.trim();
-            if configured.is_empty() {
-                None
-            } else {
-                Some(configured)
-            }
+            (!configured.is_empty()).then_some(configured)
         });
     if quick_play_target.is_some() && supports_modern_quick_play(&input.instance.game.mc_version) {
         rule_ctx = rule_ctx.with_feature("is_quick_play_multiplayer", true);
     }
 
-    // 1. Assemble deduplicated classpath.
+    // 1. Assemble deduplicated classpath (skipping native-only classifier entries).
     let cp_sep = match input.host.os {
         HostOs::Windows => ";",
         HostOs::MacOs | HostOs::Linux => ":",
@@ -143,21 +132,29 @@ pub fn build_launch_command(input: &LaunchBuildInput<'_>) -> DmcResult<LaunchCom
         }
     }
     for lib in input.version.active_libraries(&rule_ctx) {
-        let rel = lib
-            .downloads
-            .as_ref()
-            .and_then(|d| d.artifact.as_ref())
-            .and_then(|a| a.path.clone())
-            .filter(|p| !p.is_empty())
-            .map(Ok)
-            .unwrap_or_else(|| maven_coord_to_rel_path(&lib.name))?;
-        push_cp(input.pool.library_path(&rel));
+        let rel_opt = match &lib.downloads {
+            Some(downloads) => match &downloads.artifact {
+                Some(artifact) => match &artifact.path {
+                    Some(p) if !p.is_empty() => Some(p.clone()),
+                    _ => Some(maven_coord_to_rel_path(&lib.name)?),
+                },
+                None if downloads.classifiers.is_empty() && lib.natives.is_empty() => {
+                    Some(maven_coord_to_rel_path(&lib.name)?)
+                }
+                None => None,
+            },
+            None => Some(maven_coord_to_rel_path(&lib.name)?),
+        };
+        if let Some(rel) = rel_opt {
+            push_cp(input.pool.library_path(&rel));
+        }
     }
     push_cp(input.pool.client_jar_path(&input.version.id));
     let classpath = cp_entries.join(cp_sep);
 
     // 2. Placeholder substitution map.
     let natives_dir = input.game_dir.join(".dmc").join("natives");
+    let natives_dir_str = natives_dir.to_string_lossy().into_owned();
     let asset_index_id = input
         .version
         .asset_index
@@ -168,10 +165,7 @@ pub fn build_launch_command(input: &LaunchBuildInput<'_>) -> DmcResult<LaunchCom
     let version_type = input.version.version_type.as_deref().unwrap_or("release");
 
     let mut vars: BTreeMap<&str, String> = BTreeMap::new();
-    vars.insert(
-        "${natives_directory}",
-        natives_dir.to_string_lossy().into_owned(),
-    );
+    vars.insert("${natives_directory}", natives_dir_str.clone());
     vars.insert("${launcher_name}", "DeepMinecraft".to_string());
     vars.insert("${launcher_version}", env!("CARGO_PKG_VERSION").to_string());
     vars.insert("${classpath}", classpath.clone());
@@ -226,15 +220,10 @@ pub fn build_launch_command(input: &LaunchBuildInput<'_>) -> DmcResult<LaunchCom
 
     let mut jvm_args: Vec<String> = vec![format!("-Xmx{memory_mb}M"), "-Xms512M".to_string()];
 
-    // Collect manifest, loader, auth, and user JVM args.
     let manifest_jvm = input.version.resolved_jvm_args(&rule_ctx);
-    let mut has_cp_flag = false;
+    let has_manifest_jvm = !manifest_jvm.is_empty();
     for raw in manifest_jvm {
-        let substituted = substitute_vars(&raw, &vars);
-        if substituted == "-cp" || substituted == "-classpath" {
-            has_cp_flag = true;
-        }
-        jvm_args.push(substituted);
+        jvm_args.push(substitute_vars(&raw, &vars));
     }
 
     if let Some(patch) = input.loader_patch {
@@ -242,13 +231,20 @@ pub fn build_launch_command(input: &LaunchBuildInput<'_>) -> DmcResult<LaunchCom
             jvm_args.push(substitute_vars(raw, &vars));
         }
     }
-
     for raw in &input.auth.extra_jvm_args {
         jvm_args.push(substitute_vars(raw, &vars));
     }
-
     for raw in &input.instance.runtime.extra_jvm_args {
         jvm_args.push(substitute_vars(raw, &vars));
+    }
+
+    // Legacy manifests (<= 1.12.2) omit `arguments.jvm` and require `-Djava.library.path` for LWJGL.
+    if !has_manifest_jvm
+        && !jvm_args
+            .iter()
+            .any(|a| a.starts_with("-Djava.library.path="))
+    {
+        jvm_args.push(format!("-Djava.library.path={natives_dir_str}"));
     }
 
     if !input.instance.runtime.window_title.trim().is_empty() {
@@ -272,6 +268,9 @@ pub fn build_launch_command(input: &LaunchBuildInput<'_>) -> DmcResult<LaunchCom
         jvm_args.insert(0, "-Dfile.encoding=UTF-8".to_string());
     }
 
+    let has_cp_flag = jvm_args
+        .iter()
+        .any(|a| matches!(a.as_str(), "-cp" | "-classpath" | "--class-path"));
     if !has_cp_flag {
         jvm_args.push("-cp".to_string());
         jvm_args.push(classpath);
@@ -327,21 +326,54 @@ pub fn build_launch_command(input: &LaunchBuildInput<'_>) -> DmcResult<LaunchCom
     })
 }
 
-fn substitute_vars(template: &str, vars: &BTreeMap<&str, String>) -> String {
-    let mut out = template.to_string();
-    for (key, value) in vars {
-        if out.contains(key) {
-            out = out.replace(key, value);
+/// Single-pass `${...}` placeholder expander (prevents second-order expansion of user values).
+pub(crate) fn substitute_vars(template: &str, vars: &BTreeMap<&str, String>) -> String {
+    if !template.contains("${") {
+        return template.to_string();
+    }
+    let mut out = String::with_capacity(template.len() + 32);
+    let mut rest = template;
+    while let Some(start) = rest.find("${") {
+        out.push_str(&rest[..start]);
+        let after_dollar = &rest[start..];
+        if let Some(end_brace) = after_dollar.find('}') {
+            let token = &after_dollar[..=end_brace];
+            if let Some(replacement) = vars.get(token) {
+                out.push_str(replacement);
+            } else {
+                out.push_str(token);
+            }
+            rest = &after_dollar[end_brace + 1..];
+        } else {
+            out.push_str(after_dollar);
+            return out;
         }
     }
+    out.push_str(rest);
     out
 }
 
-fn split_host_port(server: &str) -> (&str, u16) {
-    if let Some((host, port_str)) = server.rsplit_once(':') {
+/// Splits a Minecraft server address into `(host, port)`, supporting `[ipv6]:port` and bare IPv6.
+pub(crate) fn split_host_port(server: &str) -> (&str, u16) {
+    let trimmed = server.trim();
+    if let Some(after_bracket) = trimmed.strip_prefix('[') {
+        if let Some((ipv6_host, rest)) = after_bracket.split_once(']') {
+            if let Some(port_str) = rest.strip_prefix(':') {
+                if let Ok(port) = port_str.parse::<u16>() {
+                    return (ipv6_host, port);
+                }
+            }
+            return (ipv6_host, 25565);
+        }
+    }
+    // Unbracketed multi-colon strings are bare IPv6 literals (e.g. `::1`, `2001:db8::1`).
+    if trimmed.bytes().filter(|&b| b == b':').count() > 1 {
+        return (trimmed, 25565);
+    }
+    if let Some((host, port_str)) = trimmed.split_once(':') {
         if let Ok(port) = port_str.parse::<u16>() {
             return (host, port);
         }
     }
-    (server, 25565)
+    (trimmed, 25565)
 }

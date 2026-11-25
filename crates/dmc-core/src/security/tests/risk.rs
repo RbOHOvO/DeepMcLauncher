@@ -71,6 +71,27 @@ fn detects_hooks_inside_an_ordinary_config_update() {
     proposed.hooks.post_exit = "hook".into();
     assert_eq!(risk(&proposed, false), RiskLevel::Confirm);
     assert_eq!(risk(&proposed, true), RiskLevel::Confirm);
+
+    // A24: instance.create must inspect proposed [hooks] and reject blind NoPath classification.
+    assert!(evaluate_risk("instance.create", RiskTarget::NoPath).is_err());
+    assert_eq!(
+        evaluate_risk(
+            "instance.create",
+            RiskTarget::CreateInstance { proposed: &current },
+        )
+        .unwrap(),
+        RiskLevel::Safe
+    );
+    assert_eq!(
+        evaluate_risk(
+            "instance.create",
+            RiskTarget::CreateInstance {
+                proposed: &proposed,
+            },
+        )
+        .unwrap(),
+        RiskLevel::Confirm
+    );
 }
 
 #[test]

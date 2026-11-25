@@ -12,6 +12,7 @@ use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{DmcError, DmcResult};
+use crate::net::{redact_url_userinfo, sanitize_reqwest_error, NetClient, DEFAULT_REQUEST_TIMEOUT};
 
 pub use fabric::{FabricLoader, FABRIC_MAVEN_BASE_URL, FABRIC_META_BASE_URL};
 pub use neoforge::{
@@ -20,11 +21,10 @@ pub use neoforge::{
 };
 pub use vanilla::VanillaLoader;
 
+/// Returns a pre-configured `reqwest::Client` backed by [`NetClient::default`] (with polite
+/// `User-Agent`, connect timeout, and optional DoH resolver).
 pub(crate) fn default_http_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .user_agent(format!("DeepMinecraft/{}", env!("CARGO_PKG_VERSION")))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+    NetClient::default().http().clone()
 }
 
 pub(crate) async fn fetch_text_cancellable(
@@ -32,26 +32,36 @@ pub(crate) async fn fetch_text_cancellable(
     url: &str,
     cancel: &CancellationToken,
 ) -> DmcResult<String> {
-    let req_fut = async {
-        let resp = client
-            .get(url)
-            .send()
-            .await
-            .map_err(|err| DmcError::network(format!("GET {url} failed: {err}")))?;
-        if !resp.status().is_success() {
-            return Err(DmcError::network(format!(
-                "GET {url} returned HTTP {}",
-                resp.status()
+    let send_fut = client.get(url).timeout(DEFAULT_REQUEST_TIMEOUT).send();
+
+    let resp = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            return Err(DmcError::cancelled(format!(
+                "request cancelled: {}",
+                redact_url_userinfo(url)
             )));
         }
-        resp.text()
-            .await
-            .map_err(|err| DmcError::network(format!("reading response body from {url}: {err}")))
+        res = send_fut => res.map_err(|err| sanitize_reqwest_error("Loader metadata GET failed", &err))?,
     };
 
+    if !resp.status().is_success() {
+        return Err(DmcError::network(format!(
+            "GET {} returned HTTP {}",
+            redact_url_userinfo(url),
+            resp.status().as_u16()
+        )));
+    }
+
     tokio::select! {
-        _ = cancel.cancelled() => Err(DmcError::cancelled(format!("request cancelled: {url}"))),
-        res = req_fut => res,
+        biased;
+        _ = cancel.cancelled() => {
+            Err(DmcError::cancelled(format!(
+                "response body cancelled: {}",
+                redact_url_userinfo(url)
+            )))
+        }
+        res = resp.text() => res.map_err(|err| sanitize_reqwest_error("Reading loader metadata body failed", &err)),
     }
 }
 

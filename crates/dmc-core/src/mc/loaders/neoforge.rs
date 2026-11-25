@@ -1,4 +1,4 @@
-//! NeoForge 模组加载器 (`NeoForgeLoader`)：Maven `maven-metadata.xml` 解析、MC 版本前缀匹配与引导配置。
+//! NeoForge 模组加载器 (`NeoForgeLoader`)：Maven `maven-metadata.xml` 解析、两段/三段 MC 版本前缀匹配与引导配置。
 //! NeoForge mod loader backed by NeoForge Maven metadata and BootstrapLauncher profile generation.
 
 use std::path::PathBuf;
@@ -7,8 +7,9 @@ use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 
 use super::{default_http_client, fetch_text_cancellable, StandardProfileJson};
-use crate::error::{DmcError, DmcResult};
+use crate::error::{DmcError, DmcResult, ErrorCode};
 use crate::mc::manifest::maven_coord_to_rel_path;
+use crate::net::NetClient;
 use crate::traits::ModLoader;
 use crate::types::{
     LoaderInstallRequest, LoaderKind, LoaderLibrary, LoaderProfilePatch, LoaderVersion,
@@ -27,6 +28,13 @@ impl NeoForgeLoader {
     pub fn new() -> Self {
         Self {
             client: default_http_client(),
+            maven_base_url: NEOFORGE_MAVEN_BASE_URL.to_string(),
+        }
+    }
+
+    pub fn from_net_client(net_client: &NetClient) -> Self {
+        Self {
+            client: net_client.http().clone(),
             maven_base_url: NEOFORGE_MAVEN_BASE_URL.to_string(),
         }
     }
@@ -63,15 +71,23 @@ pub fn parse_maven_metadata_versions(xml: &str) -> Vec<String> {
     versions
 }
 
-/// Maps Minecraft version to NeoForge version prefix (e.g. `1.21.1` -> `21.1.`, `26.1` -> `26.1.`).
+/// Maps Minecraft version to NeoForge version prefix:
+/// - `1.21` (2-segment `1.X`) -> `21.0.` (never falsely matching `21.1.x` or `21.4.x`)
+/// - `1.21.1` (3-segment `1.X.Y`) -> `21.1.`
+/// - `26.1` (year-numbered release) -> `26.1.`
 pub fn neoforge_matches_mc_version(neoforge_version: &str, mc_version: &str) -> bool {
-    if mc_version.is_empty() {
+    let trimmed = mc_version.trim();
+    if trimmed.is_empty() {
         return true;
     }
-    let expected_prefix = if let Some(stripped) = mc_version.strip_prefix("1.") {
-        format!("{stripped}.")
+    let expected_prefix = if let Some(stripped) = trimmed.strip_prefix("1.") {
+        if stripped.contains('.') {
+            format!("{stripped}.")
+        } else {
+            format!("{stripped}.0.")
+        }
     } else {
-        format!("{mc_version}.")
+        format!("{trimmed}.")
     };
     neoforge_version.starts_with(&expected_prefix)
 }
@@ -126,36 +142,40 @@ impl ModLoader for NeoForgeLoader {
         let installer_url = format!("{base}/{rel}");
         let installer_path: PathBuf = req.pool_dir.join("libraries").join(&rel);
 
-        // Optional remote profile JSON check (allows mock or pre-extracted mirror profile).
+        // Optional remote profile JSON check (propagating `ErrorCode::Cancelled` explicitly).
         let profile_url = format!("{base}/net/neoforged/neoforge/{ver}/profile.json");
-        if let Ok(body) = fetch_text_cancellable(&self.client, &profile_url, &cancel).await {
-            if let Ok(profile) = serde_json::from_str::<StandardProfileJson>(&body) {
-                let mut libs = Vec::with_capacity(profile.libraries.len());
-                for lib in profile.libraries {
-                    let lib_rel = maven_coord_to_rel_path(&lib.name)?;
-                    let maven_root = lib.url.as_deref().unwrap_or(base).trim_end_matches('/');
-                    libs.push(LoaderLibrary {
-                        name: lib.name,
-                        path: req.pool_dir.join("libraries").join(&lib_rel),
-                        url: Some(format!("{maven_root}/{lib_rel}")),
-                        sha1: lib.sha1,
-                        size: lib.size,
+        match fetch_text_cancellable(&self.client, &profile_url, &cancel).await {
+            Ok(body) => {
+                if let Ok(profile) = serde_json::from_str::<StandardProfileJson>(&body) {
+                    let mut libs = Vec::with_capacity(profile.libraries.len());
+                    for lib in profile.libraries {
+                        let lib_rel = maven_coord_to_rel_path(&lib.name)?;
+                        let maven_root = lib.url.as_deref().unwrap_or(base).trim_end_matches('/');
+                        libs.push(LoaderLibrary {
+                            name: lib.name,
+                            path: req.pool_dir.join("libraries").join(&lib_rel),
+                            url: Some(format!("{maven_root}/{lib_rel}")),
+                            sha1: lib.sha1,
+                            size: lib.size,
+                        });
+                    }
+                    let (extra_jvm_args, extra_game_args) = match profile.arguments {
+                        Some(args) => (args.jvm, args.game),
+                        None => (Vec::new(), Vec::new()),
+                    };
+                    return Ok(LoaderProfilePatch {
+                        loader: LoaderKind::NeoForge,
+                        loader_version: ver.clone(),
+                        main_class: profile.main_class,
+                        libraries: libs,
+                        extra_jvm_args,
+                        extra_game_args,
+                        recommended_companion_mods: Vec::new(),
                     });
                 }
-                let (extra_jvm_args, extra_game_args) = match profile.arguments {
-                    Some(args) => (args.jvm, args.game),
-                    None => (Vec::new(), Vec::new()),
-                };
-                return Ok(LoaderProfilePatch {
-                    loader: LoaderKind::NeoForge,
-                    loader_version: ver.clone(),
-                    main_class: profile.main_class,
-                    libraries: libs,
-                    extra_jvm_args,
-                    extra_game_args,
-                    recommended_companion_mods: Vec::new(),
-                });
             }
+            Err(err) if err.code == ErrorCode::Cancelled => return Err(err),
+            Err(_) => {}
         }
 
         // Standard NeoForge BootstrapLauncher profile referencing the installer artifact.

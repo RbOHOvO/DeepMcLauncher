@@ -196,8 +196,92 @@ pub(super) fn sync_dir(path: &Path) -> DmcResult<()> {
     #[cfg(unix)]
     File::open(path)?.sync_all()?;
     #[cfg(windows)]
-    let _ = path; // Win32 lacks a general unprivileged directory fsync.
+    let _ = path; // Windows durability relies on MoveFileExW(..., MOVEFILE_WRITE_THROUGH).
     Ok(())
+}
+
+/// Removes a verified directory tree (such as an unpublished `.deleting-<uuid>` tombstone),
+/// clearing read-only attributes on regular entries and retrying transient sharing locks if needed.
+pub(super) fn remove_dir_all_resilient(path: &Path) -> io::Result<()> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    if is_link(&meta) || !meta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Refusing to recursively remove non-directory or reparse/symlink target",
+        ));
+    }
+
+    let delays_ms = [0_u64, 50, 100, 200];
+    let mut last_err = None;
+    for (attempt, delay_ms) in delays_ms.into_iter().enumerate() {
+        if delay_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+        }
+        match fs::remove_dir_all(path) {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => {
+                if attempt == 0 && err.kind() == io::ErrorKind::PermissionDenied {
+                    let _ = clear_readonly_recursive(path);
+                }
+                last_err = Some(err);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| io::Error::other("remove_dir_all_resilient failed")))
+}
+
+fn clear_readonly_recursive(dir: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(dir)?;
+    if is_link(&meta) {
+        return Ok(());
+    }
+    set_writable(dir, &meta);
+    if meta.is_dir() {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let child = entry.path();
+            let Ok(child_meta) = fs::symlink_metadata(&child) else {
+                continue;
+            };
+            if is_link(&child_meta) {
+                continue;
+            }
+            if child_meta.is_dir() {
+                let _ = clear_readonly_recursive(&child);
+            } else {
+                set_writable(&child, &child_meta);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::permissions_set_readonly_false)]
+fn set_writable(path: &Path, meta: &fs::Metadata) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode();
+        let target_mode = if meta.is_dir() {
+            mode | 0o700
+        } else {
+            mode | 0o600
+        };
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(target_mode));
+    }
+    #[cfg(not(unix))]
+    {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            perms.set_readonly(false);
+            let _ = fs::set_permissions(path, perms);
+        }
+    }
 }
 
 // O_NOFOLLOW differs between the supported Unix targets.

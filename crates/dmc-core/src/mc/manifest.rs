@@ -1,14 +1,14 @@
-//! Mojang 官方版本清单（`version_manifest_v2.json` / `<id>.json`）数据模型、OS 规则求值器与 Maven 坐标映射。
-//! Mojang version manifest models, OS/feature rule evaluation, and Maven coordinate path resolution.
+//! Mojang 官方版本清单（`version_manifest_v2.json` / `<id>.json`）数据模型与参数展开。
+//! Mojang version manifest models (`VersionManifestV2`, `VersionJson`, `AssetIndexJson`).
 
 use std::collections::BTreeMap;
 
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-use crate::error::{DmcError, DmcResult};
-use crate::java::platform::{HostOs, HostPlatform};
+use crate::java::platform::HostOs;
 use crate::types::TargetArch;
+
+pub use crate::mc::rules::{evaluate_rules, maven_coord_to_rel_path, RuleContext};
 
 /// Official Mojang `version_manifest_v2.json` endpoint.
 pub const MOJANG_VERSION_MANIFEST_V2_URL: &str =
@@ -191,84 +191,6 @@ pub struct AssetObject {
     pub size: u64,
 }
 
-/// Evaluation context for Mojang `rules` arrays on libraries and launch arguments.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RuleContext {
-    pub platform: HostPlatform,
-    pub os_version: Option<String>,
-    pub features: BTreeMap<String, bool>,
-}
-
-impl RuleContext {
-    pub fn for_platform(platform: HostPlatform) -> Self {
-        Self {
-            platform,
-            os_version: None,
-            features: BTreeMap::new(),
-        }
-    }
-
-    pub fn with_feature(mut self, key: impl Into<String>, enabled: bool) -> Self {
-        self.features.insert(key.into(), enabled);
-        self
-    }
-
-    pub fn matches_os(&self, os_rule: &OsRuleSpec) -> bool {
-        if let Some(ref name) = os_rule.name {
-            if !name.eq_ignore_ascii_case(self.platform.os.mojang_os_name()) {
-                return false;
-            }
-        }
-
-        if let Some(ref arch) = os_rule.arch {
-            let matches_arch = match arch.to_ascii_lowercase().as_str() {
-                "arm64" | "aarch64" => self.platform.arch == TargetArch::Arm64,
-                "x86_64" | "x64" | "amd64" => self.platform.arch == TargetArch::X86_64,
-                "x86" => false,
-                _ => false,
-            };
-            if !matches_arch {
-                return false;
-            }
-        }
-
-        if let Some(ref ver_pattern) = os_rule.version {
-            let Some(ref actual_ver) = self.os_version else {
-                return false;
-            };
-            let Ok(re) = Regex::new(ver_pattern) else {
-                return false;
-            };
-            if !re.is_match(actual_ver) {
-                return false;
-            }
-        }
-
-        true
-    }
-}
-
-/// Evaluates Mojang rule arrays (`allow` / `disallow`). Empty rules default to allowed.
-pub fn evaluate_rules(rules: &[ManifestRule], ctx: &RuleContext) -> bool {
-    if rules.is_empty() {
-        return true;
-    }
-
-    let mut allowed = false;
-    for rule in rules {
-        let os_ok = rule.os.as_ref().is_none_or(|os| ctx.matches_os(os));
-        let features_ok = rule
-            .features
-            .iter()
-            .all(|(k, expected)| ctx.features.get(k).copied().unwrap_or(false) == *expected);
-
-        if os_ok && features_ok {
-            allowed = rule.action.eq_ignore_ascii_case("allow");
-        }
-    }
-    allowed
-}
-
 impl VersionJson {
     /// Returns metadata-driven Java major version (reads `javaVersion.majorVersion`; falls back
     /// to 8 only for pre-1.17 manifests that omit `javaVersion`).
@@ -313,20 +235,31 @@ impl VersionJson {
         Vec::new()
     }
 
+    /// Resolves `(classifier, artifact)` for a library's OS native classifier, if any.
+    pub fn resolve_native_classifier_and_artifact(
+        lib: &VersionLibrary,
+        os: HostOs,
+        arch: TargetArch,
+    ) -> Option<(String, &ArtifactDownload)> {
+        let raw_classifier = lib.natives.get(os.mojang_os_name())?;
+        let arch_bits = match arch {
+            TargetArch::Arm64 | TargetArch::X86_64 => "64",
+        };
+        let classifier = raw_classifier.replace("${arch}", arch_bits);
+        let artifact = lib
+            .downloads
+            .as_ref()
+            .and_then(|d| d.classifiers.get(&classifier))?;
+        Some((classifier, artifact))
+    }
+
     /// Resolves the native classifier artifact for a library on the current OS, if any.
     pub fn resolve_native_artifact(
         lib: &VersionLibrary,
         os: HostOs,
         arch: TargetArch,
     ) -> Option<&ArtifactDownload> {
-        let raw_classifier = lib.natives.get(os.mojang_os_name())?;
-        let arch_bits = match arch {
-            TargetArch::Arm64 | TargetArch::X86_64 => "64",
-        };
-        let classifier = raw_classifier.replace("${arch}", arch_bits);
-        lib.downloads
-            .as_ref()
-            .and_then(|d| d.classifiers.get(&classifier))
+        Self::resolve_native_classifier_and_artifact(lib, os, arch).map(|(_, a)| a)
     }
 }
 
@@ -346,30 +279,4 @@ fn expand_argument_specs(specs: &[ArgumentSpec], ctx: &RuleContext) -> Vec<Strin
         }
     }
     out
-}
-
-/// Converts a Maven coordinate (`group:artifact:version[:classifier][@ext]`) to a relative pool path.
-pub fn maven_coord_to_rel_path(coord: &str) -> DmcResult<String> {
-    let (main, ext) = match coord.split_once('@') {
-        Some((m, e)) if !e.is_empty() => (m, e),
-        _ => (coord, "jar"),
-    };
-
-    let parts: Vec<&str> = main.split(':').collect();
-    if parts.len() < 3 || parts.len() > 4 {
-        return Err(DmcError::invalid_params(format!(
-            "invalid Maven coordinate: {coord}"
-        )));
-    }
-
-    let group_path = parts[0].replace('.', "/");
-    let artifact = parts[1];
-    let version = parts[2];
-    let filename = if parts.len() == 4 {
-        format!("{artifact}-{version}-{}.{ext}", parts[3])
-    } else {
-        format!("{artifact}-{version}.{ext}")
-    };
-
-    Ok(format!("{group_path}/{artifact}/{version}/{filename}"))
 }

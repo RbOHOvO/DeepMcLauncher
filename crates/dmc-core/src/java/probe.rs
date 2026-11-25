@@ -1,18 +1,41 @@
-//! 本机与 `<DataRoot>/pool/runtimes/` 公共池 Java 可执行文件扫描及 `java -version` 输出解析。
-//! Local and managed Java binary discovery and version output parsing.
+//! 本机与 `<DataRoot>/pool/runtimes/` 公共池 Java 并发扫描、Homebrew 预滤及 64 位版本解析。
+//! Concurrent local/managed Java binary discovery, Homebrew pre-filtering, and 64-bit version parsing.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::time::Duration;
 
+use futures_util::stream::{self, StreamExt};
 use tokio::process::Command;
 
 use crate::error::{DmcError, DmcResult};
+use crate::java::archive::collect_java_binaries_under;
+use crate::java::matcher::compare_java_version_strings;
 use crate::types::{JavaRuntimeInfo, TargetArch};
 
 pub use super::platform::{
     detect_rosetta_status, HostOs, HostPlatform, RosettaStatus, ROSETTA_INSTALL_CMD,
 };
+
+const PROBE_CONCURRENCY: usize = 4;
+
+#[cfg(target_os = "macos")]
+const HOMEBREW_JAVA_KEYWORDS: &[&str] = &[
+    "openjdk",
+    "java",
+    "jdk",
+    "jre",
+    "temurin",
+    "adoptium",
+    "zulu",
+    "graalvm",
+    "corretto",
+    "liberica",
+    "dragonwell",
+    "jbr",
+    "sapmachine",
+];
 
 /// Parsed fields from `java -version` or `java -XshowSettings:properties -version`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,6 +44,13 @@ pub struct ParsedJavaVersion {
     pub full_version: String,
     pub arch: Option<TargetArch>,
     pub vendor: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArchClassification {
+    Supported(TargetArch),
+    Unsupported32Bit,
+    Unknown,
 }
 
 /// Parses a Java version string such as `"1.8.0_412"`, `"17.0.12"`, `"21.0.5"`, or `"25.0.1"`.
@@ -42,16 +72,22 @@ pub fn parse_java_major_from_version_str(version: &str) -> Option<u32> {
 }
 
 /// Parses stdout/stderr from `java -version` or `java -XshowSettings:properties -version`.
+///
+/// Rejects 32-bit JVMs (`x86`/`i386`/`i686`/`arm`/`32-Bit VM`) so they are never misidentified as
+/// 64-bit runtimes, and prioritizes specific distribution vendors (`Temurin`, `Zulu`, etc.) over
+/// generic first-line `openjdk` headers.
 pub fn parse_java_version_output(output: &str) -> Option<ParsedJavaVersion> {
     let mut full_version: Option<String> = None;
     let mut arch: Option<TargetArch> = None;
-    let mut vendor: Option<String> = None;
+    let mut saw_32bit = false;
+    let mut prop_vendor: Option<String> = None;
+    let mut specific_vendor: Option<&'static str> = None;
+    let mut generic_openjdk = false;
 
     for raw_line in output.lines() {
         let line = raw_line.trim();
         let lower = line.to_ascii_lowercase();
 
-        // `java -XshowSettings:properties -version` properties lines.
         if let Some(val) = line.strip_prefix("java.version =") {
             let v = val.trim().to_string();
             if !v.is_empty() {
@@ -60,20 +96,27 @@ pub fn parse_java_version_output(output: &str) -> Option<ParsedJavaVersion> {
             continue;
         }
         if let Some(val) = line.strip_prefix("os.arch =") {
-            arch = parse_arch_token(val.trim());
+            match classify_arch_token(val.trim()) {
+                ArchClassification::Supported(a) => arch = Some(a),
+                ArchClassification::Unsupported32Bit => saw_32bit = true,
+                ArchClassification::Unknown => {}
+            }
+            continue;
+        }
+        if let Some(val) = line.strip_prefix("sun.arch.data.model =") {
+            if val.trim() == "32" {
+                saw_32bit = true;
+            }
             continue;
         }
         if let Some(val) = line.strip_prefix("java.vendor =") {
             let v = val.trim().to_string();
             if !v.is_empty() {
-                vendor = Some(v);
+                prop_vendor = Some(v);
             }
             continue;
         }
 
-        // Standard `java -version` header line, e.g.:
-        // `openjdk version "25.0.1" 2025-10-21 LTS`
-        // `java version "1.8.0_412"`
         if full_version.is_none() && lower.contains("version \"") {
             if let Some(start) = line.find('"') {
                 let after = &line[start + 1..];
@@ -86,6 +129,9 @@ pub fn parse_java_version_output(output: &str) -> Option<ParsedJavaVersion> {
             }
         }
 
+        if lower.contains("32-bit") {
+            saw_32bit = true;
+        }
         if arch.is_none() {
             if lower.contains("aarch64") || lower.contains("arm64") {
                 arch = Some(TargetArch::Arm64);
@@ -94,45 +140,76 @@ pub fn parse_java_version_output(output: &str) -> Option<ParsedJavaVersion> {
             }
         }
 
-        if vendor.is_none() {
-            if lower.contains("temurin") || lower.contains("adoptium") {
-                vendor = Some("Eclipse Adoptium".to_string());
-            } else if lower.contains("zulu") {
-                vendor = Some("Azul Zulu".to_string());
-            } else if lower.contains("microsoft") {
-                vendor = Some("Microsoft".to_string());
-            } else if lower.contains("graalvm") {
-                vendor = Some("GraalVM".to_string());
-            } else if lower.contains("corretto") {
-                vendor = Some("Amazon Corretto".to_string());
-            } else if lower.contains("openjdk") {
-                vendor = Some("OpenJDK".to_string());
-            } else if lower.contains("java(tm)") || lower.contains("oracle") {
-                vendor = Some("Oracle".to_string());
-            }
+        if specific_vendor.is_none() {
+            specific_vendor = detect_specific_vendor(&lower);
         }
+        if lower.contains("openjdk") {
+            generic_openjdk = true;
+        }
+    }
+
+    if saw_32bit {
+        return None;
     }
 
     let full_version = full_version?;
     let major_version = parse_java_major_from_version_str(&full_version)?;
 
+    let vendor = match prop_vendor {
+        Some(v) if !v.eq_ignore_ascii_case("openjdk") && !v.eq_ignore_ascii_case("n/a") => v,
+        _ => specific_vendor
+            .map(str::to_string)
+            .or_else(|| generic_openjdk.then(|| "OpenJDK".to_string()))
+            .or(prop_vendor)
+            .unwrap_or_else(|| "Unknown".to_string()),
+    };
+
     Some(ParsedJavaVersion {
         major_version,
         full_version,
         arch,
-        vendor: vendor.unwrap_or_else(|| "Unknown".to_string()),
+        vendor,
     })
 }
 
-fn parse_arch_token(token: &str) -> Option<TargetArch> {
-    match token.trim().to_ascii_lowercase().as_str() {
-        "aarch64" | "arm64" => Some(TargetArch::Arm64),
-        "x86_64" | "amd64" | "x64" | "x86" | "i386" | "i686" => Some(TargetArch::X86_64),
-        _ => None,
+fn detect_specific_vendor(lower: &str) -> Option<&'static str> {
+    if lower.contains("temurin") || lower.contains("adoptium") {
+        Some("Eclipse Adoptium")
+    } else if lower.contains("zulu") || lower.contains("azul") {
+        Some("Azul Zulu")
+    } else if lower.contains("liberica") || lower.contains("bellsoft") {
+        Some("BellSoft Liberica")
+    } else if lower.contains("microsoft") {
+        Some("Microsoft")
+    } else if lower.contains("graalvm") {
+        Some("GraalVM")
+    } else if lower.contains("corretto") {
+        Some("Amazon Corretto")
+    } else if lower.contains("jetbrains") {
+        Some("JetBrains")
+    } else if lower.contains("dragonwell") {
+        Some("Alibaba Dragonwell")
+    } else if lower.contains("sapmachine") {
+        Some("SAP SapMachine")
+    } else if lower.contains("java(tm)") || lower.contains("oracle") {
+        Some("Oracle")
+    } else {
+        None
     }
 }
 
-/// Probes a single Java executable by running `java -XshowSettings:properties -version`.
+fn classify_arch_token(token: &str) -> ArchClassification {
+    match token.trim().to_ascii_lowercase().as_str() {
+        "aarch64" | "arm64" => ArchClassification::Supported(TargetArch::Arm64),
+        "x86_64" | "amd64" | "x64" => ArchClassification::Supported(TargetArch::X86_64),
+        "x86" | "i386" | "i486" | "i586" | "i686" | "x86_32" | "arm" | "armv7" | "armv7l"
+        | "ppc" => ArchClassification::Unsupported32Bit,
+        _ => ArchClassification::Unknown,
+    }
+}
+
+/// Probes a single Java executable by running `java -XshowSettings:properties -version`
+/// with `.kill_on_drop(true)` and Windows `CREATE_NO_WINDOW`.
 pub async fn probe_java_binary(
     java_path: &Path,
     managed_by_dmc: bool,
@@ -144,25 +221,31 @@ pub async fn probe_java_binary(
         )));
     }
 
-    let output = tokio::time::timeout(
-        Duration::from_secs(5),
-        Command::new(java_path)
-            .args(["-XshowSettings:properties", "-version"])
-            .output(),
-    )
-    .await
-    .map_err(|_| {
-        DmcError::internal(format!(
-            "timed out probing Java executable: {}",
-            java_path.display()
-        ))
-    })?
-    .map_err(|err| {
-        DmcError::internal(format!(
-            "failed to execute Java binary {}: {err}",
-            java_path.display()
-        ))
-    })?;
+    let mut cmd = Command::new(java_path);
+    cmd.args(["-XshowSettings:properties", "-version"])
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let output = tokio::time::timeout(Duration::from_secs(5), cmd.output())
+        .await
+        .map_err(|_| {
+            DmcError::internal(format!(
+                "timed out probing Java executable: {}",
+                java_path.display()
+            ))
+        })?
+        .map_err(|err| {
+            DmcError::internal(format!(
+                "failed to execute Java binary {}: {err}",
+                java_path.display()
+            ))
+        })?;
 
     let mut combined = String::from_utf8_lossy(&output.stderr).into_owned();
     if !output.stdout.is_empty() {
@@ -172,7 +255,7 @@ pub async fn probe_java_binary(
 
     let parsed = parse_java_version_output(&combined).ok_or_else(|| {
         DmcError::invalid_params(format!(
-            "unable to parse Java version output from {}",
+            "unsupported or unparseable Java version output from {}",
             java_path.display()
         ))
     })?;
@@ -209,7 +292,7 @@ pub fn discover_java_candidates(data_root: Option<&Path>) -> Vec<(PathBuf, bool)
     // 1. DMC-managed runtimes pool (`<DataRoot>/pool/runtimes/`).
     if let Some(root) = data_root {
         let runtimes_dir = root.join("pool").join("runtimes");
-        for found in find_java_binaries_under(&runtimes_dir, exe_name, 5) {
+        for found in collect_java_binaries_under(&runtimes_dir, exe_name, 5, false) {
             push_candidate(found, true);
         }
     }
@@ -230,17 +313,29 @@ pub fn discover_java_candidates(data_root: Option<&Path>) -> Vec<(PathBuf, bool)
     // 4. OS-specific standard JVM install roots.
     #[cfg(target_os = "macos")]
     {
-        let mut roots = vec![
-            PathBuf::from("/Library/Java/JavaVirtualMachines"),
-            PathBuf::from("/opt/homebrew/opt"),
-            PathBuf::from("/usr/local/opt"),
-        ];
+        let mut jvm_roots = vec![PathBuf::from("/Library/Java/JavaVirtualMachines")];
         if let Some(home) = std::env::var_os("HOME") {
-            roots.push(PathBuf::from(home).join("Library/Java/JavaVirtualMachines"));
+            jvm_roots.push(PathBuf::from(home).join("Library/Java/JavaVirtualMachines"));
         }
-        for root in roots {
-            for found in find_java_binaries_under(&root, exe_name, 4) {
+        for root in jvm_roots {
+            for found in collect_java_binaries_under(&root, exe_name, 4, false) {
                 push_candidate(found, false);
+            }
+        }
+        for brew_opt in [Path::new("/opt/homebrew/opt"), Path::new("/usr/local/opt")] {
+            if let Ok(entries) = std::fs::read_dir(brew_opt) {
+                for entry in entries.flatten() {
+                    let name_lower = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                    if HOMEBREW_JAVA_KEYWORDS
+                        .iter()
+                        .any(|kw| name_lower.contains(kw))
+                    {
+                        for found in collect_java_binaries_under(&entry.path(), exe_name, 3, false)
+                        {
+                            push_candidate(found, false);
+                        }
+                    }
+                }
             }
         }
     }
@@ -252,9 +347,10 @@ pub fn discover_java_candidates(data_root: Option<&Path>) -> Vec<(PathBuf, bool)
             PathBuf::from(r"C:\Program Files\Eclipse Adoptium"),
             PathBuf::from(r"C:\Program Files\Microsoft"),
             PathBuf::from(r"C:\Program Files\Zulu"),
+            PathBuf::from(r"C:\Program Files\BellSoft"),
         ];
         for root in roots {
-            for found in find_java_binaries_under(&root, exe_name, 3) {
+            for found in collect_java_binaries_under(&root, exe_name, 3, false) {
                 push_candidate(found, false);
             }
         }
@@ -264,7 +360,7 @@ pub fn discover_java_candidates(data_root: Option<&Path>) -> Vec<(PathBuf, bool)
     {
         let roots = [PathBuf::from("/usr/lib/jvm"), PathBuf::from("/usr/java")];
         for root in roots {
-            for found in find_java_binaries_under(&root, exe_name, 3) {
+            for found in collect_java_binaries_under(&root, exe_name, 3, false) {
                 push_candidate(found, false);
             }
         }
@@ -273,62 +369,27 @@ pub fn discover_java_candidates(data_root: Option<&Path>) -> Vec<(PathBuf, bool)
     results
 }
 
-fn find_java_binaries_under(dir: &Path, exe_name: &str, max_depth: usize) -> Vec<PathBuf> {
-    let mut found = Vec::new();
-    collect_java_recursive(dir, exe_name, 0, max_depth, &mut found);
-    found
-}
-
-fn collect_java_recursive(
-    dir: &Path,
-    exe_name: &str,
-    depth: usize,
-    max_depth: usize,
-    out: &mut Vec<PathBuf>,
-) {
-    if depth > max_depth || !dir.is_dir() {
-        return;
-    }
-
-    let direct_bin = dir.join("bin").join(exe_name);
-    if direct_bin.is_file() {
-        out.push(direct_bin);
-        return;
-    }
-
-    let mac_bundle_bin = dir.join("Contents").join("Home").join("bin").join(exe_name);
-    if mac_bundle_bin.is_file() {
-        out.push(mac_bundle_bin);
-        return;
-    }
-
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            collect_java_recursive(&path, exe_name, depth + 1, max_depth, out);
-        }
-    }
-}
-
-/// Scans all local and managed Java runtimes and returns valid `JavaRuntimeInfo` items.
+/// Scans all local and managed Java runtimes off the async thread (`spawn_blocking` discovery +
+/// `buffer_unordered(4)` concurrent probes) and returns deterministically sorted runtimes.
 pub async fn scan_local_javas(data_root: Option<&Path>) -> Vec<JavaRuntimeInfo> {
-    let candidates = discover_java_candidates(data_root);
-    let mut runtimes = Vec::new();
+    let root_owned = data_root.map(Path::to_path_buf);
+    let candidates =
+        tokio::task::spawn_blocking(move || discover_java_candidates(root_owned.as_deref()))
+            .await
+            .unwrap_or_default();
 
-    for (path, managed) in candidates {
-        if let Ok(info) = probe_java_binary(&path, managed).await {
-            runtimes.push(info);
-        }
-    }
+    let mut runtimes: Vec<JavaRuntimeInfo> = stream::iter(candidates)
+        .map(|(path, managed)| async move { probe_java_binary(&path, managed).await.ok() })
+        .buffer_unordered(PROBE_CONCURRENCY)
+        .filter_map(|opt| async move { opt })
+        .collect()
+        .await;
 
     runtimes.sort_by(|a, b| {
         b.managed_by_dmc
             .cmp(&a.managed_by_dmc)
             .then_with(|| b.major_version.cmp(&a.major_version))
+            .then_with(|| compare_java_version_strings(&b.full_version, &a.full_version))
             .then_with(|| a.path.cmp(&b.path))
     });
     runtimes

@@ -243,6 +243,30 @@ pub(super) fn unprotect_key(blob: &[u8]) -> DmcResult<Zeroizing<Vec<u8>>> {
     dpapi(blob, false)
 }
 
+pub(super) fn replace_file_write_through(from: &Path, to: &Path) -> io::Result<()> {
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(src: *const u16, dst: *const u16, flags: u32) -> i32;
+    }
+
+    let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+    let (src, dst) = (wide(from), wide(to));
+    if unsafe {
+        MoveFileExW(
+            src.as_ptr(),
+            dst.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 fn dpapi(bytes: &[u8], protect: bool) -> DmcResult<Zeroizing<Vec<u8>>> {
     let input = CRYPT_INTEGER_BLOB {
         cbData: bytes

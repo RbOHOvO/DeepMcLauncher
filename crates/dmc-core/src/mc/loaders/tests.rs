@@ -149,6 +149,36 @@ async fn neoforge_loader_parses_maven_metadata_and_builds_profile() {
         "cpw.mods.bootstraplauncher.BootstrapLauncher"
     );
     assert!(patch.extra_game_args.contains(&"21.1.90".to_string()));
+
+    // Regression A9: 2-segment MC `1.21` must normalize to `21.0.`, never matching `21.1.x`!
+    assert!(neoforge_matches_mc_version("21.0.167", "1.21"));
+    assert!(!neoforge_matches_mc_version("21.1.90", "1.21"));
+    assert!(!neoforge_matches_mc_version("21.4.12", "1.21"));
+    let v121_zero = loader
+        .list_versions("1.21", CancellationToken::new())
+        .await
+        .expect("list neoforge 1.21");
+    assert!(
+        v121_zero.is_empty(),
+        "21.1.x entries must not match MC 1.21"
+    );
+
+    // Regression A9: pre-cancelled token must return ErrorCode::Cancelled, not silently fall back.
+    let pre_cancelled = CancellationToken::new();
+    pre_cancelled.cancel();
+    let cancel_err = loader
+        .install_profile(
+            &LoaderInstallRequest {
+                mc_version: "1.21.1".to_string(),
+                loader_version: "21.1.90".to_string(),
+                pool_dir: PathBuf::from("/tmp/pool"),
+                java_path: None,
+            },
+            pre_cancelled,
+        )
+        .await
+        .expect_err("cancelled install_profile must error");
+    assert_eq!(cancel_err.code, crate::error::ErrorCode::Cancelled);
 }
 
 #[tokio::test]
@@ -188,7 +218,32 @@ async fn vanilla_loader_fetches_mock_manifest_and_version_json() {
                     "id": "26.1",
                     "mainClass": "net.minecraft.client.main.Main",
                     "assets": "26",
-                    "javaVersion": { "component": "java-runtime-epsilon", "majorVersion": 25 }
+                    "javaVersion": { "component": "java-runtime-epsilon", "majorVersion": 25 },
+                    "libraries": [
+                        {
+                            "name": "com.mojang:brigadier:1.0.18",
+                            "downloads": {
+                                "artifact": {
+                                    "path": "com/mojang/brigadier/1.0.18/brigadier-1.0.18.jar",
+                                    "sha1": "1111111111111111111111111111111111111111",
+                                    "size": 64,
+                                    "url": "https://libraries.minecraft.net/com/mojang/brigadier/1.0.18/brigadier-1.0.18.jar"
+                                }
+                            }
+                        },
+                        {
+                            "name": "com.example:never-matching-os:1.0",
+                            "rules": [{ "action": "allow", "os": { "name": "solaris" } }],
+                            "downloads": {
+                                "artifact": {
+                                    "path": "com/example/never-matching-os/1.0/never-matching-os-1.0.jar",
+                                    "sha1": "2222222222222222222222222222222222222222",
+                                    "size": 64,
+                                    "url": "https://libraries.minecraft.net/com/example/never-matching-os/1.0/never-matching-os-1.0.jar"
+                                }
+                            }
+                        }
+                    ]
                 }"#
             }),
         );
@@ -230,4 +285,10 @@ async fn vanilla_loader_fetches_mock_manifest_and_version_json() {
         .await
         .expect("install vanilla profile");
     assert_eq!(patch.main_class, "net.minecraft.client.main.Main");
+    assert_eq!(
+        patch.libraries.len(),
+        1,
+        "VanillaLoader::install_profile must filter out non-matching OS rules"
+    );
+    assert_eq!(patch.libraries[0].name, "com.mojang:brigadier:1.0.18");
 }

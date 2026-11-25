@@ -1,4 +1,5 @@
 //! One-shot browser login with a loopback callback, PKCE S256 and state validation.
+//! 微软本机回环浏览器登录：对缺失或不匹配 `state` 的误访问返回 400 并继续监听，直至匹配授权回调或超时取消。
 
 use std::time::Duration;
 
@@ -21,6 +22,14 @@ use crate::types::RedactedSecret;
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_REQUEST_BYTES: usize = 8192;
+
+enum CallbackDecision {
+    /// Missing, duplicated, or mismatched `state`: reject this single TCP connection with 400
+    /// and continue listening so accidental/forged hits cannot abort a real login (A22).
+    IgnoreUnmatchedState,
+    /// Matched our session's `state`: finish the loopback wait with either `Ok(code)` or user error.
+    Matched(DmcResult<RedactedSecret>),
+}
 
 pub struct MicrosoftBrowserLogin {
     provider: MicrosoftAuthProvider,
@@ -75,7 +84,7 @@ impl MicrosoftBrowserLogin {
         &self.authorization_url
     }
 
-    /// Wait for one callback, close the listener, then redeem the code and fetch the profile.
+    /// Wait for the state-matched callback, close the listener, then redeem the code and fetch the profile.
     pub async fn complete(self, cancel: CancellationToken) -> DmcResult<MicrosoftLoginOutcome> {
         cancellable(&cancel, async {
             let code = timeout_at(self.deadline, receive_code(self.listener, &self.state))
@@ -123,15 +132,30 @@ async fn receive_code(listener: TcpListener, state: &RedactedSecret) -> DmcResul
             continue;
         }
 
-        let result = callback_code(query, state.expose_secret());
-        drop(listener);
-        let (status, message) = if result.is_ok() {
-            ("200 OK", "微软授权已收到，请返回启动器。")
-        } else {
-            ("400 Bad Request", "微软授权回调无效，请返回启动器重试。")
-        };
-        reply(&mut stream, status, message).await;
-        return result;
+        match evaluate_callback(query, state.expose_secret()) {
+            CallbackDecision::IgnoreUnmatchedState => {
+                reply(
+                    &mut stream,
+                    "400 Bad Request",
+                    "微软授权回调无效，请返回启动器重试。",
+                )
+                .await;
+                continue;
+            }
+            CallbackDecision::Matched(result) => {
+                drop(listener);
+                let (status, message) = if result.is_ok() {
+                    ("200 OK", "微软授权已收到，请返回启动器。")
+                } else {
+                    (
+                        "400 Bad Request",
+                        "微软浏览器授权未完成，请返回启动器重试。",
+                    )
+                };
+                reply(&mut stream, status, message).await;
+                return result;
+            }
+        }
     }
 }
 
@@ -164,34 +188,46 @@ async fn request_target(stream: &mut TcpStream) -> Option<Zeroizing<String>> {
     None
 }
 
-fn callback_code(query: &str, expected_state: &str) -> DmcResult<RedactedSecret> {
+fn evaluate_callback(query: &str, expected_state: &str) -> CallbackDecision {
     let mut state = None;
     let mut code = None;
+    let mut duplicate_code = false;
     let mut error = false;
     for (key, value) in form_urlencoded::parse(query.as_bytes()) {
         match key.as_ref() {
-            "state" if state.is_some() => return Err(invalid_state()),
+            "state" if state.is_some() => return CallbackDecision::IgnoreUnmatchedState,
             "state" => state = Some(value),
-            "code" if code.is_some() => return Err(invalid_callback()),
+            "code" if code.is_some() => duplicate_code = true,
             "code" => code = Some(RedactedSecret::new(value.into_owned())),
             "error" => error = true,
             _ => {}
         }
     }
     if state.as_deref() != Some(expected_state) {
-        return Err(invalid_state());
+        return CallbackDecision::IgnoreUnmatchedState;
+    }
+    if duplicate_code {
+        return CallbackDecision::Matched(Err(invalid_callback()));
     }
     if error {
-        return Err(DmcError::auth_failed(
+        return CallbackDecision::Matched(Err(DmcError::auth_failed(
             "微软浏览器授权被拒绝或未完成，请重新登录。",
-        ));
+        )));
     }
-    code.filter(|code| !code.expose_secret().is_empty())
-        .ok_or_else(invalid_callback)
+    CallbackDecision::Matched(
+        code.filter(|code| !code.expose_secret().is_empty())
+            .ok_or_else(invalid_callback),
+    )
 }
 
-fn invalid_state() -> DmcError {
-    DmcError::auth_failed("微软登录回调的 state 校验失败，请重新登录。")
+#[cfg(test)]
+fn callback_code(query: &str, expected_state: &str) -> DmcResult<RedactedSecret> {
+    match evaluate_callback(query, expected_state) {
+        CallbackDecision::IgnoreUnmatchedState => Err(DmcError::auth_failed(
+            "微软登录回调的 state 校验失败，请重新登录。",
+        )),
+        CallbackDecision::Matched(result) => result,
+    }
 }
 
 fn invalid_callback() -> DmcError {
@@ -220,6 +256,10 @@ mod tests {
             "state=wrong&code=mock",
             "state=expected&state=expected&code=mock",
         ] {
+            assert!(matches!(
+                evaluate_callback(query, "expected"),
+                CallbackDecision::IgnoreUnmatchedState
+            ));
             let error = callback_code(query, "expected").unwrap_err();
             assert_eq!(error.code, ErrorCode::AuthFailed);
             assert!(error.message.contains("state 校验失败"));

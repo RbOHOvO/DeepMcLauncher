@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use super::auth::AccountRecord;
+use crate::error::{DmcError, DmcResult};
 
 /// Wrapper for in-memory secret strings that zeroizes on drop and never prints plaintext.
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
@@ -129,6 +130,68 @@ impl Default for NetworkSettings {
     }
 }
 
+impl NetworkSettings {
+    pub const MIN_CONCURRENCY: usize = 1;
+    pub const MAX_CONCURRENCY: usize = 128;
+
+    /// Validates concurrency bounds (`1..=128`) and rejects plaintext proxy/DoH userinfo credentials.
+    pub fn validate(&self) -> DmcResult<()> {
+        if !(Self::MIN_CONCURRENCY..=Self::MAX_CONCURRENCY).contains(&self.max_concurrency) {
+            return Err(DmcError::invalid_params(format!(
+                "network.max_concurrency must be within {}..={} (got {})",
+                Self::MIN_CONCURRENCY,
+                Self::MAX_CONCURRENCY,
+                self.max_concurrency,
+            )));
+        }
+
+        if let Some(host) = &self.proxy_host {
+            let trimmed = host.trim();
+            if trimmed.contains('@')
+                || trimmed.contains("://")
+                || trimmed.contains('/')
+                || trimmed.contains('\\')
+                || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+            {
+                return Err(DmcError::invalid_params(
+                    "network.proxy_host must be a bare hostname or IP without scheme, path, whitespace, or plaintext userinfo credentials",
+                ));
+            }
+        }
+
+        if matches!(self.proxy_kind, ProxyKind::Http | ProxyKind::Socks5) {
+            let has_host = self
+                .proxy_host
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|h| !h.is_empty());
+            let has_port = self.proxy_port.is_some_and(|p| p > 0);
+            if !has_host || !has_port {
+                return Err(DmcError::invalid_params(
+                    "network.proxy_host and non-zero network.proxy_port are required when HTTP/SOCKS5 proxy is enabled",
+                ));
+            }
+        }
+
+        if let Some(raw_doh) = self
+            .doh_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+        {
+            let parsed = url::Url::parse(raw_doh)
+                .map_err(|_| DmcError::invalid_params("Invalid network.doh_url"))?;
+            if !parsed.username().is_empty() || parsed.password().is_some() {
+                return Err(DmcError::invalid_params(
+                    "network.doh_url must not contain plaintext userinfo credentials",
+                ));
+            }
+        }
+
+        Ok(())
+    }
+}
+
 /// Per-model reasoning replay strategy metadata (used by `dmc-ai` in M3).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -236,6 +299,50 @@ impl Default for AppConfig {
             ai_enabled: true,
             ai_profiles: Vec::new(),
             ui: UiSettings::default(),
+        }
+    }
+}
+
+impl AppConfig {
+    pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+
+    /// Validates `schema_version`, `network` bounds/proxy invariants, and account credential keys.
+    pub fn validate(&self) -> DmcResult<()> {
+        if self.schema_version == 0 || self.schema_version > Self::CURRENT_SCHEMA_VERSION {
+            return Err(DmcError::invalid_params(format!(
+                "Unsupported config.toml schema_version {} (supported: 1..={})",
+                self.schema_version,
+                Self::CURRENT_SCHEMA_VERSION,
+            )));
+        }
+        self.network.validate()?;
+        if self
+            .accounts
+            .iter()
+            .filter_map(|account| account.cred_key.as_deref())
+            .any(|key| key.trim().is_empty() || key.chars().any(char::is_control))
+        {
+            return Err(DmcError::invalid_params(
+                "Account cred_key must not be blank or contain control characters",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Canonicalizes whitespace-sensitive reference keys (`cred_key`, `proxy_cred_key`) in place.
+    pub fn normalize(&mut self) {
+        if let Some(key) = &mut self.network.proxy_cred_key {
+            let trimmed = key.trim().to_owned();
+            if trimmed.is_empty() {
+                self.network.proxy_cred_key = None;
+            } else {
+                *key = trimmed;
+            }
+        }
+        for account in &mut self.accounts {
+            if let Some(key) = &mut account.cred_key {
+                *key = key.trim().to_owned();
+            }
         }
     }
 }

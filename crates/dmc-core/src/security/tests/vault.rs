@@ -156,6 +156,59 @@ fn standalone_vault_initialization_privatises_app_dir_and_rejects_redirection() 
     );
 }
 
+#[tokio::test]
+async fn atomic_batch_update_and_get_many_commit_in_one_pass() {
+    let dir = tempdir().unwrap();
+    let redactor = Arc::new(Redactor::default());
+    let vault = CredentialVault::open_async(dir.path().to_path_buf(), Arc::clone(&redactor))
+        .await
+        .unwrap();
+
+    let changed = vault
+        .update_batch_async(vec![
+            VaultOp::set_tagged(
+                "acc:access_token",
+                RedactedSecret::new("tok_access_99"),
+                "mc_token",
+            ),
+            VaultOp::set_tagged(
+                "acc:refresh_token",
+                RedactedSecret::new("tok_refresh_88"),
+                "refresh_token",
+            ),
+            VaultOp::set_unredacted("acc:meta", RedactedSecret::new("{\"username\":\"Alex\"}")),
+            VaultOp::remove("acc:client_token"),
+        ])
+        .await
+        .unwrap();
+    assert_eq!(changed, 3);
+    assert_eq!(
+        redactor.redact_line("token=tok_access_99 refresh=tok_refresh_88 user=Alex"),
+        "token=<REDACTED:mc_token> refresh=<REDACTED:refresh_token> user=Alex"
+    );
+
+    let loaded = vault
+        .get_many_async(vec![
+            "acc:access_token".into(),
+            "acc:refresh_token".into(),
+            "acc:meta".into(),
+            "acc:missing".into(),
+        ])
+        .await
+        .unwrap();
+    assert_eq!(loaded.len(), 3);
+    assert_eq!(loaded["acc:access_token"].expose_secret(), "tok_access_99");
+    assert_eq!(
+        loaded["acc:refresh_token"].expose_secret(),
+        "tok_refresh_88"
+    );
+    assert_eq!(
+        loaded["acc:meta"].expose_secret(),
+        "{\"username\":\"Alex\"}"
+    );
+    assert!(!format!("{vault:?}").contains("tok_access_99"));
+}
+
 #[cfg(windows)]
 #[test]
 fn current_user_dpapi_and_extra_ace_rejection_for_both_files() {

@@ -1,3 +1,5 @@
+//! Yggdrasil discovery, strict `204` validate, bounded JSON, 8 KiB `prefetched` cap and parallel lock tests.
+
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -328,4 +330,108 @@ async fn yggdrasil_does_not_forward_passwords_across_http_redirects() {
         .unwrap_err();
     assert_eq!(error.code, ErrorCode::AuthFailed);
     assert_eq!(leaked.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn yggdrasil_enforces_204_validate_bounded_json_and_8kib_prefetched_budget() {
+    // 16 KiB valid JSON metadata -> Base64 > 21 KiB (> 8 KiB budget), so jvm_args omits prefetched (A21).
+    let large_meta = json!({
+        "meta": { "serverName": "BigMetaSkin", "padding": "x".repeat(12 * 1024) },
+        "skinDomains": ["skin.example.com"]
+    })
+    .to_string();
+
+    let http = MockHttp::start(
+        Router::new()
+            .route(
+                "/bigmeta",
+                get({
+                    let large_meta = large_meta.clone();
+                    move || async move { large_meta }
+                }),
+            )
+            .route(
+                "/bigmeta/authserver/authenticate",
+                post(|| async move {
+                    // > 2 MiB response body triggers bounded JSON rejection (B7).
+                    let huge = format!(
+                        "{{\"accessToken\":\"{}\"}}",
+                        "a".repeat(2 * 1024 * 1024 + 512)
+                    );
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        huge,
+                    )
+                }),
+            )
+            .route(
+                "/bigmeta/authserver/validate",
+                // HTTP 200 OK instead of 204 NO_CONTENT MUST be rejected as protocol error (A20).
+                post(|| async { (StatusCode::OK, "<html>captive portal</html>") }),
+            ),
+    )
+    .await;
+
+    let store = Arc::new(MockCredentials::default());
+    let provider = YggdrasilAuthProvider::new(
+        reqwest::Client::builder().no_proxy(),
+        store.clone(),
+        PathBuf::from(JAR),
+    )
+    .unwrap();
+
+    let server = provider
+        .discover(http.url("bigmeta").as_str(), CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(!server.authlib_injector_prefetched().is_empty());
+    let args = server.jvm_args(std::path::Path::new(JAR)).unwrap();
+    assert_eq!(
+        args,
+        vec![format!("-javaagent:{JAR}={}", http.url("bigmeta"))]
+    );
+
+    // Oversized `/authenticate` body (> 2 MiB) is rejected cleanly (B7).
+    let oversized_err = provider
+        .login(
+            &server,
+            "user",
+            &RedactedSecret::new("pass"),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(oversized_err.code, ErrorCode::AuthFailed);
+
+    // `/validate` returning 200 OK instead of 204 NO_CONTENT is rejected (A20).
+    let api_url = http.url("bigmeta");
+    store
+        .save(
+            "auth:ygg200",
+            &AuthCredentials::Yggdrasil {
+                api_url: api_url.clone(),
+                profile_id: Uuid::parse_str(PROFILE_UUID).unwrap(),
+                username: "YggUser".into(),
+                access_token: RedactedSecret::new("tok_1"),
+                client_token: RedactedSecret::new("cli_1"),
+            },
+        )
+        .await
+        .unwrap();
+    let acc = crate::types::AccountRecord {
+        id: "ygg200".into(),
+        kind: AccountKind::Yggdrasil,
+        username: "YggUser".into(),
+        uuid: PROFILE_UUID.into(),
+        yggdrasil_api_url: Some(api_url.to_string()),
+        cred_key: Some("  auth:ygg200  ".into()),
+        skin_url: None,
+        updated_at: String::new(),
+    };
+    let val_err = provider
+        .refresh_or_prepare_launch(&acc, CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert_eq!(val_err.code, ErrorCode::AuthFailed);
 }

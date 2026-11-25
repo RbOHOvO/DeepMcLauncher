@@ -357,3 +357,121 @@ async fn stop_run_terminates_sleeping_process_gracefully() {
     assert!(recorded[1].starts_with("RUNNING:"));
     assert!(recorded[2].starts_with("EXITED:"));
 }
+
+#[test]
+fn legacy_natives_flag_single_pass_substitution_and_ipv6_split_work() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let pool = SharedPool::from_data_root(tmp.path());
+
+    // Regression A8① + A8③: legacy 1.12.2 manifest without `arguments`, player name containing
+    // literal `${auth_access_token}`, and bare IPv6 `::1` quick-play server.
+    let legacy_json = r#"{
+        "id": "1.12.2",
+        "mainClass": "net.minecraft.client.main.Main",
+        "minecraftArguments": "--username ${auth_player_name} --accessToken ${auth_access_token}"
+    }"#;
+    let ver: VersionJson = serde_json::from_str(legacy_json).expect("parse 1.12.2");
+    let inst = sample_instance("1.12.2", vec![], "::1");
+    let mut tricky_auth = sample_auth();
+    tricky_auth.username = "Player_${auth_access_token}".to_string();
+
+    let cmd = build_launch_command(&LaunchBuildInput {
+        instance: &inst,
+        game_dir: tmp.path(),
+        is_clone: false,
+        java_path: PathBuf::from("/usr/bin/java"),
+        pool: &pool,
+        version: &ver,
+        loader_patch: None,
+        auth: &tricky_auth,
+        host: HostPlatform::new(HostOs::Linux, TargetArch::X86_64),
+        system_total_memory_mb: Some(8_192),
+        quick_play_override: None,
+    })
+    .expect("build 1.12.2 command");
+
+    assert!(
+        cmd.args
+            .iter()
+            .any(|a| a.starts_with("-Djava.library.path=")),
+        "legacy 1.12.2 must inject -Djava.library.path"
+    );
+    let user_idx = cmd
+        .args
+        .iter()
+        .position(|a| a == "--username")
+        .expect("--username flag");
+    assert_eq!(
+        cmd.args[user_idx + 1],
+        "Player_${auth_access_token}",
+        "single-pass substitute_vars must never expand placeholders inside replacement values"
+    );
+
+    let srv_idx = cmd
+        .args
+        .iter()
+        .position(|a| a == "--server")
+        .expect("--server flag");
+    assert_eq!(cmd.args[srv_idx + 1], "::1");
+    let port_idx = cmd
+        .args
+        .iter()
+        .position(|a| a == "--port")
+        .expect("--port flag");
+    assert_eq!(cmd.args[port_idx + 1], "25565");
+
+    assert_eq!(command::split_host_port("[::1]:25570"), ("::1", 25570));
+    assert_eq!(command::split_host_port("[::1]"), ("::1", 25565));
+    assert_eq!(command::split_host_port("::1"), ("::1", 25565));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn non_utf8_bytes_and_inherited_grandchild_fd_never_wedge_log_or_exit() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let bus = EventBus::default();
+    let launcher = ProcessLauncher::new(bus);
+    let hook = Arc::new(RecordingHook::new());
+
+    // Emits invalid UTF-8 bytes (0xFF 0xFE) followed by a valid marker line, AND spawns a
+    // background grandchild keeping stdout open for 10s after the main shell exits!
+    let spec = LaunchCommandSpec {
+        program: PathBuf::from("/bin/sh"),
+        args: vec![
+            "-c".to_string(),
+            "printf 'gbk:\\377\\376:ok\\nAFTER_NON_UTF8_LINE\\n'; (sleep 0.6) & exit 0".to_string(),
+        ],
+        working_dir: tmp.path().to_path_buf(),
+        env: BTreeMap::new(),
+    };
+
+    let redactor: LogRedactorFn = Arc::new(|line: &str| line.to_string());
+    let started = tokio::time::Instant::now();
+    let handle = launcher
+        .spawn_process("inst_nonutf8", None, &spec, vec![], redactor, hook.clone())
+        .await
+        .expect("spawn non-utf8 + grandchild process");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if launcher.active_run_ids().await.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    assert!(
+        launcher.active_run_ids().await.is_empty(),
+        "grandchild holding stdout FD must not wedge active_runs (elapsed {:?})",
+        started.elapsed()
+    );
+    assert!(started.elapsed() < Duration::from_millis(520));
+
+    let log_text = std::fs::read_to_string(&handle.log_file).expect("read log");
+    assert!(
+        log_text.contains("AFTER_NON_UTF8_LINE"),
+        "log reader must survive non-UTF-8 bytes, got: {log_text}"
+    );
+    let recorded = hook.events.lock().await.clone();
+    assert_eq!(recorded.last().map(String::as_str), Some("EXITED:Some(0)"));
+}

@@ -1,10 +1,11 @@
 //! Opens metadata directories relative to verified parents and publishes changes atomically.
+//! 受控元数据目录：绑定父目录描述符（Unix `openat` + `O_NOFOLLOW`）与 Windows 写穿原子替换。
 
 #[cfg(unix)]
 mod relative_io;
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::Path;
 #[cfg(windows)]
 use std::path::PathBuf;
@@ -16,7 +17,7 @@ use super::paths::is_link;
 use super::paths::sync_dir;
 #[cfg(unix)]
 use super::paths::NOFOLLOW;
-use crate::error::{DmcError, DmcResult};
+use crate::error::{DmcError, DmcResult, ErrorCode};
 
 /// Unix binds lookups to a descriptor. Windows holds the parent chain open to prevent renames.
 pub(super) struct MetadataDir {
@@ -114,18 +115,42 @@ impl MetadataDir {
         Ok(())
     }
 
-    pub(super) fn read(&self, name: &str) -> DmcResult<Vec<u8>> {
-        use std::io::Read;
+    pub(super) fn open_file(&self, name: &str) -> DmcResult<(File, u64)> {
         #[cfg(unix)]
-        let mut f = relative_io::open(&self.file, name, false)?;
+        let f = relative_io::open(&self.file, name, false)?;
         #[cfg(windows)]
-        let mut f = windows_open(OpenOptions::new().read(true)).open(self.path.join(name))?;
+        let f = windows_open(OpenOptions::new().read(true)).open(self.path.join(name))?;
         let meta = f.metadata()?;
         if !meta.is_file() || is_link(&meta) {
             return Err(DmcError::sandbox_violation("Invalid metadata file"));
         }
-        let mut bytes = Vec::new();
-        f.read_to_end(&mut bytes)?;
+        Ok((f, meta.len()))
+    }
+
+    pub(super) fn has_file(&self, name: &str) -> DmcResult<bool> {
+        match self.open_file(name) {
+            Ok(_) => Ok(true),
+            Err(err) if err.code == ErrorCode::NotFound => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
+    pub(super) fn read_bounded(&self, name: &str, max_bytes: u64) -> DmcResult<Vec<u8>> {
+        let (mut f, len) = self.open_file(name)?;
+        if len > max_bytes {
+            return Err(DmcError::invalid_params(format!(
+                "Metadata file '{name}' exceeds {max_bytes}-byte limit"
+            )));
+        }
+        let mut bytes = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
+        (&mut f)
+            .take(max_bytes.saturating_add(1))
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > max_bytes {
+            return Err(DmcError::invalid_params(format!(
+                "Metadata file '{name}' exceeds {max_bytes}-byte limit"
+            )));
+        }
         Ok(bytes)
     }
 
@@ -165,26 +190,7 @@ impl MetadataDir {
         #[cfg(unix)]
         relative_io::publish(&self.file, from, to)?;
         #[cfg(windows)]
-        {
-            use std::os::windows::ffi::OsStrExt;
-            #[link(name = "kernel32")]
-            unsafe extern "system" {
-                fn MoveFileExW(src: *const u16, dst: *const u16, flags: u32) -> i32;
-            }
-            let wide = |name| {
-                self.path
-                    .join(name)
-                    .as_os_str()
-                    .encode_wide()
-                    .chain([0])
-                    .collect::<Vec<_>>()
-            };
-            let (src, dst) = (wide(from), wide(to));
-            // MOVEFILE_WRITE_THROUGH; no REPLACE_EXISTING and no cross-volume copying.
-            if unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), 8) } == 0 {
-                return Err(io::Error::last_os_error().into());
-            }
-        }
+        move_file_write_through(&self.path.join(from), &self.path.join(to), false)?;
         self.sync()
     }
 
@@ -192,7 +198,7 @@ impl MetadataDir {
         #[cfg(unix)]
         relative_io::rename(&self.file, from, to)?;
         #[cfg(windows)]
-        fs::rename(self.path.join(from), self.path.join(to))?;
+        move_file_write_through(&self.path.join(from), &self.path.join(to), true)?;
         self.sync()
     }
 }
@@ -201,6 +207,37 @@ impl MetadataDir {
 fn windows_open(options: &mut OpenOptions) -> &mut OpenOptions {
     use std::os::windows::fs::OpenOptionsExt;
     options.share_mode(1).custom_flags(0x02200000) // BACKUP_SEMANTICS | OPEN_REPARSE_POINT
+}
+
+#[cfg(windows)]
+pub(super) fn move_file_write_through(
+    from: &Path,
+    to: &Path,
+    replace_existing: bool,
+) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(src: *const u16, dst: *const u16, flags: u32) -> i32;
+    }
+
+    let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+    let (src, dst) = (wide(from), wide(to));
+    // Never set MOVEFILE_COPY_ALLOWED: strictly atomic same-volume rename with metadata write-through.
+    let flags = MOVEFILE_WRITE_THROUGH
+        | if replace_existing {
+            MOVEFILE_REPLACE_EXISTING
+        } else {
+            0
+        };
+    if unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), flags) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -216,7 +253,7 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> DmcResult<()> {
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&tmp, path)
+        move_file_write_through(&tmp, path, true)
     })();
     if let Err(error) = result {
         let _ = fs::remove_file(tmp);

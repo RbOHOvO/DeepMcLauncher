@@ -1,184 +1,39 @@
-//! Mojang 官方运行时清单与 Eclipse Adoptium (Temurin) 双源 Java 下载安装器。
-//! Mojang official runtime manifest and Adoptium Temurin dual-source Java installer.
+//! Mojang 官方运行时清单并发落盘与 Adoptium 压缩包流式下载安装器（`.staging` 原子切换）。
+//! Streaming Adoptium archive installer and concurrent Mojang runtime manifest materializer.
 
-use std::collections::BTreeMap;
-use std::fs::File;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
-use sha1::{Digest as _, Sha1};
+use futures_util::stream::{self, StreamExt};
+use sha1::Sha1;
+use sha2::{Digest as _, Sha256};
+use tokio::fs::File;
+use tokio::io::{AsyncWriteExt, BufWriter};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{DmcError, DmcResult};
 use crate::java::archive::{
-    apply_unix_executable_permissions, locate_java_in_dir, safe_join_relative, set_unix_executable,
+    apply_unix_executable_permissions, commit_staging_dir, create_staging_dir, locate_java_in_dir,
+    safe_join_relative, set_unix_executable, validate_symlink_target_in_root,
 };
 use crate::java::platform::HostOs;
-use crate::java::probe::parse_java_major_from_version_str;
-use crate::types::{JavaInstallPlan, TargetArch};
+use crate::net::{
+    redact_url_userinfo, sanitize_reqwest_error, DEFAULT_CHUNK_IDLE_TIMEOUT,
+    DEFAULT_REQUEST_TIMEOUT,
+};
 
 pub use super::archive::{extract_verified_runtime_archive, ArchiveFormat};
+pub use super::catalog::{
+    adoptium_assets_api_url, adoptium_binary_url, mojang_platform_key, plan_target_dir,
+    runtime_install_dir, AdoptiumAssetEntry, AdoptiumBinaryInfo, AdoptiumPackageInfo,
+    MojangRuntimeCatalog, MojangRuntimeEntry, MojangRuntimeFileDownloads, MojangRuntimeFileEntry,
+    MojangRuntimeFileManifest, MojangRuntimeManifestRef, MojangRuntimeVersionInfo,
+    MOJANG_JAVA_RUNTIMES_URL,
+};
 
-/// Official Mojang runtime catalog (`java-runtime/all.json`).
-pub const MOJANG_JAVA_RUNTIMES_URL: &str = "https://launchermeta.mojang.com/v1/products/java-runtime/2ec0cc96c44e5a76b9c8b7c39df7210883d12871/all.json";
+const MOJANG_MANIFEST_CONCURRENCY: usize = 8;
 
-/// Returns Mojang's platform key inside `java-runtime/all.json`.
-pub const fn mojang_platform_key(os: HostOs, arch: TargetArch) -> &'static str {
-    match (os, arch) {
-        (HostOs::MacOs, TargetArch::Arm64) => "mac-os-arm64",
-        (HostOs::MacOs, TargetArch::X86_64) => "mac-os",
-        (HostOs::Windows, TargetArch::X86_64) => "windows-x64",
-        (HostOs::Windows, TargetArch::Arm64) => "windows-arm64",
-        (HostOs::Linux, TargetArch::X86_64) => "linux",
-        (HostOs::Linux, TargetArch::Arm64) => "linux-arm64",
-    }
-}
-
-/// Builds the Adoptium Temurin v3 binary download URL for any Java major version (8..25+).
-pub fn adoptium_binary_url(major: u32, os: HostOs, arch: TargetArch) -> String {
-    let arch_str = match arch {
-        TargetArch::Arm64 => "aarch64",
-        TargetArch::X86_64 => "x64",
-    };
-    format!(
-        "https://api.adoptium.net/v3/binary/latest/{major}/ga/{}/{arch_str}/jre/hotspot/normal/eclipse?project=jdk",
-        os.adoptium_os_name()
-    )
-}
-
-/// Builds the Adoptium Temurin v3 metadata API URL returning archive link + SHA-256 checksum.
-pub fn adoptium_assets_api_url(major: u32, os: HostOs, arch: TargetArch) -> String {
-    let arch_str = match arch {
-        TargetArch::Arm64 => "aarch64",
-        TargetArch::X86_64 => "x64",
-    };
-    format!(
-        "https://api.adoptium.net/v3/assets/latest/{major}/hotspot?os={}&architecture={arch_str}&image_type=jre",
-        os.adoptium_os_name()
-    )
-}
-
-/// Canonical install folder under `<DataRoot>/pool/runtimes/<component>-<arch>/`.
-pub fn runtime_install_dir(data_root: &Path, component: &str, arch: TargetArch) -> PathBuf {
-    let arch_slug = match arch {
-        TargetArch::Arm64 => "arm64",
-        TargetArch::X86_64 => "x86_64",
-    };
-    let clean_component: String = component
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    data_root
-        .join("pool")
-        .join("runtimes")
-        .join(format!("{clean_component}-{arch_slug}"))
-}
-
-/// Top-level Mojang `java-runtime/all.json` catalog.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct MojangRuntimeCatalog(pub BTreeMap<String, BTreeMap<String, Vec<MojangRuntimeEntry>>>);
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MojangRuntimeEntry {
-    pub manifest: MojangRuntimeManifestRef,
-    pub version: MojangRuntimeVersionInfo,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MojangRuntimeManifestRef {
-    pub sha1: String,
-    pub size: u64,
-    pub url: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MojangRuntimeVersionInfo {
-    pub name: String,
-    #[serde(default)]
-    pub released: Option<String>,
-}
-
-/// Individual Mojang runtime manifest listing files/directories/links to materialize.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct MojangRuntimeFileManifest {
-    pub files: BTreeMap<String, MojangRuntimeFileEntry>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MojangRuntimeFileEntry {
-    #[serde(rename = "type")]
-    pub entry_type: String,
-    #[serde(default)]
-    pub executable: bool,
-    #[serde(default)]
-    pub target: Option<String>,
-    #[serde(default)]
-    pub downloads: Option<MojangRuntimeFileDownloads>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MojangRuntimeFileDownloads {
-    pub raw: MojangRuntimeManifestRef,
-}
-
-/// Subset of Adoptium `/v3/assets/latest/{major}/hotspot` response.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AdoptiumAssetEntry {
-    pub binary: AdoptiumBinaryInfo,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AdoptiumBinaryInfo {
-    pub package: AdoptiumPackageInfo,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AdoptiumPackageInfo {
-    pub link: String,
-    pub name: String,
-    pub checksum: String,
-    pub size: u64,
-}
-
-impl MojangRuntimeCatalog {
-    /// Looks up a Mojang runtime manifest reference by `(os, arch)` and component name,
-    /// falling back to matching any component whose `version.name` matches `required_major`.
-    pub fn resolve_entry(
-        &self,
-        os: HostOs,
-        arch: TargetArch,
-        component: Option<&str>,
-        required_major: u32,
-    ) -> Option<(&str, &MojangRuntimeEntry)> {
-        let platform_map = self.0.get(mojang_platform_key(os, arch))?;
-
-        if let Some(comp) = component {
-            if let Some((comp_key, entries)) = platform_map.get_key_value(comp) {
-                if let Some(entry) = entries.first() {
-                    return Some((comp_key.as_str(), entry));
-                }
-            }
-        }
-
-        for (comp_name, entries) in platform_map {
-            if let Some(entry) = entries.first() {
-                if parse_java_major_from_version_str(&entry.version.name) == Some(required_major) {
-                    return Some((comp_name.as_str(), entry));
-                }
-            }
-        }
-        None
-    }
-}
-
-/// Downloads and installs a Java runtime from an Adoptium/direct archive URL with SHA-256 check.
+/// Streams a Java runtime archive to disk while computing SHA-256 on the fly (never buffering the
+/// whole archive in RAM), then extracts into `dest_dir` via `spawn_blocking` + atomic staging.
 pub async fn install_java_archive_from_url(
     client: &reqwest::Client,
     url: &str,
@@ -190,56 +45,117 @@ pub async fn install_java_archive_from_url(
 ) -> DmcResult<PathBuf> {
     let tmp_dir = dest_dir
         .parent()
+        .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(dest_dir)
         .join(".tmp_java_downloads");
-    std::fs::create_dir_all(&tmp_dir)?;
+    tokio::fs::create_dir_all(&tmp_dir).await?;
     let ext = match format {
         ArchiveFormat::Zip => "zip",
         ArchiveFormat::TarGz => "tar.gz",
     };
     let archive_path = tmp_dir.join(format!("runtime_{}.{ext}", ulid::Ulid::new()));
 
-    let fetch_fut =
-        async {
-            let resp =
-                client.get(url).send().await.map_err(|err| {
-                    DmcError::network(format!("Java runtime download failed: {err}"))
-                })?;
-            if !resp.status().is_success() {
-                return Err(DmcError::network(format!(
-                    "Java runtime server returned HTTP {}",
-                    resp.status()
-                )));
-            }
-            let bytes = resp.bytes().await.map_err(|err| {
-                DmcError::network(format!("failed reading Java archive body: {err}"))
-            })?;
-            let mut f = File::create(&archive_path)?;
-            f.write_all(&bytes)?;
-            f.sync_all()?;
-            Ok::<(), DmcError>(())
-        };
+    let stream_res =
+        stream_url_to_file_sha256(client, url, &archive_path, expected_sha256, &cancel).await;
+    if let Err(err) = stream_res {
+        let _ = tokio::fs::remove_file(&archive_path).await;
+        return Err(err);
+    }
 
-    tokio::select! {
-        _ = cancel.cancelled() => {
-            let _ = std::fs::remove_file(&archive_path);
-            return Err(DmcError::cancelled("Java runtime download cancelled"));
-        }
-        res = fetch_fut => {
-            if let Err(err) = res {
-                let _ = std::fs::remove_file(&archive_path);
-                return Err(err);
+    let archive_owned = archive_path.clone();
+    let dest_owned = dest_dir.to_path_buf();
+    let extract_res = tokio::task::spawn_blocking(move || {
+        // SHA-256 was already verified during streaming above; pass `None` to avoid re-reading 150 MiB.
+        extract_verified_runtime_archive(&archive_owned, None, format, &dest_owned, os)
+    })
+    .await
+    .map_err(|err| DmcError::internal(format!("Java archive extraction panicked: {err}")))?;
+
+    let _ = tokio::fs::remove_file(&archive_path).await;
+    extract_res
+}
+
+async fn stream_url_to_file_sha256(
+    client: &reqwest::Client,
+    url: &str,
+    dest_file: &Path,
+    expected_sha256: Option<&str>,
+    cancel: &CancellationToken,
+) -> DmcResult<()> {
+    let send_fut = client.get(url).timeout(DEFAULT_REQUEST_TIMEOUT).send();
+    let resp = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(DmcError::cancelled("Java runtime download cancelled")),
+        res = send_fut => res.map_err(|err| sanitize_reqwest_error("Java runtime download failed", &err))?,
+    };
+
+    if !resp.status().is_success() {
+        return Err(DmcError::network(format!(
+            "Java runtime server ({}) returned HTTP {}",
+            redact_url_userinfo(url),
+            resp.status().as_u16()
+        )));
+    }
+
+    let file = File::create(dest_file).await?;
+    let mut writer = BufWriter::with_capacity(64 * 1024, file);
+    let mut hasher = expected_sha256.map(|_| Sha256::new());
+    let mut stream = resp.bytes_stream();
+
+    loop {
+        let next_chunk = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(DmcError::cancelled("Java runtime download cancelled")),
+            res = tokio::time::timeout(DEFAULT_CHUNK_IDLE_TIMEOUT, stream.next()) => res,
+        };
+        match next_chunk {
+            Ok(Some(Ok(chunk))) => {
+                if !chunk.is_empty() {
+                    writer.write_all(&chunk).await?;
+                    if let Some(ref mut h) = hasher {
+                        h.update(&chunk);
+                    }
+                }
+            }
+            Ok(Some(Err(err))) => {
+                return Err(sanitize_reqwest_error(
+                    "Failed reading Java runtime stream",
+                    &err,
+                ));
+            }
+            Ok(None) => break,
+            Err(_) => {
+                return Err(DmcError::network(format!(
+                    "Java runtime stream idle timeout ({})",
+                    redact_url_userinfo(url)
+                )));
             }
         }
     }
+    writer.flush().await?;
+    drop(writer);
 
-    let installed =
-        extract_verified_runtime_archive(&archive_path, expected_sha256, format, dest_dir, os);
-    let _ = std::fs::remove_file(&archive_path);
-    installed
+    if let (Some(expected), Some(h)) = (expected_sha256, hasher) {
+        let actual = hex::encode(h.finalize());
+        if !actual.eq_ignore_ascii_case(expected.trim()) {
+            return Err(DmcError::hash_mismatch(format!(
+                "Java runtime archive SHA-256 mismatch: expected {expected}, got {actual}"
+            )));
+        }
+    }
+    Ok(())
 }
 
-/// Materializes a Mojang per-file Java runtime manifest into `dest_dir`, verifying SHA-1 per file.
+struct MojangFileJob {
+    rel_path: String,
+    target_path: PathBuf,
+    url: String,
+    expected_sha1: String,
+    executable: bool,
+}
+
+/// Materializes a Mojang per-file Java runtime manifest into a `.staging-<ulid>` directory using
+/// bounded concurrency, symlink escape checks, and SHA-1 verification before atomic swap.
 pub async fn install_mojang_runtime_manifest(
     client: &reqwest::Client,
     manifest: &MojangRuntimeFileManifest,
@@ -247,14 +163,41 @@ pub async fn install_mojang_runtime_manifest(
     os: HostOs,
     cancel: CancellationToken,
 ) -> DmcResult<PathBuf> {
-    std::fs::create_dir_all(dest_dir)?;
+    if cancel.is_cancelled() {
+        return Err(DmcError::cancelled("Mojang Java runtime install cancelled"));
+    }
 
-    for (rel_path, entry) in &manifest.files {
-        if cancel.is_cancelled() {
-            return Err(DmcError::cancelled("Mojang Java runtime install cancelled"));
+    let staging_dir = create_staging_dir(dest_dir)?;
+    let result = populate_mojang_staging(client, manifest, &staging_dir, os, &cancel).await;
+
+    match result {
+        Ok(rel_java) => {
+            if let Err(err) = commit_staging_dir(&staging_dir, dest_dir) {
+                let _ = std::fs::remove_dir_all(&staging_dir);
+                return Err(err);
+            }
+            Ok(dest_dir.join(rel_java))
         }
-        let target_path = safe_join_relative(dest_dir, Path::new(rel_path))?;
+        Err(err) => {
+            let _ = std::fs::remove_dir_all(&staging_dir);
+            Err(err)
+        }
+    }
+}
 
+async fn populate_mojang_staging(
+    client: &reqwest::Client,
+    manifest: &MojangRuntimeFileManifest,
+    staging_dir: &Path,
+    os: HostOs,
+    cancel: &CancellationToken,
+) -> DmcResult<PathBuf> {
+    let mut file_jobs: Vec<MojangFileJob> = Vec::new();
+    let mut link_jobs: Vec<(PathBuf, String)> = Vec::new();
+
+    // Pass 1: Validate every entry path & symlink target upfront before downloading.
+    for (rel_path, entry) in &manifest.files {
+        let target_path = safe_join_relative(staging_dir, Path::new(rel_path))?;
         match entry.entry_type.as_str() {
             "directory" => {
                 std::fs::create_dir_all(&target_path)?;
@@ -266,61 +209,137 @@ pub async fn install_mojang_runtime_manifest(
                 if let Some(parent) = target_path.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
-                let resp = client.get(&raw.raw.url).send().await.map_err(|err| {
-                    DmcError::network(format!("failed fetching runtime file {rel_path}: {err}"))
-                })?;
-                if !resp.status().is_success() {
-                    return Err(DmcError::network(format!(
-                        "runtime file {rel_path} returned HTTP {}",
-                        resp.status()
-                    )));
-                }
-                let bytes = resp.bytes().await.map_err(|err| {
-                    DmcError::network(format!("failed reading runtime file {rel_path}: {err}"))
-                })?;
-                let actual_sha1 = hex::encode(Sha1::digest(&bytes));
-                if !actual_sha1.eq_ignore_ascii_case(&raw.raw.sha1) {
-                    return Err(DmcError::hash_mismatch(format!(
-                        "SHA-1 mismatch for {rel_path}: expected {}, got {actual_sha1}",
-                        raw.raw.sha1
-                    )));
-                }
-                std::fs::write(&target_path, &bytes)?;
-                if entry.executable {
-                    set_unix_executable(&target_path)?;
-                }
+                file_jobs.push(MojangFileJob {
+                    rel_path: rel_path.clone(),
+                    target_path,
+                    url: raw.raw.url.clone(),
+                    expected_sha1: raw.raw.sha1.clone(),
+                    executable: entry.executable,
+                });
             }
-            "link" =>
-            {
-                #[cfg(unix)]
+            "link" => {
                 if let Some(link_target) = &entry.target {
-                    if let Some(parent) = target_path.parent() {
-                        std::fs::create_dir_all(parent)?;
-                    }
-                    let _ = std::fs::remove_file(&target_path);
-                    std::os::unix::fs::symlink(link_target, &target_path)?;
+                    validate_symlink_target_in_root(staging_dir, &target_path, link_target)?;
+                    link_jobs.push((target_path, link_target.clone()));
                 }
             }
             _ => {}
         }
     }
 
-    apply_unix_executable_permissions(dest_dir)?;
+    // Pass 2: Download files concurrently (`buffer_unordered(8)`), cancelling siblings on error.
+    let worker_cancel = cancel.child_token();
+    let mut stream = stream::iter(file_jobs)
+        .map(|job| {
+            let client = client.clone();
+            let tok = worker_cancel.clone();
+            async move { download_single_mojang_file(&client, job, &tok).await }
+        })
+        .buffer_unordered(MOJANG_MANIFEST_CONCURRENCY);
 
-    locate_java_in_dir(dest_dir, os).ok_or_else(|| {
-        DmcError::not_found(format!(
-            "Mojang runtime at {} contains no `{}` executable",
-            dest_dir.display(),
-            os.java_executable_name()
-        ))
+    while let Some(res) = stream.next().await {
+        if let Err(err) = res {
+            worker_cancel.cancel();
+            return Err(err);
+        }
+    }
+
+    // Pass 3: Materialize validated relative symlinks and executable permissions.
+    #[cfg(unix)]
+    for (target_path, link_target) in link_jobs {
+        if let Some(parent) = target_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let _ = std::fs::remove_file(&target_path);
+        std::os::unix::fs::symlink(&link_target, &target_path)?;
+    }
+    #[cfg(not(unix))]
+    let _ = link_jobs;
+
+    let staging_owned = staging_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || -> DmcResult<PathBuf> {
+        apply_unix_executable_permissions(&staging_owned)?;
+        let staged_java = locate_java_in_dir(&staging_owned, os).ok_or_else(|| {
+            DmcError::not_found(format!(
+                "Mojang runtime contains no `{}` executable",
+                os.java_executable_name()
+            ))
+        })?;
+        staged_java
+            .strip_prefix(&staging_owned)
+            .map(Path::to_path_buf)
+            .map_err(|_| DmcError::internal("located Java path outside staging directory"))
     })
+    .await
+    .map_err(|err| DmcError::internal(format!("Mojang runtime finalize panicked: {err}")))?
 }
 
-/// High-level helper: resolves the target install directory for a `JavaInstallPlan`.
-pub fn plan_target_dir(data_root: &Path, plan: &JavaInstallPlan) -> PathBuf {
-    let component = plan
-        .component_name
-        .clone()
-        .unwrap_or_else(|| format!("java-{}", plan.required_major));
-    runtime_install_dir(data_root, &component, plan.target_arch)
+async fn download_single_mojang_file(
+    client: &reqwest::Client,
+    job: MojangFileJob,
+    cancel: &CancellationToken,
+) -> DmcResult<()> {
+    let send_fut = client.get(&job.url).timeout(DEFAULT_REQUEST_TIMEOUT).send();
+    let resp = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(DmcError::cancelled("Mojang Java runtime install cancelled")),
+        res = send_fut => res.map_err(|err| sanitize_reqwest_error(&format!("Failed fetching runtime file {}", job.rel_path), &err))?,
+    };
+
+    if !resp.status().is_success() {
+        return Err(DmcError::network(format!(
+            "runtime file {} ({}) returned HTTP {}",
+            job.rel_path,
+            redact_url_userinfo(&job.url),
+            resp.status().as_u16()
+        )));
+    }
+
+    let file = File::create(&job.target_path).await?;
+    let mut writer = BufWriter::with_capacity(64 * 1024, file);
+    let mut hasher = Sha1::new();
+    let mut stream = resp.bytes_stream();
+
+    loop {
+        let next_chunk = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(DmcError::cancelled("Mojang Java runtime install cancelled")),
+            res = tokio::time::timeout(DEFAULT_CHUNK_IDLE_TIMEOUT, stream.next()) => res,
+        };
+        match next_chunk {
+            Ok(Some(Ok(chunk))) => {
+                if !chunk.is_empty() {
+                    writer.write_all(&chunk).await?;
+                    hasher.update(&chunk);
+                }
+            }
+            Ok(Some(Err(err))) => {
+                return Err(sanitize_reqwest_error(
+                    &format!("Failed reading runtime file {}", job.rel_path),
+                    &err,
+                ));
+            }
+            Ok(None) => break,
+            Err(_) => {
+                return Err(DmcError::network(format!(
+                    "runtime file {} timed out",
+                    job.rel_path
+                )));
+            }
+        }
+    }
+    writer.flush().await?;
+    drop(writer);
+
+    let actual_sha1 = hex::encode(hasher.finalize());
+    if !actual_sha1.eq_ignore_ascii_case(job.expected_sha1.trim()) {
+        return Err(DmcError::hash_mismatch(format!(
+            "SHA-1 mismatch for {}: expected {}, got {actual_sha1}",
+            job.rel_path, job.expected_sha1
+        )));
+    }
+    if job.executable {
+        set_unix_executable(&job.target_path)?;
+    }
+    Ok(())
 }

@@ -5,7 +5,7 @@ use std::path::Path;
 
 use super::sandbox::resolve_target;
 use crate::error::{DmcError, DmcResult};
-use crate::types::{AppConfig, InstanceConfig, RiskLevel, SandboxAccessMode};
+use crate::types::{AppConfig, HooksSpec, InstanceConfig, RiskLevel, SandboxAccessMode};
 
 pub enum RiskTarget<'a> {
     /// A command with no filesystem target (for example, listing instances).
@@ -18,6 +18,8 @@ pub enum RiskTarget<'a> {
         relative: Option<&'a Path>,
         is_clone: bool,
     },
+    /// Proposed configuration for `instance.create` (inspected for non-empty `[hooks]`, A24).
+    CreateInstance { proposed: &'a InstanceConfig },
     /// Compare both complete, typed configurations to detect hooks inside a larger patch.
     InstanceConfig {
         current: &'a InstanceConfig,
@@ -93,6 +95,20 @@ pub fn evaluate_risk(command: &str, target: RiskTarget<'_>) -> DmcResult<RiskLev
         RiskTarget::GlobalConfig { current, proposed } if command == "config.update" => {
             Ok(if current.data_root != proposed.data_root {
                 Critical
+            } else {
+                Safe
+            })
+        }
+        RiskTarget::CreateInstance { proposed } if command == "instance.create" => {
+            Ok(if proposed.hooks != HooksSpec::default() {
+                Confirm
+            } else {
+                Safe
+            })
+        }
+        RiskTarget::InstanceConfig { proposed, .. } if command == "instance.create" => {
+            Ok(if proposed.hooks != HooksSpec::default() {
+                Confirm
             } else {
                 Safe
             })
@@ -182,7 +198,7 @@ pub fn evaluate_risk(command: &str, target: RiskTarget<'_>) -> DmcResult<RiskLev
         RiskTarget::NoPath
             if !command.starts_with("workspace.")
                 && !command.starts_with("saves.")
-                && (read_only(command) || command == "instance.create") =>
+                && read_only(command) =>
         {
             Ok(Safe)
         }

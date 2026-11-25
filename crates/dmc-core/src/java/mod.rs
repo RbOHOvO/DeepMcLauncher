@@ -5,10 +5,11 @@
 //! - [`platform`]: 宿主机系统/芯片识别与 Rosetta 2 状态探测
 //! - [`probe`]: 本机与公共池 Java 扫描及 `java -version` 输出解析
 //! - [`matcher`]: 按 MC 版本清单动态规划目标 Java 版本与芯片架构
-//! - [`archive`]: 运行时压缩包防 Zip-Slip 安全解压、SHA-256 核验与 Unix `+x` 赋权
-//! - [`installer`]: Mojang 官方运行时清单与 Adoptium Temurin 下载落盘
+//! - [`archive`]: 运行时压缩包防 Zip-Slip 安全解压、`.staging` 原子切换与 Unix `+x` 赋权
+//! - [`catalog`] & [`installer`]: Mojang 官方运行时清单与 Adoptium Temurin 流式/并发下载落盘
 
 pub mod archive;
+pub mod catalog;
 pub mod installer;
 pub mod matcher;
 pub mod platform;
@@ -27,8 +28,8 @@ pub use installer::{
     MOJANG_JAVA_RUNTIMES_URL,
 };
 pub use matcher::{
-    ensure_rosetta_ready, is_apple_silicon_native_mc, parse_mc_version_tuple, plan_java_runtime,
-    select_target_arch, JavaMatchRequest,
+    compare_java_version_strings, ensure_rosetta_ready, is_apple_silicon_native_mc,
+    parse_mc_version_tuple, plan_java_runtime, select_target_arch, JavaMatchRequest,
 };
 pub use platform::{
     detect_rosetta_status, HostOs, HostPlatform, RosettaStatus, ROSETTA_INSTALL_CMD,

@@ -1,4 +1,6 @@
-//! Redaction tests for secrets, paths and output streams.
+//! Redaction tests for secrets, multi-URLs, JSON trees, paths and bounded output streams.
+
+use std::io::Read;
 
 use super::*;
 
@@ -109,5 +111,65 @@ fn strips_wild_tokens_before_writing_even_a_final_unterminated_line() {
     assert_eq!(
         String::from_utf8(output).unwrap(),
         "<REDACTED:jwt>�\r\n<REDACTED:api_key>\n[\"--accessToken\", \"<REDACTED:mc_token>\"]"
+    );
+}
+
+#[test]
+fn batch_registration_multi_url_json_tree_and_oversized_line_budget() {
+    let redactor = Redactor::with_home("/Users/alice");
+    let quoted_secret = r#"pa"ss\word_secret"#;
+    redactor.register_batch(&[
+        ("proxy_user", "corp_proxy_user"),
+        ("proxy_auth", quoted_secret),
+        ("proxy_user", "corp_proxy_user"),
+        ("", ""),
+    ]);
+
+    // C4: Multiple URLs in one text string + single URL helper.
+    let multi_urls = "u1=http://u1:p@1@10.0.0.1:8080/a u2=socks5h://u2:p@2@[::1]:1080?x=y@z";
+    assert_eq!(
+        redact_urls_in_text(multi_urls),
+        "u1=http://<REDACTED:proxy_auth>@10.0.0.1:8080/a u2=socks5h://<REDACTED:proxy_auth>@[::1]:1080?x=y@z"
+    );
+    assert_eq!(
+        redact_single_url("https://alice:s@cr@t@example.com:8443/v1?q=1@2"),
+        "https://<REDACTED:proxy_auth>@example.com:8443/v1?q=1@2"
+    );
+
+    // A23: JSON values with quotes/backslashes are scrubbed BEFORE JSON string escaping.
+    let mut json_val = serde_json::json!({
+        "auth": quoted_secret,
+        "user": "corp_proxy_user",
+        "nested": ["/Users/alice/mods/a.jar"],
+        "/Users/alice/secret_key": "Bearer raw_tok_123"
+    });
+    redactor.redact_json_value(&mut json_val);
+    let encoded_json = serde_json::to_string(&json_val).unwrap();
+    assert!(!encoded_json.contains("pa\\\"ss"));
+    assert!(!encoded_json.contains("corp_proxy_user"));
+    assert!(!encoded_json.contains("/Users/alice"));
+    assert!(!encoded_json.contains("raw_tok_123"));
+    assert_eq!(json_val["auth"], "<REDACTED:proxy_auth>");
+    assert_eq!(json_val["user"], "<REDACTED:proxy_user>");
+    assert_eq!(
+        json_val["<USER_HOME>/secret_key"],
+        "Bearer <REDACTED:token>"
+    );
+
+    // B5: Oversized line (> 64 KiB) drains safely without leaking secrets at the 64 KiB boundary.
+    let mut giant = vec![b'x'; MAX_STREAM_LINE_BYTES - 8];
+    giant.extend_from_slice(b"http://leak_user:leak_pass@proxy.local:8080/end");
+    giant.extend_from_slice(&[b'y'; 4096]);
+    giant.extend_from_slice(b"\r\nok Bearer tail_token_999\n");
+
+    let mut out = Vec::new();
+    redactor.redact_reader(&giant[..], &mut out).unwrap();
+    let out_str = String::from_utf8(out).unwrap();
+    assert!(!out_str.contains("leak_user"));
+    assert!(!out_str.contains("leak_pass"));
+    assert!(!out_str.contains("tail_token_999"));
+    assert_eq!(
+        out_str,
+        "<REDACTED:oversized_line>\r\nok Bearer <REDACTED:token>\n"
     );
 }

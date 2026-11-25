@@ -1,3 +1,7 @@
+//! 进程内高频事件广播总线（In-process broadcast `EventBus` & typed envelopes）。
+//!
+//! 对接 Tauri `dmc:event` 与本机 `/v1/events` SSE；无活跃订阅者时跳过 JSON 序列化实现零分配快路径。
+
 use std::collections::BTreeMap;
 
 use schemars::JsonSchema;
@@ -113,13 +117,23 @@ impl EventBus {
         Self { tx }
     }
 
+    pub fn receiver_count(&self) -> usize {
+        self.tx.receiver_count()
+    }
+
     pub fn publish(&self, event: DmcEventEnvelope) {
+        if self.tx.receiver_count() == 0 {
+            return;
+        }
         let _ = self.tx.send(event);
     }
 
     pub fn publish_typed<T: Serialize>(&self, topic: impl Into<String>, payload: &T) {
+        if self.tx.receiver_count() == 0 {
+            return;
+        }
         if let Ok(envelope) = DmcEventEnvelope::from_typed(topic, payload) {
-            self.publish(envelope);
+            let _ = self.tx.send(envelope);
         }
     }
 
@@ -131,5 +145,54 @@ impl EventBus {
 impl Default for EventBus {
     fn default() -> Self {
         Self::new(Self::DEFAULT_CAPACITY)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use serde::Serializer;
+
+    use super::*;
+
+    struct CountingPayload {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl Serialize for CountingPayload {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            serializer.serialize_str("counted")
+        }
+    }
+
+    #[tokio::test]
+    async fn publish_typed_skips_serialization_when_no_subscribers_exist() {
+        let bus = EventBus::default();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let payload = CountingPayload {
+            calls: Arc::clone(&calls),
+        };
+
+        assert_eq!(bus.receiver_count(), 0);
+        bus.publish_typed(TOPIC_MC_LOG_BATCH, &payload);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        let mut rx = bus.subscribe();
+        assert_eq!(bus.receiver_count(), 1);
+        bus.publish_typed(TOPIC_MC_LOG_BATCH, &payload);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let received = rx.recv().await.expect("receive published event");
+        assert_eq!(
+            received.payload,
+            serde_json::Value::String("counted".into())
+        );
+
+        drop(rx);
+        assert_eq!(bus.receiver_count(), 0);
+        bus.publish_typed(TOPIC_MC_LOG_BATCH, &payload);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }

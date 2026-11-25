@@ -64,7 +64,7 @@ pub struct MultiSourceDownloader {
     pub(crate) mirrors: Arc<MirrorRegistry>,
     pub(crate) events: Option<EventBus>,
     pub(crate) config: DownloaderConfig,
-    global_semaphore: Arc<Semaphore>,
+    pub(crate) global_semaphore: Arc<Semaphore>,
 }
 
 impl MultiSourceDownloader {
@@ -173,9 +173,16 @@ impl MultiSourceDownloader {
         let paused_flag = Arc::new(AtomicBool::new(false));
         let first_error: Arc<Mutex<Option<DmcError>>> = Arc::new(Mutex::new(None));
 
-        let worker_limit = self.config.global_max_concurrency.max(1);
+        // Active HTTP transfers are strictly bounded by `self.global_semaphore`; allowing slightly
+        // more task futures lets queued items immediately use permits freed during 429 sleeps.
+        let task_fanout = self
+            .config
+            .global_max_concurrency
+            .max(1)
+            .saturating_mul(2)
+            .max(4);
         stream::iter(items)
-            .for_each_concurrent(worker_limit, |item| {
+            .for_each_concurrent(task_fanout, |item| {
                 let downloader = self.clone();
                 let metrics = Arc::clone(&metrics);
                 let cancel = cancel.clone();
@@ -187,15 +194,6 @@ impl MultiSourceDownloader {
                     if cancel.is_cancelled() || batch_stop.is_cancelled() {
                         return;
                     }
-                    let permit_res = tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => return,
-                        _ = batch_stop.cancelled() => return,
-                        p = downloader.global_semaphore.acquire() => p,
-                    };
-                    let Ok(_global_permit) = permit_res else {
-                        return;
-                    };
 
                     if let Err(err) = downloader
                         .process_single_item(&item, &metrics, &cancel, &batch_stop)
@@ -257,7 +255,6 @@ impl MultiSourceDownloader {
             return Err(err);
         }
 
-        let _ = metrics.to_download_progress(speed_bps);
         publish_progress_frame(&self.events, &metrics, speed_bps, "completed");
 
         Ok(DownloadReport {

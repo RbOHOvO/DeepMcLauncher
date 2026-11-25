@@ -26,7 +26,7 @@ impl YggdrasilAuthProvider {
             }
             let client_token = RedactedSecret::new(Uuid::new_v4().simple().to_string());
             let response = send(
-                self.client
+                self.http_client()
                     .post(auth_url(&server.api_url, "authenticate"))
                     .json(&json!({
                         "agent": { "name": "Minecraft", "version": 1 },

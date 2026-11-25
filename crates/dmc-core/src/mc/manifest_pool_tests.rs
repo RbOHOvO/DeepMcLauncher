@@ -185,3 +185,97 @@ fn collects_missing_and_corrupted_libraries_in_rapid_prelaunch_check() {
     assert!(missing.iter().all(|item| item.dest_path != good_path));
     assert!(missing.iter().any(|item| item.dest_path == bad_path));
 }
+
+#[tokio::test]
+async fn hardened_maven_coords_os_version_regex_native_only_and_parallel_pool_check() {
+    // Regression A8③: reject traversal & separator characters in Maven coordinates.
+    for bad_coord in [
+        "../../etc:passwd:1.0",
+        "com..evil:lib:1.0",
+        "com.evil:..:1.0",
+        "com.evil:lib:1.0/../../sh",
+        "com.evil:lib:1.0:../pwn",
+        "com.evil:lib:1.0@jar/../../x",
+    ] {
+        assert!(
+            maven_coord_to_rel_path(bad_coord).is_err(),
+            "expected unsafe coord `{bad_coord}` to fail"
+        );
+    }
+
+    // Regression A8③ + B6: `os.version` regex evaluation (cached).
+    let win10_ctx =
+        RuleContext::for_platform(HostPlatform::new(HostOs::Windows, TargetArch::X86_64))
+            .with_os_version(Some("10.0.22631".to_string()));
+    let win_rule = ManifestRule {
+        action: "allow".to_string(),
+        os: Some(OsRuleSpec {
+            name: Some("windows".to_string()),
+            version: Some("^10\\.".to_string()),
+            arch: None,
+        }),
+        features: Default::default(),
+    };
+    assert!(evaluate_rules(std::slice::from_ref(&win_rule), &win10_ctx));
+    let win8_ctx = win10_ctx.clone().with_os_version(Some("6.3".to_string()));
+    assert!(!evaluate_rules(&[win_rule], &win8_ctx));
+
+    // Regression A8② + B5: native-only classifier library without main `artifact` + >=16 assets.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let pool = SharedPool::from_data_root(tmp.path());
+
+    let mut objects = std::collections::BTreeMap::new();
+    for idx in 0..20_u32 {
+        let content = format!("asset-payload-{idx}");
+        let sha1 = hex::encode(Sha1::digest(content.as_bytes()));
+        let obj_path = pool.asset_object_path(&sha1);
+        if idx < 18 {
+            std::fs::create_dir_all(obj_path.parent().unwrap()).unwrap();
+            std::fs::write(&obj_path, content.as_bytes()).unwrap();
+        }
+        objects.insert(
+            format!("sound_{idx}.ogg"),
+            AssetObject {
+                hash: sha1,
+                size: content.len() as u64,
+            },
+        );
+    }
+    let asset_index = AssetIndexJson { objects };
+
+    let version_json = r#"{
+        "id": "1.12.2",
+        "mainClass": "net.minecraft.client.main.Main",
+        "libraries": [
+            {
+                "name": "org.lwjgl.lwjgl:lwjgl-platform:2.9.4-nightly",
+                "natives": { "windows": "natives-windows" },
+                "downloads": {
+                    "classifiers": {
+                        "natives-windows": {
+                            "sha1": "4444444444444444444444444444444444444444",
+                            "size": 256,
+                            "url": "https://libraries.minecraft.net/org/lwjgl/lwjgl/lwjgl-platform/2.9.4-nightly/lwjgl-platform-2.9.4-nightly-natives-windows.jar"
+                        }
+                    }
+                }
+            }
+        ]
+    }"#;
+    let version: VersionJson = serde_json::from_str(version_json).expect("parse 1.12.2 json");
+
+    let missing = pool
+        .collect_missing_files_async(version, vec![], Some(asset_index), win10_ctx, true)
+        .await
+        .expect("async parallel pool check");
+    // Exactly 1 native classifier JAR + 2 missing assets (NO phantom main `lwjgl-platform-2.9.4-nightly.jar`!).
+    assert_eq!(missing.len(), 3);
+    assert!(missing.iter().any(|i| i
+        .dest_path
+        .to_string_lossy()
+        .ends_with("lwjgl-platform-2.9.4-nightly-natives-windows.jar")));
+    assert!(!missing.iter().any(|i| i
+        .dest_path
+        .to_string_lossy()
+        .ends_with("lwjgl-platform-2.9.4-nightly.jar")));
+}

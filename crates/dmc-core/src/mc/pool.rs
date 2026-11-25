@@ -1,18 +1,16 @@
-//! `<DataRoot>/pool/` 全局共享只读公共池路径定位与游戏启动前快速文件完整性自检。
+//! `<DataRoot>/pool/` 全局共享只读公共池路径定位与游戏启动前并发文件完整性自检。
 //! Global shared read-only asset/library/version pool and pre-launch integrity verification.
 
 use std::collections::BTreeSet;
-use std::fs::File;
-use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use sha1::{Digest as _, Sha1};
-
-use crate::error::DmcResult;
+use crate::error::{DmcError, DmcResult};
 use crate::mc::manifest::{
     maven_coord_to_rel_path, AssetIndexJson, RuleContext, VersionJson, MOJANG_LIBRARIES_BASE_URL,
     MOJANG_RESOURCES_BASE_URL,
 };
+use crate::net::downloader::verify::compute_file_sha1_sync;
 use crate::types::{AssetKind, DownloadItem, HashSpec, LoaderLibrary};
 
 /// Shared read-only asset/library/version/runtime pool under `<DataRoot>/pool/`.
@@ -88,8 +86,32 @@ impl SharedPool {
         self.pool_root.join("tools")
     }
 
-    /// Pre-launch rapid integrity check: compares local files against expected existence,
-    /// file size, and optional SHA-1 hash, returning missing/corrupted `DownloadItem`s.
+    /// Async wrapper running [`Self::collect_missing_files`] inside `tokio::task::spawn_blocking`
+    /// so checking 3,500+ asset files never blocks Tokio async runtime threads.
+    pub async fn collect_missing_files_async(
+        &self,
+        version: VersionJson,
+        extra_libraries: Vec<LoaderLibrary>,
+        asset_index: Option<AssetIndexJson>,
+        rule_ctx: RuleContext,
+        verify_hashes: bool,
+    ) -> DmcResult<Vec<DownloadItem>> {
+        let pool = self.clone();
+        tokio::task::spawn_blocking(move || {
+            pool.collect_missing_files(
+                &version,
+                &extra_libraries,
+                asset_index.as_ref(),
+                &rule_ctx,
+                verify_hashes,
+            )
+        })
+        .await
+        .map_err(|err| DmcError::internal(format!("pool integrity check panicked: {err}")))?
+    }
+
+    /// Pre-launch integrity check: defaults to fast existence + size checks (`verify_hashes = false`),
+    /// and uses bounded parallel worker threads when `verify_hashes = true` on large batches.
     pub fn collect_missing_files(
         &self,
         version: &VersionJson,
@@ -98,30 +120,98 @@ impl SharedPool {
         rule_ctx: &RuleContext,
         verify_hashes: bool,
     ) -> DmcResult<Vec<DownloadItem>> {
-        let mut missing = Vec::new();
-        let mut seen_dests: BTreeSet<PathBuf> = BTreeSet::new();
+        let candidates =
+            self.enumerate_expected_files(version, extra_libraries, asset_index, rule_ctx)?;
 
-        let mut push_if_missing = |item: DownloadItem| {
-            if !seen_dests.insert(item.dest_path.clone()) {
-                return;
-            }
-            let expected_sha1 = match &item.hash {
-                Some(HashSpec::Sha1(h)) => Some(h.as_str()),
-                _ => None,
-            };
-            if !verify_file_integrity(
-                &item.dest_path,
-                item.expected_size,
-                expected_sha1,
-                verify_hashes,
-            ) {
-                missing.push(item);
+        if verify_hashes && candidates.len() >= 16 {
+            let worker_count = std::thread::available_parallelism()
+                .map(|n| n.get().clamp(2, 8))
+                .unwrap_or(4)
+                .min(candidates.len());
+            let mut flags = vec![false; candidates.len()];
+            let cursor = AtomicUsize::new(0);
+
+            // Partition deterministically via index cursor without cloning `DownloadItem`s.
+            let results: Vec<bool> = std::thread::scope(|s| {
+                let items_ref = &candidates;
+                let cursor_ref = &cursor;
+                let mut handles = Vec::with_capacity(worker_count);
+                for _ in 0..worker_count {
+                    handles.push(s.spawn(move || {
+                        let mut local = Vec::new();
+                        loop {
+                            let idx = cursor_ref.fetch_add(1, Ordering::Relaxed);
+                            if idx >= items_ref.len() {
+                                break;
+                            }
+                            let item = &items_ref[idx];
+                            let expected_sha1 = match &item.hash {
+                                Some(HashSpec::Sha1(h)) => Some(h.as_str()),
+                                _ => None,
+                            };
+                            let ok = verify_file_integrity(
+                                &item.dest_path,
+                                item.expected_size,
+                                expected_sha1,
+                                true,
+                            );
+                            local.push((idx, ok));
+                        }
+                        local
+                    }));
+                }
+                for h in handles {
+                    if let Ok(pairs) = h.join() {
+                        for (idx, ok) in pairs {
+                            flags[idx] = ok;
+                        }
+                    }
+                }
+                flags
+            });
+
+            return Ok(candidates
+                .into_iter()
+                .zip(results)
+                .filter_map(|(item, ok)| (!ok).then_some(item))
+                .collect());
+        }
+
+        Ok(candidates
+            .into_iter()
+            .filter(|item| {
+                let expected_sha1 = match &item.hash {
+                    Some(HashSpec::Sha1(h)) => Some(h.as_str()),
+                    _ => None,
+                };
+                !verify_file_integrity(
+                    &item.dest_path,
+                    item.expected_size,
+                    expected_sha1,
+                    verify_hashes,
+                )
+            })
+            .collect())
+    }
+
+    fn enumerate_expected_files(
+        &self,
+        version: &VersionJson,
+        extra_libraries: &[LoaderLibrary],
+        asset_index: Option<&AssetIndexJson>,
+        rule_ctx: &RuleContext,
+    ) -> DmcResult<Vec<DownloadItem>> {
+        let mut items = Vec::new();
+        let mut seen_dests: BTreeSet<PathBuf> = BTreeSet::new();
+        let mut push_unique = |item: DownloadItem| {
+            if seen_dests.insert(item.dest_path.clone()) {
+                items.push(item);
             }
         };
 
         // 1. Client JAR.
         if let Some(client) = version.downloads.as_ref().and_then(|d| d.client.as_ref()) {
-            push_if_missing(DownloadItem {
+            push_unique(DownloadItem {
                 url: client.url.clone(),
                 asset_kind: AssetKind::ClientJar,
                 dest_path: self.client_jar_path(&version.id),
@@ -133,52 +223,67 @@ impl SharedPool {
 
         // 2. Mojang rule-filtered libraries + OS native classifiers.
         for lib in version.active_libraries(rule_ctx) {
-            if let Some(artifact) = lib.downloads.as_ref().and_then(|d| d.artifact.as_ref()) {
-                let rel = match &artifact.path {
-                    Some(p) if !p.is_empty() => p.clone(),
-                    _ => maven_coord_to_rel_path(&lib.name)?,
-                };
-                push_if_missing(DownloadItem {
-                    url: artifact.url.clone(),
-                    asset_kind: AssetKind::Library,
-                    dest_path: self.library_path(&rel),
-                    hash: Some(HashSpec::Sha1(artifact.sha1.clone())),
-                    expected_size: Some(artifact.size),
-                    allow_mirrors: true,
-                });
-            } else if let Some(base_url) = &lib.url {
-                let rel = maven_coord_to_rel_path(&lib.name)?;
-                let trimmed = base_url.trim_end_matches('/');
-                push_if_missing(DownloadItem {
-                    url: format!("{trimmed}/{rel}"),
-                    asset_kind: AssetKind::Library,
-                    dest_path: self.library_path(&rel),
-                    hash: None,
-                    expected_size: None,
-                    allow_mirrors: true,
-                });
-            } else {
-                let rel = maven_coord_to_rel_path(&lib.name)?;
-                push_if_missing(DownloadItem {
-                    url: format!("{MOJANG_LIBRARIES_BASE_URL}/{rel}"),
-                    asset_kind: AssetKind::Library,
-                    dest_path: self.library_path(&rel),
-                    hash: None,
-                    expected_size: None,
-                    allow_mirrors: true,
-                });
+            match &lib.downloads {
+                Some(downloads) => {
+                    if let Some(ref artifact) = downloads.artifact {
+                        let rel = match &artifact.path {
+                            Some(p) if !p.is_empty() => p.clone(),
+                            _ => maven_coord_to_rel_path(&lib.name)?,
+                        };
+                        push_unique(DownloadItem {
+                            url: artifact.url.clone(),
+                            asset_kind: AssetKind::Library,
+                            dest_path: self.library_path(&rel),
+                            hash: Some(HashSpec::Sha1(artifact.sha1.clone())),
+                            expected_size: Some(artifact.size),
+                            allow_mirrors: true,
+                        });
+                    } else if downloads.classifiers.is_empty() && lib.natives.is_empty() {
+                        // Non-native entry with empty `downloads` object: fall back to Maven URL.
+                        let rel = maven_coord_to_rel_path(&lib.name)?;
+                        let base = lib
+                            .url
+                            .as_deref()
+                            .unwrap_or(MOJANG_LIBRARIES_BASE_URL)
+                            .trim_end_matches('/');
+                        push_unique(DownloadItem {
+                            url: format!("{base}/{rel}"),
+                            asset_kind: AssetKind::Library,
+                            dest_path: self.library_path(&rel),
+                            hash: None,
+                            expected_size: None,
+                            allow_mirrors: true,
+                        });
+                    }
+                }
+                None => {
+                    let rel = maven_coord_to_rel_path(&lib.name)?;
+                    let base = lib
+                        .url
+                        .as_deref()
+                        .unwrap_or(MOJANG_LIBRARIES_BASE_URL)
+                        .trim_end_matches('/');
+                    push_unique(DownloadItem {
+                        url: format!("{base}/{rel}"),
+                        asset_kind: AssetKind::Library,
+                        dest_path: self.library_path(&rel),
+                        hash: None,
+                        expected_size: None,
+                        allow_mirrors: true,
+                    });
+                }
             }
 
-            if let Some(native) = VersionJson::resolve_native_artifact(
+            if let Some((classifier, native)) = VersionJson::resolve_native_classifier_and_artifact(
                 lib,
                 rule_ctx.platform.os,
                 rule_ctx.platform.arch,
             ) {
                 let rel = match &native.path {
                     Some(p) if !p.is_empty() => p.clone(),
-                    _ => maven_coord_to_rel_path(&lib.name)?,
+                    _ => maven_coord_to_rel_path(&format!("{}:{classifier}", lib.name))?,
                 };
-                push_if_missing(DownloadItem {
+                push_unique(DownloadItem {
                     url: native.url.clone(),
                     asset_kind: AssetKind::Library,
                     dest_path: self.library_path(&rel),
@@ -197,7 +302,7 @@ impl SharedPool {
                 } else {
                     self.libraries_dir().join(&lib.path)
                 };
-                push_if_missing(DownloadItem {
+                push_unique(DownloadItem {
                     url: url.clone(),
                     asset_kind: AssetKind::Library,
                     dest_path: dest,
@@ -210,7 +315,7 @@ impl SharedPool {
 
         // 4. Asset index JSON itself.
         if let Some(ref idx_ref) = version.asset_index {
-            push_if_missing(DownloadItem {
+            push_unique(DownloadItem {
                 url: idx_ref.url.clone(),
                 asset_kind: AssetKind::Manifest,
                 dest_path: self.asset_index_path(&idx_ref.id),
@@ -224,7 +329,7 @@ impl SharedPool {
         if let Some(index) = asset_index {
             for obj in index.objects.values() {
                 let prefix = obj.hash.get(0..2).unwrap_or("00");
-                push_if_missing(DownloadItem {
+                push_unique(DownloadItem {
                     url: format!("{MOJANG_RESOURCES_BASE_URL}/{prefix}/{}", obj.hash),
                     asset_kind: AssetKind::Asset,
                     dest_path: self.asset_object_path(&obj.hash),
@@ -235,7 +340,7 @@ impl SharedPool {
             }
         }
 
-        Ok(missing)
+        Ok(items)
     }
 }
 
@@ -273,15 +378,5 @@ pub fn verify_file_integrity(
 }
 
 pub fn compute_file_sha1(path: &Path) -> DmcResult<String> {
-    let mut file = File::open(path)?;
-    let mut hasher = Sha1::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(hex::encode(hasher.finalize()))
+    compute_file_sha1_sync(path)
 }

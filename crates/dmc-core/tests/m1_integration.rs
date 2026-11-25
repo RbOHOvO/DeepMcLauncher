@@ -568,3 +568,152 @@ async fn e2e_4_hot_disable_bmclapi_updates_config_broadcasts_capabilities_and_re
     assert_eq!(std::fs::read(&dest).expect("read downloaded file"), payload);
     assert!(!part.exists(), ".part staging file should be finalized");
 }
+
+#[tokio::test]
+async fn e2e_5_app_lock_pending_op_clone_and_working_dir_guards() {
+    let tmp = tempfile::tempdir().expect("create tempdir");
+    let paths = test_paths(&tmp);
+
+    let core = AppCore::open(paths.clone()).expect("open primary AppCore");
+
+    // 1. A4: Opening a second persistent AppCore on the same AppDir while `core` is alive MUST fail with InstanceBusy.
+    let second_err = match AppCore::open(paths.clone()) {
+        Ok(_) => panic!("second concurrent AppCore::open must be blocked by AppLock"),
+        Err(err) => err,
+    };
+    assert_eq!(second_err.code, ErrorCode::InstanceBusy);
+
+    let cfg = sample_instance("inst_e2e5", "Guard Pack");
+    core.create_instance(&cfg).await.expect("create inst_e2e5");
+
+    // 2. A1: Traversal instance_id / clone_id and untrusted working_dir MUST be blocked.
+    assert_eq!(
+        core.instance_dir("../escape")
+            .expect_err("traversal instance_id must fail")
+            .code,
+        ErrorCode::InvalidParams
+    );
+
+    let untrusted_spec = LaunchCommandSpec {
+        program: PathBuf::from("/bin/echo"),
+        args: vec!["hello".to_string()],
+        working_dir: tmp.path().to_path_buf(),
+        env: BTreeMap::new(),
+    };
+    let wd_err = core
+        .launch_custom_command_for_instance("inst_e2e5", None, &untrusted_spec, vec![], false)
+        .await
+        .expect_err("arbitrary working_dir must be rejected");
+    assert_eq!(wd_err.code, ErrorCode::SandboxViolation);
+
+    let empty_wd_spec = LaunchCommandSpec {
+        program: PathBuf::from("/bin/echo"),
+        args: vec!["hello".to_string()],
+        working_dir: PathBuf::new(),
+        env: BTreeMap::new(),
+    };
+    let bad_clone_err = core
+        .launch_custom_command_for_instance(
+            "inst_e2e5",
+            Some("../escape"),
+            &empty_wd_spec,
+            vec![],
+            false,
+        )
+        .await
+        .expect_err("traversal clone_id must fail");
+    assert_eq!(bad_clone_err.code, ErrorCode::InvalidParams);
+
+    let missing_clone_err = core
+        .launch_custom_command_for_instance(
+            "inst_e2e5",
+            Some("clone_nonexistent"),
+            &empty_wd_spec,
+            vec![],
+            false,
+        )
+        .await
+        .expect_err("nonexistent clone_id must fail");
+    assert_eq!(missing_clone_err.code, ErrorCode::NotFound);
+
+    // 3. A2: Residual `.dmc/pending_op.json` MUST block launching (even with force_multi_launch = true).
+    let inst_dir = core.instance_dir("inst_e2e5").expect("inst dir");
+    let pending_path = inst_dir.join(".dmc/pending_op.json");
+    std::fs::write(&pending_path, br#"{"op_kind":"test"}"#).expect("write residual pending_op");
+
+    let pending_err = core
+        .launch_custom_command_for_instance("inst_e2e5", None, &empty_wd_spec, vec![], true)
+        .await
+        .expect_err("residual pending_op.json must block launch");
+    assert_eq!(pending_err.code, ErrorCode::InstanceBusy);
+    assert!(core
+        .db()
+        .expect("db")
+        .list_active_for_instance("inst_e2e5")
+        .expect("list active")
+        .is_empty());
+
+    std::fs::remove_file(&pending_path).expect("remove residual pending_op");
+
+    // 4. A15/A16/A18: Config validation rejects plaintext proxy userinfo & invalid concurrency; cred_key trims cleanly.
+    let mut bad_cfg = core.config_snapshot().await;
+    bad_cfg.network.proxy_host = Some("alice:secret@proxy.example.com".to_string());
+    assert_eq!(
+        core.save_config(bad_cfg)
+            .await
+            .expect_err("plaintext proxy userinfo must be rejected")
+            .code,
+        ErrorCode::InvalidParams
+    );
+
+    let mut bad_conc = core.config_snapshot().await;
+    bad_conc.network.max_concurrency = 0;
+    assert_eq!(
+        core.save_config(bad_conc)
+            .await
+            .expect_err("zero max_concurrency must be rejected")
+            .code,
+        ErrorCode::InvalidParams
+    );
+
+    let pid_uuid = Uuid::new_v4();
+    let padded_acc = AccountRecord {
+        id: "acc_padded".to_string(),
+        kind: AccountKind::Microsoft,
+        username: "TrimmedUser".to_string(),
+        uuid: pid_uuid.simple().to_string(),
+        yggdrasil_api_url: None,
+        cred_key: Some("  cred_padded_key  ".to_string()),
+        skin_url: None,
+        updated_at: Utc::now().to_rfc3339(),
+    };
+    let creds = AuthCredentials::Microsoft {
+        profile_id: pid_uuid,
+        username: "TrimmedUser".to_string(),
+        access_token: RedactedSecret::new("tok_trimmed_access_99"),
+        refresh_token: RedactedSecret::new("tok_trimmed_refresh_99"),
+        expires_at: Utc::now().timestamp() + 3600,
+    };
+    core.save_account_with_credentials(padded_acc, &creds, true)
+        .await
+        .expect("save padded cred_key account");
+    let saved_acc = core
+        .config_snapshot()
+        .await
+        .accounts
+        .into_iter()
+        .find(|a| a.id == "acc_padded")
+        .expect("account persisted");
+    assert_eq!(saved_acc.cred_key.as_deref(), Some("cred_padded_key"));
+
+    let prepared = core
+        .prepare_launch_auth("inst_e2e5", Some("acc_padded"), CancellationToken::new())
+        .await
+        .expect("prepare auth with normalized cred_key");
+    assert_eq!(prepared.access_token, "tok_trimmed_access_99");
+
+    // Dropping `core` releases `AppLock` so reopening immediately succeeds.
+    drop(core);
+    let reopened = AppCore::open(paths).expect("reopen after dropping AppCore");
+    assert_eq!(reopened.list_instances().expect("list").len(), 1);
+}

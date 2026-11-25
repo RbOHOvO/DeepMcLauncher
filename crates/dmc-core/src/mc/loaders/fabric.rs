@@ -8,6 +8,7 @@ use tokio_util::sync::CancellationToken;
 use super::{default_http_client, fetch_text_cancellable, StandardProfileJson};
 use crate::error::DmcResult;
 use crate::mc::manifest::maven_coord_to_rel_path;
+use crate::net::NetClient;
 use crate::traits::ModLoader;
 use crate::types::{
     LoaderInstallRequest, LoaderKind, LoaderLibrary, LoaderProfilePatch, LoaderVersion,
@@ -43,6 +44,14 @@ impl FabricLoader {
             client: default_http_client(),
             meta_base_url: FABRIC_META_BASE_URL.to_string(),
             include_fabric_api: true,
+        }
+    }
+
+    pub fn from_net_client(net_client: &NetClient, include_fabric_api: bool) -> Self {
+        Self {
+            client: net_client.http().clone(),
+            meta_base_url: FABRIC_META_BASE_URL.to_string(),
+            include_fabric_api,
         }
     }
 

@@ -8,7 +8,6 @@ use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 use crate::events::{EventBus, TaskProgressBatch, TaskProgressItem, TOPIC_TASK_PROGRESS_BATCH};
-use crate::types::DownloadProgress;
 
 /// Lock-free atomic progress counters shared across concurrent workers of a single batch.
 pub(crate) struct SharedBatchMetrics {
@@ -78,19 +77,6 @@ impl SharedBatchMetrics {
             completed_files: self.completed_files.load(Ordering::Relaxed),
             total_files: self.total_files,
             status: status.to_string(),
-        }
-    }
-
-    pub(crate) fn to_download_progress(&self, speed_bps: u64) -> DownloadProgress {
-        let completed = self.completed_bytes.load(Ordering::Relaxed);
-        let total = self.total_bytes.load(Ordering::Relaxed).max(completed);
-        DownloadProgress {
-            task_id: self.task_id.clone(),
-            completed_bytes: completed,
-            total_bytes: total,
-            speed_bytes_per_sec: speed_bps,
-            completed_files: self.completed_files.load(Ordering::Relaxed),
-            total_files: self.total_files,
         }
     }
 }

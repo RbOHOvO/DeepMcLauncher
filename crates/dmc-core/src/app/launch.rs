@@ -1,5 +1,5 @@
-//! Metadata-driven Java discovery/matching, instance-locked launching, and graceful process stop.
-//! 启动与运行时编排：负责本地 Java 探测与元数据匹配、与写操作同锁的 `STARTING` 登记启动及优雅停机。
+//! Trusted instance/clone launch orchestration, in-lock baseline verification, and verified stop.
+//! 启动与运行时编排：受信实例/副本目录解析、`pending_op` 与快照指纹复核、全链路取消保护及精确停机终态核验。
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -8,76 +8,63 @@ use std::time::Duration;
 use sysinfo::System;
 use tokio_util::sync::CancellationToken;
 
-use crate::error::{DmcError, DmcResult};
-use crate::events::{McProcessStateEvent, TOPIC_MC_PROCESS_STATE};
-use crate::java::{
-    detect_rosetta_status, ensure_rosetta_ready, plan_java_runtime, scan_local_javas, HostPlatform,
-    JavaMatchRequest,
-};
+use crate::error::{DmcError, DmcResult, ErrorCode};
+use crate::events::TOPIC_MC_PROCESS_STATE;
+use crate::java::{detect_rosetta_status, ensure_rosetta_ready, HostPlatform};
 use crate::mc::{
     build_launch_command, LaunchBuildInput, LaunchCommandSpec, LogRedactorFn, RunLifecycleHook,
     SharedPool, VersionJson,
 };
 use crate::security::RedactionExit;
+use crate::storage::validate_id;
 use crate::types::{
-    JavaInstallPlan, JavaMode, JavaRuntimeInfo, LaunchHandle, LaunchRequest, LoaderProfilePatch,
-    RunState,
+    InstanceConfig, JavaMode, LaunchHandle, LaunchRequest, LoaderProfilePatch, RunState,
 };
 
-use super::AppCore;
+use super::java_tools::verify_javaagent_jar_present;
+use super::{AppCore, PersistentState};
 
 const DEFAULT_STOP_GRACE_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Resolves `(config_snapshot, raw_toml_sha256, trusted_game_dir)` from either `<DataRoot>/instances/<id>`
+/// or an existing verified clone `<DataRoot>/clones/<clone_id>` belonging to `instance_id` (A1, A6).
+fn resolve_trusted_target(
+    p: &PersistentState,
+    instance_id: &str,
+    clone_id: Option<&str>,
+) -> DmcResult<(InstanceConfig, String, PathBuf)> {
+    validate_id(instance_id)?;
+    match clone_id {
+        None => {
+            let (cfg, fp) = p
+                .instance_store
+                .load_instance_with_fingerprint(instance_id)?;
+            let dir = p.paths.instances_dir().join(&cfg.id);
+            Ok((cfg, fp, dir))
+        }
+        Some(cid) => {
+            let (clone_cfg, fp) = p.instance_store.load_clone_with_fingerprint(cid)?;
+            if clone_cfg.id != instance_id {
+                return Err(DmcError::invalid_params(format!(
+                    "Clone '{cid}' belongs to instance '{}', not '{instance_id}'",
+                    clone_cfg.id
+                )));
+            }
+            let dir = p.paths.data_root.join("clones").join(cid);
+            Ok((clone_cfg, fp, dir))
+        }
+    }
+}
+
 impl AppCore {
-    // ── Java Discovery & Metadata-Driven Matching ────────────────────────────
-
-    pub async fn probe_local_java(&self) -> DmcResult<Vec<JavaRuntimeInfo>> {
-        let data_root = self
-            .persistent
-            .as_ref()
-            .map(|p| p.paths.data_root.as_path());
-        Ok(scan_local_javas(data_root).await)
-    }
-
-    pub async fn match_java_for_mc(
-        &self,
-        mc_version: &str,
-        required_major: u32,
-        component_name: Option<&str>,
-    ) -> DmcResult<JavaInstallPlan> {
-        let installed = self.probe_local_java().await?;
-        self.match_java_with_installed(mc_version, required_major, component_name, &installed)
-    }
-
-    pub fn match_java_with_installed(
-        &self,
-        mc_version: &str,
-        required_major: u32,
-        component_name: Option<&str>,
-        installed: &[JavaRuntimeInfo],
-    ) -> DmcResult<JavaInstallPlan> {
-        let host = HostPlatform::current();
-        plan_java_runtime(
-            &JavaMatchRequest {
-                mc_version: mc_version.to_string(),
-                required_java_major: required_major,
-                mojang_component: component_name.map(str::to_string),
-                host,
-            },
-            installed,
-        )
-    }
-
-    // ── Process Launching & Lifecycle Control ────────────────────────────────
-
     fn log_redactor_fn(&self) -> LogRedactorFn {
         let redactor = Arc::clone(&self.redactor);
         Arc::new(move |line: &str| redactor.redact_for_exit(RedactionExit::GameLog, line))
     }
 
-    /// Launches a custom command bound to an instance under the exact same `InstanceLockManager`
-    /// mutex used by `save_instance`, registering `STARTING` -> `RUNNING` -> `EXITED` in `AppDb`
-    /// and streaming real-time `Redactor`-scrubbed logs to `.dmc/game_logs/<run_id>.log`.
+    /// Launches a custom command bound to a validated instance or registered clone under
+    /// `InstanceLockManager`, enforcing `require_no_pending_op` (A2) and confining `working_dir`
+    /// strictly to the trusted resolved target directory (A1).
     pub async fn launch_custom_command_for_instance(
         &self,
         instance_id: &str,
@@ -87,6 +74,11 @@ impl AppCore {
         force_multi_launch: bool,
     ) -> DmcResult<LaunchHandle> {
         let p = self.persistent()?;
+        validate_id(instance_id)?;
+        if let Some(cid) = clone_id {
+            validate_id(cid)?;
+        }
+
         let _guard = if clone_id.is_none() && !force_multi_launch {
             self.instance_locks
                 .acquire_for_write(instance_id, &p.db)
@@ -95,14 +87,25 @@ impl AppCore {
             self.instance_locks.acquire(instance_id).await?
         };
 
-        let _instance = p.instance_store.load_instance(instance_id)?;
-        let mut effective_spec = spec.clone();
-        if effective_spec.working_dir.as_os_str().is_empty() {
-            effective_spec.working_dir = match clone_id {
-                Some(cid) => p.paths.data_root.join("clones").join(cid),
-                None => p.paths.instances_dir().join(instance_id),
-            };
+        if clone_id.is_none() {
+            // A2: Block launching any formal instance (even force_multi_launch) that holds a residual pending_op.json!
+            p.instance_store.require_no_pending_op(instance_id)?;
         }
+
+        let (_target_cfg, _fp, trusted_game_dir) =
+            resolve_trusted_target(p, instance_id, clone_id)?;
+
+        let mut effective_spec = spec.clone();
+        if !effective_spec.working_dir.as_os_str().is_empty()
+            && effective_spec.working_dir != trusted_game_dir
+        {
+            return Err(DmcError::sandbox_violation(format!(
+                "Untrusted working_dir '{}' rejected; launch must stay within '{}'",
+                effective_spec.working_dir.display(),
+                trusted_game_dir.display()
+            )));
+        }
+        effective_spec.working_dir = trusted_game_dir;
 
         let hook: Arc<dyn RunLifecycleHook> = Arc::clone(&p.run_hook) as Arc<dyn RunLifecycleHook>;
         self.process_manager
@@ -118,8 +121,9 @@ impl AppCore {
     }
 
     /// Full Minecraft launch pipeline:
-    /// resolves auth tokens and Java runtime, builds the sanitized JVM launch command, then
-    /// acquires the instance lock to atomically register `STARTING` and spawn the detached process.
+    /// 1. Reads a single consistent `(InstanceConfig, toml_sha256, game_dir)` snapshot from the target (A1, A6);
+    /// 2. Prepares auth tokens (verifying `authlib-injector.jar` for Yggdrasil, A19) and matches Java with full `CancellationToken` checks (A7);
+    /// 3. Acquires the instance lock cancellably, verifies `require_no_pending_op` (A2) and unchanged `(mutation_rev, toml_sha256)` (A6), and spawns!
     pub async fn launch_instance(
         &self,
         request: &LaunchRequest,
@@ -127,30 +131,47 @@ impl AppCore {
         loader_patch: Option<&LoaderProfilePatch>,
         cancel: CancellationToken,
     ) -> DmcResult<LaunchHandle> {
+        if cancel.is_cancelled() {
+            return Err(DmcError::cancelled("Launch cancelled before preparation"));
+        }
+
         let p = self.persistent()?;
-        let instance = p.instance_store.load_instance(&request.instance_id)?;
+        let clone_id = request.clone_id.as_deref();
+        let (target_instance, baseline_fp, trusted_game_dir) =
+            resolve_trusted_target(p, &request.instance_id, clone_id)?;
 
         let auth = self
-            .prepare_launch_auth(
-                &request.instance_id,
+            .prepare_launch_auth_for_instance(
+                &target_instance,
                 request.account_id_override.as_deref(),
-                cancel,
+                cancel.child_token(),
             )
             .await?;
+        if cancel.is_cancelled() {
+            return Err(DmcError::cancelled("Launch cancelled after authentication"));
+        }
+
+        verify_javaagent_jar_present(&auth.extra_jvm_args)?;
 
         let host = HostPlatform::current();
-        let java_path = if instance.runtime.java_mode == JavaMode::Custom
-            && !instance.runtime.java_path.trim().is_empty()
+        let java_path = if target_instance.runtime.java_mode == JavaMode::Custom
+            && !target_instance.runtime.java_path.trim().is_empty()
         {
-            PathBuf::from(&instance.runtime.java_path)
+            PathBuf::from(&target_instance.runtime.java_path)
         } else {
-            let plan = self
-                .match_java_for_mc(
-                    &instance.game.mc_version,
-                    version.required_java_major(),
-                    version.java_component(),
-                )
-                .await?;
+            let installed = tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    return Err(DmcError::cancelled("Launch cancelled during Java runtime scan"));
+                }
+                res = self.probe_local_java() => res?,
+            };
+            let plan = self.match_java_with_installed(
+                &target_instance.game.mc_version,
+                version.required_java_major(),
+                version.java_component(),
+                &installed,
+            )?;
             if plan.requires_rosetta {
                 let status = detect_rosetta_status(host);
                 ensure_rosetta_ready(&plan, &status)?;
@@ -158,26 +179,20 @@ impl AppCore {
             plan.existing_match.map(|j| j.path).ok_or_else(|| {
                 DmcError::not_found(format!(
                     "No local Java {} ({:?}) runtime found for Minecraft {}",
-                    plan.required_major, plan.target_arch, instance.game.mc_version
+                    plan.required_major, plan.target_arch, target_instance.game.mc_version
                 ))
             })?
         };
 
-        let is_clone = request.clone_id.is_some();
-        let game_dir = match request.clone_id.as_deref() {
-            Some(cid) => p.paths.data_root.join("clones").join(cid),
-            None => p.paths.instances_dir().join(&instance.id),
-        };
         let pool = SharedPool::from_data_root(&p.paths.data_root);
-
         let mut sys = System::new();
         sys.refresh_memory();
         let system_total_memory_mb = Some(sys.total_memory() / (1024 * 1024));
 
-        let spec = build_launch_command(&LaunchBuildInput {
-            instance: &instance,
-            game_dir: &game_dir,
-            is_clone,
+        let mut spec = build_launch_command(&LaunchBuildInput {
+            instance: &target_instance,
+            game_dir: &trusted_game_dir,
+            is_clone: clone_id.is_some(),
             java_path,
             pool: &pool,
             version,
@@ -187,6 +202,7 @@ impl AppCore {
             system_total_memory_mb,
             quick_play_override: request.quick_play_server.as_deref(),
         })?;
+        spec.working_dir = trusted_game_dir.clone();
 
         let extra_secrets = if auth.access_token.is_empty() || auth.access_token == "0" {
             Vec::new()
@@ -194,14 +210,53 @@ impl AppCore {
             vec![auth.access_token.clone()]
         };
 
-        self.launch_custom_command_for_instance(
-            &request.instance_id,
-            request.clone_id.as_deref(),
-            &spec,
-            extra_secrets,
-            request.force_multi_launch,
-        )
-        .await
+        let lock_fut = async {
+            if clone_id.is_none() && !request.force_multi_launch {
+                self.instance_locks
+                    .acquire_for_write(&request.instance_id, &p.db)
+                    .await
+            } else {
+                self.instance_locks.acquire(&request.instance_id).await
+            }
+        };
+        let _guard = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                return Err(DmcError::cancelled("Launch cancelled while waiting for instance lock"));
+            }
+            res = lock_fut => res?,
+        };
+
+        // Final cancellation check before STARTING registration (A7).
+        if cancel.is_cancelled() {
+            return Err(DmcError::cancelled("Launch cancelled before process spawn"));
+        }
+
+        if clone_id.is_none() {
+            p.instance_store
+                .require_no_pending_op(&request.instance_id)?;
+        }
+
+        // Re-verify baseline `(mutation_rev, toml_sha256)` under the instance lock (A6).
+        let (latest_cfg, latest_fp, _) = resolve_trusted_target(p, &request.instance_id, clone_id)?;
+        if latest_cfg.mutation_rev != target_instance.mutation_rev || latest_fp != baseline_fp {
+            return Err(DmcError::new(
+                ErrorCode::CloneBaseConflict,
+                "Instance configuration changed during launch preparation; please retry launch",
+            ));
+        }
+
+        let hook: Arc<dyn RunLifecycleHook> = Arc::clone(&p.run_hook) as Arc<dyn RunLifecycleHook>;
+        self.process_manager
+            .spawn_process(
+                &request.instance_id,
+                clone_id,
+                &spec,
+                extra_secrets,
+                self.log_redactor_fn(),
+                hook,
+            )
+            .await
     }
 
     /// Gracefully stops a running process and waits until logs are flushed and `active_runs`
@@ -211,7 +266,8 @@ impl AppCore {
             .await
     }
 
-    /// Gracefully stops a running process with a custom `grace_timeout` before force-killing.
+    /// Gracefully stops a running process, using event broadcasts strictly as wakeups while
+    /// propagating DB errors and verifying terminal `EXITED` persistence before returning (A8).
     pub async fn stop_run_with_timeout(
         &self,
         run_id: &str,
@@ -221,35 +277,49 @@ impl AppCore {
         self.process_manager.stop_run(run_id, grace_timeout).await?;
 
         let deadline = tokio::time::Instant::now() + grace_timeout + Duration::from_secs(3);
-        while tokio::time::Instant::now() < deadline {
-            if !self
-                .process_manager
-                .active_run_ids()
-                .await
-                .iter()
-                .any(|id| id == run_id)
-            {
-                let still_in_db = self
-                    .persistent
-                    .as_ref()
-                    .and_then(|p| p.db.list_non_exited_runs().ok())
-                    .is_some_and(|runs| runs.iter().any(|r| r.run_id == run_id));
-                if !still_in_db {
-                    return Ok(());
-                }
+        loop {
+            if self.is_run_fully_exited(run_id).await? {
+                return Ok(());
             }
 
-            if let Ok(Ok(env)) = tokio::time::timeout(Duration::from_millis(50), rx.recv()).await {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Err(DmcError::internal(format!(
+                    "Timed out waiting for run '{run_id}' to exit and persist EXITED state"
+                )));
+            }
+
+            let wait_slice = (deadline - now).min(Duration::from_millis(50));
+            if let Ok(Ok(env)) = tokio::time::timeout(wait_slice, rx.recv()).await {
                 if env.topic == TOPIC_MC_PROCESS_STATE {
-                    if let Ok(state_ev) = serde_json::from_value::<McProcessStateEvent>(env.payload)
-                    {
-                        if state_ev.run_id == run_id && state_ev.state == RunState::Exited {
-                            return Ok(());
-                        }
-                    }
+                    continue;
                 }
             }
         }
-        Ok(())
+    }
+
+    async fn is_run_fully_exited(&self, run_id: &str) -> DmcResult<bool> {
+        if self
+            .process_manager
+            .active_run_ids()
+            .await
+            .iter()
+            .any(|id| id == run_id)
+        {
+            return Ok(false);
+        }
+
+        if let Some(p) = &self.persistent {
+            let db = Arc::clone(&p.db);
+            let rid = run_id.to_owned();
+            let record = tokio::task::spawn_blocking(move || db.get_run(&rid))
+                .await
+                .map_err(|err| DmcError::internal(format!("DB get_run task failed: {err}")))??;
+            if record.is_some_and(|r| r.state != RunState::Exited) {
+                return Ok(false);
+            }
+        }
+
+        Ok(true)
     }
 }
