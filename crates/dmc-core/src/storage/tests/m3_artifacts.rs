@@ -290,3 +290,51 @@ async fn dispatch_uses_trusted_session_and_never_decodes_session_from_params() {
             .contains(&json!("clone_id")));
     }
 }
+
+#[test]
+fn read_artifact_page_enforces_line_and_page_byte_budgets() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = ArtifactStore::new(temp.path());
+    let redactor = Redactor::default();
+
+    // Multi-byte UTF-8 straddling the 4 KiB truncation boundary without any newline.
+    let huge_single = "中".repeat(4000); // 12,000 bytes > 4 KiB
+    let single_summary = store
+        .write_redacted_artifact("budget_session", &huge_single, &redactor)
+        .unwrap();
+    let single_page = store
+        .read_artifact_page("budget_session", &single_summary.artifact_id, 0, 500)
+        .unwrap();
+    assert_eq!(single_page.total_lines, 1);
+    assert_eq!(single_page.lines.len(), 1);
+    assert!(!single_page.has_more);
+    assert!(single_page.lines[0].ends_with("...[truncated]"));
+    assert!(single_page.lines[0].len() <= ARTIFACT_MAX_LINE_BYTES + "...[truncated]".len());
+
+    // 20 lines × 4,000 bytes = 80 KiB > 32 KiB single-page byte budget.
+    let many_large: String = (0..20)
+        .map(|idx| format!("{idx:02}:{}\n", "x".repeat(3997)))
+        .collect();
+    let multi_summary = store
+        .write_redacted_artifact("budget_session", &many_large, &redactor)
+        .unwrap();
+    let mut offset = 0;
+    let mut collected = Vec::new();
+    loop {
+        let page = store
+            .read_artifact_page("budget_session", &multi_summary.artifact_id, offset, 500)
+            .unwrap();
+        assert_eq!(page.total_lines, 20);
+        let bytes: usize = page.lines.iter().map(String::len).sum();
+        assert!(bytes <= ARTIFACT_MAX_PAGE_BYTES);
+        assert!(!page.lines.is_empty());
+        offset += page.lines.len();
+        collected.extend(page.lines);
+        if !page.has_more {
+            break;
+        }
+    }
+    assert_eq!(collected.len(), 20);
+    assert!(collected[0].starts_with("00:"));
+    assert!(collected[19].starts_with("19:"));
+}

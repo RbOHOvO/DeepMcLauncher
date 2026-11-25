@@ -221,3 +221,70 @@ async fn loaders_cancel_before_network_and_reject_invalid_version_paths() {
         ErrorCode::InvalidParams
     );
 }
+
+#[test]
+fn forge_accepts_classic_mc_suffixed_versions_and_rejects_cross_mc_prefixes() {
+    let json = r#"{"promos":{
+        "1.7.10-recommended":"10.13.4.1614-1.7.10",
+        "1.7.10-latest":"10.13.4.1614-1.7.10",
+        "1.8.9-recommended":"11.15.1.2318-1.8.9"
+    }}"#;
+    let v17 = parse_forge_promotions_versions("1.7.10", json).unwrap();
+    assert_eq!(v17.len(), 1);
+    assert_eq!(v17[0].version, "10.13.4.1614-1.7.10");
+    assert!(v17[0].stable);
+
+    let v18 = parse_forge_promotions_versions("1.8.9", json).unwrap();
+    assert_eq!(v18.len(), 1);
+    assert_eq!(v18[0].version, "11.15.1.2318-1.8.9");
+
+    assert!(forge_matches_mc_version(
+        "1.7.10",
+        "1.7.10-10.13.4.1614-1.7.10"
+    ));
+    let cross_mc = r#"{"promos":{"1.20.1-latest":"1.20.2-48.0.0"}}"#;
+    assert_eq!(
+        parse_forge_promotions_versions("1.20.1", cross_mc)
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidParams
+    );
+}
+
+#[tokio::test]
+async fn forge_install_profile_falls_back_to_mc_suffixed_maven_directory() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let profile_body = r#"{"mainClass":"net.minecraft.launchwrapper.Launch","libraries":[]}"#;
+    let server = tokio::spawn(async move {
+        for _ in 0..3 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0_u8; 2048];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let resp = if req
+                .contains("/net/minecraftforge/forge/1.7.10-10.13.4.1614-1.7.10/profile.json")
+            {
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{profile_body}",
+                    profile_body.len()
+                )
+            } else {
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_owned()
+            };
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        }
+    });
+
+    let loader = ForgeLoader::with_base_url(reqwest::Client::new(), format!("http://{addr}"));
+    let patch = loader
+        .install_profile(&request("1.7.10", "10.13.4.1614"), CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(patch.main_class, "net.minecraft.launchwrapper.Launch");
+    server.await.unwrap();
+}

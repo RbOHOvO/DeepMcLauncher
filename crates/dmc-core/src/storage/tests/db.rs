@@ -32,7 +32,7 @@ fn migration_creates_all_tables_pragmas_and_search_triggers() -> DmcResult<()> {
          (SELECT * FROM pragma_foreign_keys), (SELECT * FROM pragma_busy_timeout), (SELECT * FROM pragma_user_version)",
          [], |r| Ok((r.get::<_,String>(0)?,r.get::<_,i32>(1)?,r.get::<_,bool>(2)?,r.get::<_,i32>(3)?,r.get::<_,i32>(4)?)),
     )?;
-    assert_eq!(settings, ("wal".into(), 2, true, 5000, 1));
+    assert_eq!(settings, ("wal".into(), 2, true, 5000, 2));
     let search = |term| {
         conn.query_row(
             "SELECT count(*) FROM zh_mod_fts WHERE zh_mod_fts MATCH ?1",
@@ -50,9 +50,60 @@ fn migration_creates_all_tables_pragmas_and_search_triggers() -> DmcResult<()> {
     drop(conn);
     drop(db);
     let newer = Connection::open(&path)?;
-    newer.pragma_update(None, "user_version", 2)?;
+    newer.pragma_update(None, "user_version", 3)?;
     drop(newer);
     assert!(AppDb::open(&path).is_err());
+    Ok(())
+}
+
+#[test]
+fn migration_v1_to_v2_adds_exit_outcome_columns_and_persists_them() -> DmcResult<()> {
+    let root = tempdir()?;
+    let path = root.path().join("legacy_v1.db");
+    {
+        let conn = Connection::open(&path)?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE active_runs (
+                 run_id TEXT PRIMARY KEY,
+                 instance_id TEXT NOT NULL COLLATE NOCASE,
+                 is_clone INTEGER NOT NULL DEFAULT 0 CHECK (is_clone IN (0, 1)),
+                 clone_id TEXT,
+                 state TEXT NOT NULL CHECK (state IN ('STARTING', 'RUNNING', 'EXITED')),
+                 pid INTEGER,
+                 proc_start_time_ns INTEGER,
+                 started_at INTEGER NOT NULL,
+                 updated_at INTEGER NOT NULL
+             );
+             CREATE TABLE cache_kv (key TEXT PRIMARY KEY, value TEXT NOT NULL, expires_at INTEGER);
+             INSERT INTO active_runs (run_id, instance_id, is_clone, clone_id, state, pid, started_at, updated_at)
+             VALUES ('legacy_run', 'inst_1', 1, 'clone_a', 'EXITED', 99, 100, 100);
+             PRAGMA user_version = 1;",
+        )?;
+    }
+
+    let db = AppDb::open(&path)?;
+    let legacy = db.get_run("legacy_run")?.expect("legacy run exists");
+    assert_eq!(legacy.exit_code, None);
+    assert!(!legacy.stopped_by_user);
+
+    db.insert_run_starting("crashed_run", "inst_1", Some("clone_a"))?;
+    db.record_run_starting_pid("crashed_run", 101)?;
+    db.mark_run_exited_with_outcome("crashed_run", Some(1), false)?;
+    let crashed = db.get_run("crashed_run")?.expect("crashed run exists");
+    assert_eq!(crashed.exit_code, Some(1));
+    assert!(!crashed.stopped_by_user);
+
+    db.insert_run_starting("stopped_run", "inst_1", Some("clone_a"))?;
+    db.record_run_starting_pid("stopped_run", 102)?;
+    db.mark_run_exited_with_outcome("stopped_run", None, true)?;
+    let stopped = db.get_run("stopped_run")?.expect("stopped run exists");
+    assert_eq!(stopped.exit_code, None);
+    assert!(stopped.stopped_by_user);
+    assert_eq!(
+        db.latest_clone_run_id("clone_a")?.as_deref(),
+        Some("stopped_run")
+    );
     Ok(())
 }
 

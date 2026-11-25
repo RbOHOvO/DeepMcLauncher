@@ -292,18 +292,6 @@ pub(super) async fn apply_staged(
             "Mod plan instance environment differs",
         ));
     }
-    let (guard, snapshot) = if files.is_empty() {
-        (guard, None)
-    } else {
-        let (root, manager) = (target.root.clone(), target.snapshots.clone());
-        tokio::task::spawn_blocking(move || {
-            let snapshot =
-                manager.create_snapshot(&root, config.mutation_rev, kind, &remote_hints)?;
-            Ok::<_, DmcError>((guard, Some(snapshot)))
-        })
-        .await
-        .map_err(|err| DmcError::internal(format!("Mod snapshot task failed: {err}")))??
-    };
     check_cancel(&cancel)?;
     let stage = Stage::new(&target.root)?;
     let downloads = download_items(&files, &stage.0)?;
@@ -336,6 +324,13 @@ pub(super) async fn apply_staged(
         }
         let changes = changes(&target, &staged)?;
         check_cancel(&cancel)?;
+        for (file, (_, fingerprint)) in files.iter().zip(&staged) {
+            if super::search::public_mod_url(&file.url) {
+                target
+                    .db
+                    .set_with_ttl(&format!("mod_source:{fingerprint}"), &file.url, None)?;
+            }
+        }
         Mutation {
             root: &target.root,
             id: &target.instance_id,
@@ -343,7 +338,7 @@ pub(super) async fn apply_staged(
             trash: &target.trash,
             db: &target.db,
         }
-        .commit_with_snapshot(kind, changes, snapshot)
+        .commit_with_hints(kind, changes, remote_hints)
     })
     .await
     .map_err(|err| DmcError::internal(format!("Mod apply task failed: {err}")))?

@@ -129,7 +129,7 @@ macro_rules! rule {
     };
 }
 
-const DEPENDENCY_CONTEXT: &str = r"(?im)Missing dependenc(?:y|ies)|ModResolutionException|Unmet dependency listing|Missing or unsupported mandatory dependencies|^.*\brequires\b[^\n]*\b(?:which is missing|but (?:only|none|it is|you have|there is)|not installed)\b.*$";
+const DEPENDENCY_CONTEXT: &str = r"(?im)Missing dependenc(?:y|ies)|ModResolutionException|Unmet dependency listing|Missing or unsupported mandatory dependencies|^.*\brequires\b[^\r\n]*(?:\r?\n[ \t]*Currently,\s+[\w.-]+\s+is)?[^\r\n]*\b(?:which is missing|but (?:only|none|it is|you have|there is)|not installed)\b.*$";
 
 static RULES: LazyLock<[Rule; 15]> = LazyLock::new(|| {
     [
@@ -281,9 +281,9 @@ fn dependency_matches<'a>(rule: &Rule, text: &'a str) -> (Vec<&'a str>, BTreeMap
     let mut extracted = BTreeMap::new();
     let mut found_target = false;
     for line in text.lines() {
-        let captures = pattern!(r#"(?i)\brequires\s+(?:(?P<version>[^\r\n]+?)\s+of\s+)?(?:mod\s+)?['"][^'"]+['"]\s*\((?P<mod_id>[\w.-]+)\)|\bmod id:\s*['"]?(?P<forge_id>[\w.-]+)|\b(?:missing dependency:?|requires)\s+(?:mod\s+)?['"]?(?P<plain_id>[\w.-]+)['"]?(?:[\s:@]+(?:version\s+)?(?P<plain_version>(?:[~^<>=]+\s*)?\d[\w.*+-]*(?:\.[\w.*+-]+)*|\[\s*\d[^\]]*\]))?"#).captures(line);
+        let captures = pattern!(r#"(?i)\brequires\s+(?:(?P<version>[^\r\n]+?)\s+of\s+)?(?:mod\s+)?['"][^'"]+['"]\s*\((?P<mod_id>[\w.-]+)\)|\brequires\s+(?P<u_version>any\s+version|version\s+[^\r\n]+?)\s+of\s+(?:mod\s+)?['"]?(?P<u_id>[\w.-]+)['"]?|\bmod id:\s*['"]?(?P<forge_id>[\w.-]+)|\b(?:missing dependency:?|requires)\s+(?:mod\s+)?['"]?(?P<plain_id>[\w.-]+)['"]?(?:[\s:@]+(?:version\s+)?(?P<plain_version>(?:[~^<>=]+\s*)?\d[\w.*+-]*(?:\.[\w.*+-]+)*(?:\s+or\s+(?:above|later))?|\[\s*\d[^\]]*\]))?"#).captures(line);
         let Some(captures) = captures else { continue };
-        let Some(target) = ["mod_id", "forge_id", "plain_id"]
+        let Some(target) = ["mod_id", "u_id", "forge_id", "plain_id"]
             .into_iter()
             .find_map(|key| captures.name(key).map(|m| m.as_str()))
             .filter(|id| {
@@ -305,14 +305,14 @@ fn dependency_matches<'a>(rule: &Rule, text: &'a str) -> (Vec<&'a str>, BTreeMap
             .or_insert_with(|| target.to_owned());
         if extracted.get("mod_id").is_some_and(|first| first == target) {
             let range = pattern!(r#"(?i)\bExpected range:\s*['"]([^'"]+)['"]"#).captures(line);
-            if let Some(version) = captures
-                .name("version")
-                .or_else(|| captures.name("plain_version"))
-                .or_else(|| range.as_ref().and_then(|m| m.get(1)))
+            if let Some(v) = ["version", "u_version", "plain_version"]
+                .into_iter()
+                .find_map(|k| captures.name(k).map(|m| m.as_str()))
+                .or_else(|| range.as_ref().and_then(|m| m.get(1).map(|g| g.as_str())))
             {
                 extracted
                     .entry("version_requirement".to_owned())
-                    .or_insert_with(|| version.as_str().trim().to_owned());
+                    .or_insert_with(|| v.trim().to_owned());
             }
         }
         specific.push(line);

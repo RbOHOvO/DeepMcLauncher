@@ -61,7 +61,9 @@ CREATE TABLE active_runs (
     pid INTEGER,
     proc_start_time_ns INTEGER,
     started_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
+    updated_at INTEGER NOT NULL,
+    exit_code INTEGER,
+    stopped_by_user INTEGER NOT NULL DEFAULT 0 CHECK (stopped_by_user IN (0, 1))
 );
 CREATE INDEX idx_active_runs_inst ON active_runs(instance_id, state);
 CREATE TABLE cache_kv (
@@ -70,6 +72,11 @@ CREATE TABLE cache_kv (
     expires_at INTEGER
 );
 CREATE INDEX idx_cache_kv_exp ON cache_kv(expires_at);
+";
+
+const SCHEMA_V1_TO_V2: &str = "
+ALTER TABLE active_runs ADD COLUMN exit_code INTEGER;
+ALTER TABLE active_runs ADD COLUMN stopped_by_user INTEGER NOT NULL DEFAULT 0 CHECK (stopped_by_user IN (0, 1));
 ";
 
 pub(super) fn initialize(connection: &mut Connection) -> DmcResult<()> {
@@ -84,9 +91,13 @@ pub(super) fn initialize(connection: &mut Connection) -> DmcResult<()> {
     match version {
         0 => {
             migration.execute_batch(SCHEMA_V1)?;
-            migration.pragma_update(None, "user_version", 1)?;
+            migration.pragma_update(None, "user_version", 2)?;
         }
-        1 => {}
+        1 => {
+            migration.execute_batch(SCHEMA_V1_TO_V2)?;
+            migration.pragma_update(None, "user_version", 2)?;
+        }
+        2 => {}
         _ => {
             return Err(DmcError::invalid_params(format!(
                 "Unsupported database schema version {version}"

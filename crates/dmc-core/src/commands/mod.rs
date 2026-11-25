@@ -1,6 +1,7 @@
 //! 统一命令入口，管理调用渠道、一次性确认、桌面审批与工具出口脱敏。
 
 mod handlers;
+mod handlers_config;
 mod handlers_content;
 mod handlers_m3;
 mod schema;
@@ -91,7 +92,6 @@ pub struct CommandDispatcher {
     core: AppCore,
     channel: DispatchChannel,
     approval: Option<Arc<dyn L3ApprovalHandler>>,
-    config_write: Arc<Mutex<()>>,
     instance_config: Arc<Mutex<()>>,
 }
 
@@ -102,7 +102,6 @@ impl CommandDispatcher {
             core,
             channel,
             approval: None,
-            config_write: Arc::new(Mutex::new(())),
             instance_config: Arc::new(Mutex::new(())),
         }
     }

@@ -292,3 +292,69 @@ async fn second_guard_runs_with_write_lock_held_and_rejection_writes_nothing() {
     assert_eq!(core.list_instance_snapshots(id).await.unwrap().len(), 1);
     assert!(!root.join(".dmc/pending_op.json").exists());
 }
+
+#[tokio::test]
+async fn formal_mod_install_records_before_fingerprint_and_detects_mid_turn_manual_jar_replace() {
+    use crate::scheduler::ToolBatchScheduler;
+    use crate::tools::FrozenTools;
+    use std::sync::Arc;
+    use tokio_util::sync::CancellationToken;
+
+    let id = "undo-mod-install-before";
+    let (temp, core) = fixture(id).await;
+    let core = Arc::new(core);
+    let sched = ToolBatchScheduler::new(Arc::clone(&core), FrozenTools::build_default());
+    let mut tracker = TurnUndoTracker::new("turn_mod");
+    let cancel = CancellationToken::new();
+
+    let v1_bytes = b"mod-jar-v1";
+    let v1_sha = compute_toml_fingerprint(v1_bytes);
+    let v1_temp = temp.path().join("v1.jar");
+    fs::write(&v1_temp, v1_bytes).unwrap();
+    let (_, fp1) = core.load_instance_with_fingerprint(id).unwrap();
+    let first = sched
+        .commit_verified_formal_mod(
+            id,
+            &fp1,
+            "demo.jar",
+            &v1_temp,
+            &v1_sha,
+            "https://cdn.modrinth.com/data/demo-1.jar",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    first.mutation.unwrap().record(&mut tracker);
+    assert!(!tracker.turn_ref(id).unwrap().interrupted_by_external_write);
+
+    // Player manually replaces mods/demo.jar in Finder/Explorer without bumping mutation_rev.
+    let root = core.instance_dir(id).unwrap();
+    fs::write(root.join("mods/demo.jar"), b"player-manual-jar").unwrap();
+
+    let v2_bytes = b"mod-jar-v2";
+    let v2_sha = compute_toml_fingerprint(v2_bytes);
+    let v2_temp = temp.path().join("v2.jar");
+    fs::write(&v2_temp, v2_bytes).unwrap();
+    let (_, fp2) = core.load_instance_with_fingerprint(id).unwrap();
+    let second = sched
+        .commit_verified_formal_mod(
+            id,
+            &fp2,
+            "demo.jar",
+            &v2_temp,
+            &v2_sha,
+            "https://cdn.modrinth.com/data/demo-2.jar",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    second.mutation.unwrap().record(&mut tracker);
+    let mut anchor = tracker.turn_ref(id).unwrap().clone();
+    assert!(anchor.interrupted_by_external_write);
+    assert_eq!(
+        execute_turn_undo(&core, &mut anchor).await.unwrap(),
+        TurnUndoOutcome::InterruptedByExternalWrite {
+            message: EXTERNAL_WRITE_HINT.into()
+        }
+    );
+}

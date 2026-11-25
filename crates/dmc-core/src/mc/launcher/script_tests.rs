@@ -173,3 +173,48 @@ fn failed_publish_does_not_leave_temporary_file() {
     .is_err());
     assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
 }
+
+#[test]
+fn short_benign_env_values_preserve_script_and_namespaced_secret_flags_redact() {
+    let redactor = Redactor::with_home("/private/test-home");
+    let spec = LaunchCommandSpec {
+        program: "/usr/lib/jvm/java-21/bin/java".into(),
+        working_dir: "/srv/mc/1.21.1".into(),
+        args: [
+            "-Xms512M",
+            "-Xmx4096M",
+            "-Djavax.net.ssl.keyStorePassword=keystore-secret-xyz",
+            "-Dminecraft.api.accessToken=api-access-secret-xyz",
+            "-Dserver.rcon.password=rcon-secret-xyz",
+            "--version",
+            "1.21.1",
+            "--accessToken",
+            "mc-login-token-xyz",
+        ]
+        .map(str::to_owned)
+        .to_vec(),
+        env: [
+            ("DRI_PRIME".into(), "1".into()),
+            ("LANG".into(), "C".into()),
+            ("MESA_GL_VERSION_OVERRIDE".into(), "4.5".into()),
+            ("CUSTOM_API_TOKEN".into(), "env-tok-secret".into()),
+        ]
+        .into(),
+    };
+    for platform in [ScriptPlatform::PosixSh, ScriptPlatform::WindowsBat] {
+        let script = export_launch_script(&spec, platform, &redactor).unwrap();
+        assert!(script.contains("java-21"));
+        assert!(script.contains("1.21.1"));
+        assert!(script.contains("-Xms512M"));
+        assert!(!script.contains("<REDACTED:environment>"));
+        for secret in [
+            "keystore-secret-xyz",
+            "api-access-secret-xyz",
+            "rcon-secret-xyz",
+            "mc-login-token-xyz",
+            "env-tok-secret",
+        ] {
+            assert!(!script.contains(secret), "secret leaked: {secret}");
+        }
+    }
+}

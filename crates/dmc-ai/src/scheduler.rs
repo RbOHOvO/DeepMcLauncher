@@ -67,6 +67,11 @@ pub struct ToolBatchOutcome {
     pub stopped: Option<FeedbackDecision>,
 }
 
+/// 判断该调用是否属于产生实质状态推进的写操作（供 `LoopGuard` 区分只读/进度调用与真实进展）。
+pub(crate) fn is_mutating_call(call: &StreamToolCall) -> bool {
+    params::access(&params::command(call)) == AccessMode::Mutating
+}
+
 /// 通过可信核心执行冻结工具，统一审批和出口。
 #[derive(Clone)]
 pub struct ToolBatchScheduler {
@@ -246,6 +251,7 @@ impl ToolBatchScheduler {
             }
         };
         let mut artifact_id = None;
+        let err_code = content["error"]["code"].as_str().map(str::to_owned);
         if redact_value(
             self.core.redactor(),
             RedactionExit::ToolResult,
@@ -262,12 +268,23 @@ impl ToolBatchScheduler {
             );
             if body.len() > ARTIFACT_EXTERNALIZE_THRESHOLD_BYTES {
                 content = match self.core.write_redacted_artifact(turn.session, &body).await {
-                    Ok(summary) => {
-                        artifact_id = Some(summary.artifact_id.clone());
-                        json!({"artifact_id": summary.artifact_id, "total_lines": summary.total_lines,
-                            "preview_lines": summary.preview_lines})
+                    Ok(s) => {
+                        artifact_id = Some(s.artifact_id.clone());
+                        let mut out = json!({
+                            "artifact_id": s.artifact_id,
+                            "total_lines": s.total_lines,
+                            "preview_lines": s.preview_lines,
+                        });
+                        if let Some(code) = &err_code {
+                            out["error"] = json!({"code": code});
+                        }
+                        out
                     }
-                    Err(_) => json!({"summary": "工具已结账，产物存储失败", "status": status}),
+                    Err(_) => json!({
+                        "summary": "工具已结账，产物存储失败",
+                        "status": status,
+                        "error": err_code.map(|code| json!({"code": code})),
+                    }),
                 };
             }
         }

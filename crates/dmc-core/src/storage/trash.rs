@@ -1,26 +1,27 @@
-//! 本地 Mod 回收区管理、完整性校验与日志保护淘汰（INV-06）。
+//! 本地 Mod 回收区管理、完整性校验、回滚租约与日志保护淘汰（INV-06）。
+
+#[path = "trash_stage.rs"]
+mod trash_stage;
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
-use tokio_util::sync::CancellationToken;
 use ulid::Ulid;
 
 use super::api_endpoint::{copy_verified, digest_stream, rename_with_retry};
 use super::metadata_dir::MetadataDir;
 use super::paths::{ensure_tree, is_link, sync_dir};
-use super::snapshots_io::{metadata, read_pending_op};
+use super::snapshots_io::read_pending_op;
 use super::workspace::BoundFile;
-use super::{AppDb, FsPaths, SnapshotManifest, TrashEntryRecord};
+use super::{AppDb, FsPaths, TrashEntryRecord};
 use crate::error::{DmcError, DmcResult, ErrorCode};
-use crate::net::{MirrorRegistry, MultiSourceDownloader, NetClient};
-use crate::types::{AssetKind, DownloadItem, HashSpec, NetworkSettings};
+
+pub use trash_stage::RollbackPreflight;
+pub(super) use trash_stage::{lookup_mod_source, public_download_url, DownloadStage};
 
 /// 本地回收区默认容量（2 GiB）。
 pub const TRASH_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
@@ -28,6 +29,26 @@ pub const TRASH_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 pub const TRASH_MAX_AGE_SECS: i64 = 14 * 24 * 3600;
 const BLOB_PREFIX: &str = "trash/blobs/";
 static TRASH_MUTATION: Mutex<()> = Mutex::new(());
+static PINNED_BLOBS: LazyLock<Mutex<BTreeMap<String, usize>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+/// 回滚期间在内存中锁定所需回收块指纹的 RAII 租约，防止异步远端下载窗口被淘汰误删。
+#[derive(Debug)]
+pub struct TrashLease(Vec<String>);
+
+impl Drop for TrashLease {
+    fn drop(&mut self) {
+        let mut pinned = PINNED_BLOBS.lock().unwrap_or_else(|e| e.into_inner());
+        for sha in &self.0 {
+            if let Some(count) = pinned.get_mut(sha) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    pinned.remove(sha);
+                }
+            }
+        }
+    }
+}
 
 /// 在同一数据卷保存旧 Mod 的回收区句柄。
 #[derive(Clone, Debug)]
@@ -115,7 +136,20 @@ impl TrashStore {
         Ok(false)
     }
 
-    /// 收集全部未完成实例日志引用的回收区文件名。
+    /// 为一组 SHA-256 指纹增加引用计数租约，租约存活期间 `evict` 绝不清理对应回收块。
+    pub fn pin_hashes(&self, hashes: impl IntoIterator<Item = String>) -> DmcResult<TrashLease> {
+        let mut pinned = PINNED_BLOBS
+            .lock()
+            .map_err(|_| DmcError::internal("Trash pin lock was poisoned"))?;
+        let mut keys = Vec::new();
+        for sha in hashes {
+            *pinned.entry(sha.clone()).or_insert(0) += 1;
+            keys.push(sha);
+        }
+        Ok(TrashLease(keys))
+    }
+
+    /// 收集全部未完成实例日志引用的回收区文件名，跳过清理墓碑与损坏日志。
     pub fn collect_protected_trash_blobs(&self) -> DmcResult<HashSet<String>> {
         let mut protected = HashSet::new();
         let entries = match fs::read_dir(self.paths.instances_dir()) {
@@ -125,20 +159,42 @@ impl TrashStore {
         };
         for entry in entries {
             let path = entry?.path();
-            let meta = fs::symlink_metadata(&path)?;
+            if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(".deleting-"))
+            {
+                continue;
+            }
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err.into()),
+            };
             if !meta.is_dir() || is_link(&meta) {
                 continue;
             }
-            if let Some(journal) = read_pending_op(&path)? {
-                protected.extend(journal.items.into_iter().filter_map(|item| {
-                    blob_name(item.old_backup_ref.as_deref()?).map(str::to_owned)
-                }));
+            match read_pending_op(&path) {
+                Ok(Some(journal)) => {
+                    protected.extend(journal.items.into_iter().filter_map(|item| {
+                        blob_name(item.old_backup_ref.as_deref()?).map(str::to_owned)
+                    }));
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        instance_dir = %path.display(),
+                        error = %err,
+                        "Skipping malformed pending_op.json during trash eviction"
+                    );
+                    salvage_raw_blob_refs(&path, &mut protected);
+                }
             }
         }
         Ok(protected)
     }
 
-    /// 按远端来源及登记时间清理超龄或超额回收文件，跳过所有未完成操作引用。
+    /// 按远端来源及登记时间清理超龄或超额回收文件，跳过所有未完成操作与在途回滚租约。
     pub fn evict(
         &self,
         max_bytes: u64,
@@ -147,12 +203,17 @@ impl TrashStore {
     ) -> DmcResult<TrashEvictionReport> {
         let _guard = self.lock()?;
         let protected = self.collect_protected_trash_blobs()?;
+        let pinned = PINNED_BLOBS
+            .lock()
+            .map_err(|_| DmcError::internal("Trash pin lock was poisoned"))?
+            .clone();
         let mut report = TrashEvictionReport {
             remaining_bytes: self.db.total_trash_bytes()?,
             ..Default::default()
         };
         for entry in self.db.list_eviction_candidates()? {
             if protected.contains(&entry.blob_filename)
+                || pinned.contains_key(&entry.sha256)
                 || (report.remaining_bytes <= max_bytes
                     && now_unix.saturating_sub(entry.created_at) <= max_age_secs)
             {
@@ -292,106 +353,23 @@ fn new_record(id: &str, rel: &str, remote: bool, sha: String, size: u64) -> Tras
     }
 }
 
-pub(super) fn public_download_url(input: &str) -> bool {
-    url::Url::parse(input).is_ok_and(|url| {
-        matches!(url.scheme(), "http" | "https")
-            && url.host().is_some()
-            && url.username().is_empty()
-            && url.password().is_none()
-            && url.query().is_none()
-    })
-}
-
-pub(super) struct DownloadStage(PathBuf);
-
-impl DownloadStage {
-    pub(super) async fn download_sources(
-        downloader: Option<&MultiSourceDownloader>,
-        root: &Path,
-        manifest: &SnapshotManifest,
-        preflight: &RollbackPreflight,
-    ) -> DmcResult<Option<DownloadStage>> {
-        if preflight.downloadable_from_remote.is_empty() {
-            return Ok(None);
-        }
-        let downloader = match downloader {
-            Some(client) => client.clone(),
-            None => MultiSourceDownloader::with_defaults(
-                NetClient::new(&NetworkSettings::default(), None)?,
-                Arc::new(MirrorRegistry::default()),
-                None,
-            ),
-        };
-        let parent = Rc::new(metadata(root)?).child("snapshots")?;
-        let name = format!(".rollback_{}", Ulid::new());
-        parent.mkdir(&name)?;
-        drop(parent);
-        let stage = Self(root.join(".dmc/snapshots").join(name));
-        let mut jobs = BTreeMap::new();
-        for entry in &manifest.mods {
-            if preflight.downloadable_from_remote.contains(&entry.rel_path) {
-                let url = entry
-                    .remote_url
-                    .clone()
-                    .ok_or_else(|| DmcError::invalid_params("Missing recovery URL"))?;
-                jobs.entry(&entry.sha256).or_insert(DownloadItem {
-                    url,
-                    asset_kind: AssetKind::Mod,
-                    dest_path: stage.0.join(&entry.sha256),
-                    hash: Some(HashSpec::Sha256(entry.sha256.clone())),
-                    expected_size: Some(entry.size_bytes),
-                    allow_mirrors: false,
-                });
-            }
-        }
-        downloader
-            .download_batch(
-                Ulid::new().to_string(),
-                "snapshot rollback",
-                jobs.into_values().collect(),
-                CancellationToken::new(),
-            )
-            .await?;
-        Ok(Some(stage))
+fn salvage_raw_blob_refs(instance_root: &Path, protected: &mut HashSet<String>) {
+    let path = instance_root.join(".dmc/pending_op.json");
+    let Ok(meta) = fs::symlink_metadata(&path) else {
+        return;
+    };
+    if !meta.is_file() || is_link(&meta) {
+        return;
     }
-
-    pub(super) fn open_required(stage: Option<&Self>, sha: &str) -> DmcResult<File> {
-        let stage = stage.ok_or_else(|| DmcError::rollback_missing_files("Missing staged Mod"))?;
-        BoundFile::from_path(&stage.0.join(sha))?
-            .open()?
-            .map(|(file, _)| file)
-            .ok_or_else(|| DmcError::rollback_missing_files("Staged Mod file is missing"))
+    let Ok(file) = File::open(&path) else { return };
+    let mut raw = Vec::new();
+    if file.take(1024 * 1024).read_to_end(&mut raw).is_err() {
+        return;
     }
-}
-
-impl Drop for DownloadStage {
-    fn drop(&mut self) {
-        let _ = super::paths::remove_dir_all_resilient(&self.0);
-    }
-}
-
-/// 回滚前核验到的文件恢复来源。
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct RollbackPreflight {
-    /// 待回滚的快照 ID。
-    pub snapshot_id: String,
-    /// 当前实例、回收区和远端均无法提供的文件。
-    pub missing_local_files: Vec<String>,
-    /// 可从完整回收副本恢复的文件。
-    pub restorable_from_trash: Vec<String>,
-    /// 可通过公开地址下载的文件。
-    pub downloadable_from_remote: Vec<String>,
-    /// 经校验的归档配置文件数。
-    pub config_files_count: usize,
-}
-
-impl RollbackPreflight {
-    pub(super) fn require_sources(&self, skip_missing: bool) -> DmcResult<()> {
-        if !skip_missing && !self.missing_local_files.is_empty() {
-            return Err(DmcError::rollback_missing_files(
-                self.missing_local_files.join(", "),
-            ));
+    let text = String::from_utf8_lossy(&raw);
+    for rest in text.split(BLOB_PREFIX).skip(1) {
+        if let Some(candidate) = rest.get(..95).filter(|s| valid_blob_name(s)) {
+            protected.insert(candidate.to_owned());
         }
-        Ok(())
     }
 }

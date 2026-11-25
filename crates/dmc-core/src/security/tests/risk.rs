@@ -20,6 +20,11 @@ fn global_path_change_and_external_import_are_critical() {
         .unwrap()
     };
     assert_eq!(risk(&proposed), RiskLevel::Safe);
+    let mut proxy_change = current.clone();
+    proxy_change.network.proxy_kind = crate::types::ProxyKind::Http;
+    proxy_change.network.proxy_host = Some("127.0.0.1".into());
+    proxy_change.network.proxy_port = Some(7890);
+    assert_eq!(risk(&proxy_change), RiskLevel::Confirm);
     proposed.data_root = Some("disk".into());
     assert_eq!(risk(&proposed), RiskLevel::Critical);
     assert_eq!(

@@ -16,15 +16,17 @@ use crate::cards::{
     AiCard, AutoDenyFeedbackChannel, BlueprintCard, CircuitBreakerCard, CloneDiffCard,
     FeedbackChannel, FeedbackReply,
 };
-use crate::compaction::{LoopGuard, LoopStopReason, ToolFailure};
-use crate::diary::{now, DiaryEvent, FeedbackDecision, SessionScope, ToolResultStatus};
+use crate::compaction::{LoopGuard, LoopStopReason};
+use crate::diary::{now, DiaryEvent, FeedbackDecision, SessionScope};
 use crate::diary_resume::{read_session, ResumedSession};
 use crate::llm::{build_chat_request, ChatTurn, LlmClient, UsageStats};
-use crate::llm_sse::StreamToolCall;
 use crate::prompt::HostSummary;
 use crate::scheduler::{feedback, ToolBatch, ToolBatchScheduler};
 use crate::tools::FrozenTools;
 use crate::undo::{execute_turn_undo, TurnSnapshotRefRecord, TurnUndoOutcome, TurnUndoTracker};
+
+#[cfg(test)]
+pub(crate) use memory::{batch_failure, goal_progress};
 
 /// 启动或继续一个会话轮次所需的可信输入。
 #[derive(Clone, Debug)]
@@ -181,7 +183,11 @@ impl AiWorkbench {
             &mut session.diary,
             &session.events,
         )?;
-        let client = LlmClient::new((**self.core.redactor()).clone(), self.core.events().clone())?;
+        let client = LlmClient::from_net_client(
+            self.core.net_client(),
+            (**self.core.redactor()).clone(),
+            self.core.events().clone(),
+        )?;
         let turn_id = format!("turn_{}", Ulid::new());
         session.diary.append(&DiaryEvent::UserInput {
             turn_id: turn_id.clone(),
@@ -301,7 +307,7 @@ impl AiWorkbench {
                 };
             }
             if let Some(reason) =
-                guard.record_tool_turn(failure(&response.tool_calls, &batch.results)?)
+                guard.record_tool_turn(memory::batch_failure(&response.tool_calls, &batch.results)?)
             {
                 let is_limit = reason == LoopStopReason::SoftTurnLimit;
                 let card = AiCard::CircuitBreaker(CircuitBreakerCard {
@@ -367,27 +373,6 @@ impl AiWorkbench {
         };
         Ok((profile, key))
     }
-}
-
-fn failure(calls: &[StreamToolCall], results: &[DiaryEvent]) -> DmcResult<Option<ToolFailure>> {
-    let mut errors = Vec::new();
-    for (call, result) in calls.iter().zip(results) {
-        let DiaryEvent::ToolResult {
-            status: ToolResultStatus::Error,
-            content,
-            ..
-        } = result
-        else {
-            return Ok(None);
-        };
-        errors.push(serde_json::json!({
-            "tool": call.name, "arguments": call.arguments, "code": content["error"]["code"],
-        }));
-    }
-    if errors.is_empty() {
-        return Ok(None);
-    }
-    ToolFailure::new("batch", serde_json::Value::Array(errors), "TOOL_FAILURE").map(Some)
 }
 
 fn input_tokens(body: &serde_json::Value) -> usize {

@@ -5,6 +5,10 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::path::Path;
 
+use crate::content::inspector::InspectInstanceRequest;
+use crate::java::matcher::parse_mc_version_tuple;
+use crate::mc::{SharedPool, VersionJson};
+use crate::storage::locks::validate_version_segment;
 use crate::storage::{clone_io, compute_toml_fingerprint, sha256_file_sync};
 use crate::{DmcError, DmcResult, InstanceConfig};
 
@@ -20,6 +24,40 @@ const DIRECTORIES: &[&str] = &[
     "shaderpacks",
 ];
 const FILES: &[&str] = &[INSTANCE, "options.txt", ".dmc/PROJECT.md"];
+
+const MAX_SNAPSHOT_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_SNAPSHOT_ARCHIVE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// 预检待合入副本配置文件单文件与总大小，避免超 4 MiB / 16 MiB 文件合入正式实例后锁死后续轻快照。
+pub(super) fn check_config_budget<'a>(
+    clone_root: &Path,
+    paths: impl IntoIterator<Item = &'a str>,
+) -> DmcResult<()> {
+    let mut total = 0_u64;
+    for rel in paths {
+        if !(matches!(rel, "options.txt" | ".dmc/PROJECT.md")
+            || ["config/", "defaultconfigs/", "kubejs/"]
+                .iter()
+                .any(|prefix| rel.starts_with(prefix)))
+        {
+            continue;
+        }
+        let (_, size) = clone_io::open(clone_root, rel)?
+            .ok_or_else(|| DmcError::instance_busy("应用前副本文件已变更。"))?;
+        if size > MAX_SNAPSHOT_CONFIG_BYTES {
+            return Err(DmcError::invalid_params(
+                "待应用配置文件超过 4 MiB 轻快照单文件上限。",
+            ));
+        }
+        total = total.saturating_add(size);
+        if total > MAX_SNAPSHOT_ARCHIVE_BYTES {
+            return Err(DmcError::invalid_params(
+                "待应用配置文件总大小超过 16 MiB 轻快照归档上限。",
+            ));
+        }
+    }
+    Ok(())
+}
 
 /// 检查副本可复制及合并的玩家路径。
 pub(super) fn is_player_path(rel: &str) -> bool {
@@ -259,4 +297,40 @@ fn try_reflink(source: &File, dest: &Path) -> bool {
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn try_reflink(_source: &File, _dest: &Path) -> bool {
     false
+}
+
+/// 缺失版本清单时按 Minecraft 版本号推导默认 Java 主版本，避免向体检注入非法 `java@0`。
+pub(super) fn default_java_major_for_mc(mc_version: &str) -> u32 {
+    match parse_mc_version_tuple(mc_version) {
+        Some((major, minor, _)) if major > 26 || (major == 26 && minor >= 1) => 25,
+        Some((major, _, _)) if major >= 2 => 25,
+        Some((1, minor, patch)) if minor > 20 || (minor == 20 && patch >= 5) => 21,
+        Some((1, minor, _)) if minor >= 18 => 17,
+        Some((1, 17, _)) => 16,
+        _ => 8,
+    }
+}
+
+/// 构造隔离副本的离线体检输入（缺失版本清单时自动推导默认 Java 主版本）。
+pub(super) fn build_inspect_request(
+    pool: &SharedPool,
+    root: &Path,
+    config: InstanceConfig,
+) -> DmcResult<InspectInstanceRequest> {
+    validate_version_segment(&config.game.mc_version)?;
+    let java_major = match File::open(pool.version_json_path(&config.game.mc_version)) {
+        Ok(file) => serde_json::from_reader::<_, VersionJson>(file)?.required_java_major(),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            default_java_major_for_mc(&config.game.mc_version)
+        }
+        Err(err) => return Err(err.into()),
+    };
+    Ok(InspectInstanceRequest {
+        mods_dir: crate::content::checked_path(root, "mods")?,
+        mc_version: config.game.mc_version,
+        java_major,
+        loader: config.game.loader,
+        loader_version: config.game.loader_version,
+        budget: Default::default(),
+    })
 }

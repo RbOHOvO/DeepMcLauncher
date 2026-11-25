@@ -179,6 +179,31 @@ impl MetadataDir {
         }
     }
 
+    /// 在已绑定目录内单步独占创建普通临时文件（Unix `O_NOFOLLOW | O_EXCL`，Windows `OPEN_REPARSE_POINT`）。
+    pub(super) fn create_temp(&self, name: &str) -> DmcResult<File> {
+        #[cfg(unix)]
+        {
+            Ok(relative_io::open(&self.file, name, true)?)
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            if name.is_empty() || matches!(name, "." | "..") || name.contains(['/', '\\']) {
+                return Err(DmcError::sandbox_violation("Invalid temporary filename"));
+            }
+            let f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .custom_flags(0x0020_0000) // FILE_FLAG_OPEN_REPARSE_POINT
+                .open(self.path.join(name))?;
+            let meta = f.metadata()?;
+            if !meta.is_file() || is_link(&meta) {
+                return Err(DmcError::sandbox_violation("Invalid temporary file"));
+            }
+            Ok(f)
+        }
+    }
+
     pub(super) fn unlink(&self, name: &str) -> DmcResult<()> {
         #[cfg(unix)]
         relative_io::unlink(&self.file, name)?;
@@ -244,12 +269,16 @@ pub(super) fn move_file_write_through(
 
 #[cfg(windows)]
 fn atomic_write(path: &Path, bytes: &[u8]) -> DmcResult<()> {
+    use std::os::windows::fs::OpenOptionsExt;
     let dir = path
         .parent()
         .ok_or_else(|| DmcError::invalid_params("Missing target directory"))?;
     let tmp = dir.join(format!(".{}.tmp", Uuid::new_v4()));
     let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
+    options
+        .write(true)
+        .create_new(true)
+        .custom_flags(0x0020_0000);
     let mut file = options.open(&tmp)?;
     let result = (|| -> io::Result<()> {
         file.write_all(bytes)?;

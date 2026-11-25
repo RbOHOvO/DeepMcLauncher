@@ -540,3 +540,87 @@ fn zip64_directory_and_empty_zip_respect_the_index_boundary() {
         .unwrap();
     assert!(exceeded.message.contains("累计条目"));
 }
+
+#[test]
+fn neoforge_case_insensitive_edges_mods_toml_fallback_and_unknown_java_major() {
+    let dir = tempdir().unwrap();
+    let neo = r#"
+[[mods]]
+modId = "neo_root"
+version = "1.0.0"
+[[dependencies.neo_root]]
+modId = "opt_lib"
+type = "OPTIONAL"
+side = "Both"
+versionRange = "[1,)"
+ordering = "before"
+[[dependencies.neo_root]]
+modId = "bad_shader"
+type = "INCOMPATIBLE"
+versionRange = "[1,)"
+[[dependencies.neo_root]]
+modId = "server_only_dep"
+type = "REQUIRED"
+side = "server"
+versionRange = "[1,)"
+"#;
+    let early_neo_mods_toml = r#"
+[[mods]]
+modId = "bad_shader"
+version = "1.2.0"
+"#;
+    write(
+        dir.path(),
+        "neo_root.jar",
+        &jar([("META-INF/neoforge.mods.toml", neo.as_bytes())]),
+    );
+    write(
+        dir.path(),
+        "early_mods_toml.jar",
+        &jar([("META-INF/mods.toml", early_neo_mods_toml.as_bytes())]),
+    );
+    write(
+        dir.path(),
+        "legacy_1_12.jar",
+        &jar([(
+            "mcmod.info",
+            br#"[{"modid":"old","version":"1"}]"#.as_slice(),
+        )]),
+    );
+    let report = inspect_instance(&request(dir.path(), LoaderKind::NeoForge)).unwrap();
+    assert!(!report.anomalies.iter().any(|a| matches!(
+        a,
+        InspectionAnomaly::MissingDependency { target_mod_id, .. }
+            if matches!(target_mod_id.as_str(), "opt_lib" | "bad_shader" | "server_only_dep")
+    )));
+    assert!(report.anomalies.iter().any(|a| matches!(
+        a,
+        InspectionAnomaly::Conflict { target_mod_id, .. } if target_mod_id == "bad_shader"
+    )));
+    assert_eq!(
+        report
+            .anomalies
+            .iter()
+            .filter(|a| matches!(a, InspectionAnomaly::WrongLoader { .. }))
+            .count(),
+        1
+    );
+
+    let unknown_java_dir = tempdir().unwrap();
+    write(
+        unknown_java_dir.path(),
+        "mod.jar",
+        &fabric(
+            json!({"id":"mod","version":"1.0","depends":{"java":">=21"}}),
+            &[],
+        ),
+    );
+    let mut unknown_java_req = request(unknown_java_dir.path(), LoaderKind::Fabric);
+    unknown_java_req.java_major = 0;
+    let unknown_report = inspect_instance(&unknown_java_req).unwrap();
+    assert!(
+        unknown_report.anomalies.is_empty(),
+        "java_major=0 must not trigger false java@0 mismatch: {:?}",
+        unknown_report.anomalies
+    );
+}

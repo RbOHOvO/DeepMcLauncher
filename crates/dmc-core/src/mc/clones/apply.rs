@@ -249,29 +249,38 @@ pub async fn apply_clone(
         require_idle(&formal)?;
         let config = clone_io::read_config(&formal)?;
         let diff = build_diff(&clone, &state, &formal, &config)?;
-        if diff.has_conflicts && !req.force_overwrite_conflicts {
-            return Err(DmcError::new(
-                ErrorCode::CloneBaseConflict,
-                "正式实例有与副本冲突的文件。",
-            ));
-        }
         let selection = evaluate_partial_selection(&diff, req.selected_paths.as_deref());
-        let selected = selection.selected_paths.iter().collect::<BTreeSet<_>>();
+        let selected: BTreeSet<_> = selection.selected_paths.iter().collect();
         if req
             .selected_paths
             .as_ref()
-            .is_some_and(|paths| paths.iter().any(|path| !selected.contains(path)))
+            .is_some_and(|paths| paths.iter().any(|p| !selected.contains(p)))
         {
             return Err(DmcError::invalid_params("所选文件不在当前副本差异中。"));
         }
         let changes: Vec<_> = diff
             .entries
             .iter()
-            .filter(|entry| {
-                selected.contains(&entry.rel_path)
-                    && entry.current_formal_sha256 != entry.clone_sha256
-            })
+            .filter(|e| selected.contains(&e.rel_path) && e.current_formal_sha256 != e.clone_sha256)
             .collect();
+        if changes.is_empty() {
+            return Err(DmcError::invalid_params(
+                "没有待应用的有效文件变更；若需放弃副本请调用 instance.discard_clone。",
+            ));
+        }
+        if !req.force_overwrite_conflicts && changes.iter().any(|e| e.conflicts_with_formal) {
+            return Err(DmcError::new(
+                ErrorCode::CloneBaseConflict,
+                "所选变更中存在与正式实例冲突的文件。",
+            ));
+        }
+        copy::check_config_budget(
+            &clone,
+            changes
+                .iter()
+                .filter(|e| e.clone_sha256.is_some())
+                .map(|e| e.rel_path.as_str()),
+        )?;
         let before_rev = diff.current_formal_rev;
         let after_rev = before_rev
             .checked_add(1)
@@ -292,7 +301,7 @@ pub async fn apply_clone(
         if !snapshot
             .configs
             .iter()
-            .any(|entry| entry.rel_path == INSTANCE && entry.sha256 == config_sha)
+            .any(|e| e.rel_path == INSTANCE && e.sha256 == config_sha)
         {
             return Err(DmcError::instance_busy("拍摄前置快照时版本配置已变更。"));
         }
@@ -311,21 +320,15 @@ pub async fn apply_clone(
                         if snapshot
                             .configs
                             .iter()
-                            .any(|config| config.rel_path == *rel && config.sha256 == *sha) =>
+                            .any(|c| c.rel_path == *rel && c.sha256 == *sha) =>
                     {
                         Some(format!("configs.tar.zst::{rel}"))
                     }
                     Some(sha) => {
                         let remote = rel.starts_with("mods/")
                             && db.get(&format!("mod_source:{sha}"))?.is_some();
-                        Some(clone_io::backup(
-                            &trash,
-                            &formal,
-                            &diff.source_instance_id,
-                            rel,
-                            sha.clone(),
-                            remote,
-                        )?)
+                        let (src, dst) = (&diff.source_instance_id, sha.clone());
+                        Some(clone_io::backup(&trash, &formal, src, rel, dst, remote)?)
                     }
                     None => None,
                 };

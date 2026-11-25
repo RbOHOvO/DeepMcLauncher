@@ -64,6 +64,34 @@ fn recognizes_variants_without_matching_ordinary_startup() {
     let ordinary = "Java options: [-XstartOnFirstThread]\nLoading Minecraft with Fabric Loader\nOpenGL vendor: Example\nUsing WGL-independent renderer";
     assert!(findings(ordinary).is_empty());
     assert!(findings("Installing signal handler for SIGSEGV").is_empty());
+    let unquoted_fabric = findings(
+        "net.fabricmc.loader.impl.discovery.ModResolutionException\n\t- Mod 'Iris' (iris) 1.8.0 requires any version of fabric-api, which is missing!",
+    );
+    assert_eq!(unquoted_fabric.len(), 1);
+    assert_eq!(unquoted_fabric[0].rule_id, MissingDependency);
+    assert_eq!(unquoted_fabric[0].extracted["mod_id"], "fabric-api");
+    assert_eq!(
+        unquoted_fabric[0].extracted["version_requirement"],
+        "any version"
+    );
+
+    let unquoted_mc = findings(
+        "ModResolutionException: Unmet dependency listing\n- Mod 'Sodium' (sodium) 0.6.0 requires version 1.21.1 or later of minecraft, but only 1.21 is present!",
+    );
+    assert_eq!(unquoted_mc.len(), 1);
+    assert_eq!(unquoted_mc[0].rule_id, LoaderOrMcTooOld);
+    assert_eq!(unquoted_mc[0].extracted["mod_id"], "minecraft");
+
+    let multiline_fml = findings(
+        "Mod example requires cloth_config 15.0.0 or above\nCurrently, cloth_config is not installed",
+    );
+    assert_eq!(multiline_fml.len(), 1);
+    assert_eq!(multiline_fml[0].rule_id, MissingDependency);
+    assert_eq!(multiline_fml[0].extracted["mod_id"], "cloth_config");
+    assert_eq!(
+        multiline_fml[0].extracted["version_requirement"],
+        "15.0.0 or above"
+    );
     for (major, java) in [(52, "8"), (61, "17"), (65, "21"), (69, "25")] {
         assert_eq!(
             findings(&format!("class file version {major}.0"))[0].extracted["required_java_major"],

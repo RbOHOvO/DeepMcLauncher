@@ -36,10 +36,18 @@ pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 pub struct PreparedNetworkRebuild {
     http: Client,
     bootstrap_http: Client,
+    proxy: ActiveProxy,
     user_agent: String,
     doh_config: DohConfig,
     bypass_host: Option<String>,
     speed_limit_bps: Option<u64>,
+}
+
+#[derive(Clone)]
+enum ActiveProxy {
+    Direct,
+    System,
+    Custom(Box<Proxy>),
 }
 
 /// 下载器、加载器清单解析与外围工具共享的统一 HTTP 传输客户端。
@@ -47,6 +55,7 @@ pub struct PreparedNetworkRebuild {
 pub struct NetClient {
     initial_http: Client,
     active_http: Arc<RwLock<Client>>,
+    active_proxy: Arc<RwLock<ActiveProxy>>,
     user_agent: Arc<RwLock<String>>,
     connect_timeout: Duration,
     request_timeout: Duration,
@@ -66,24 +75,29 @@ impl fmt::Debug for NetClient {
     }
 }
 
-fn configure_proxy_builder(
-    mut builder: ClientBuilder,
+fn resolve_active_proxy(
     settings: &NetworkSettings,
     proxy_creds: Option<&ProxyCredentials>,
-) -> DmcResult<ClientBuilder> {
+) -> DmcResult<ActiveProxy> {
     match settings.proxy_kind {
-        ProxyKind::Direct => Ok(builder.no_proxy()),
-        ProxyKind::System => Ok(builder),
+        ProxyKind::Direct => Ok(ActiveProxy::Direct),
+        ProxyKind::System => Ok(ActiveProxy::System),
         ProxyKind::Http | ProxyKind::Socks5 => {
-            let proxy = build_reqwest_proxy(
+            Ok(ActiveProxy::Custom(Box::new(build_reqwest_proxy(
                 settings.proxy_kind,
                 settings.proxy_host.as_deref(),
                 settings.proxy_port,
                 proxy_creds,
-            )?;
-            builder = builder.proxy(proxy);
-            Ok(builder)
+            )?)))
         }
+    }
+}
+
+fn apply_active_proxy(builder: ClientBuilder, proxy: &ActiveProxy) -> ClientBuilder {
+    match proxy {
+        ActiveProxy::Direct => builder.no_proxy(),
+        ActiveProxy::System => builder,
+        ActiveProxy::Custom(proxy) => builder.proxy((**proxy).clone()),
     }
 }
 
@@ -109,13 +123,13 @@ impl NetClient {
         request_timeout: Duration,
     ) -> DmcResult<Self> {
         let user_agent = normalize_polite_user_agent(&settings.user_agent);
-        let bootstrap_http = configure_proxy_builder(
+        let proxy = resolve_active_proxy(settings, proxy_creds)?;
+        let bootstrap_http = apply_active_proxy(
             Client::builder()
                 .user_agent(&user_agent)
                 .connect_timeout(connect_timeout),
-            settings,
-            proxy_creds,
-        )?
+            &proxy,
+        )
         .build()
         .map_err(|err| sanitize_reqwest_error("Failed to initialize DoH bootstrap client", &err))?;
 
@@ -125,20 +139,20 @@ impl NetClient {
             proxy_bypass_host(settings),
         );
 
-        let http = configure_proxy_builder(
+        let http = apply_active_proxy(
             Client::builder()
                 .user_agent(&user_agent)
                 .connect_timeout(connect_timeout)
                 .dns_resolver(Arc::new(doh.clone())),
-            settings,
-            proxy_creds,
-        )?
+            &proxy,
+        )
         .build()
         .map_err(|err| sanitize_reqwest_error("Failed to initialize HTTP client", &err))?;
 
         Ok(Self {
             initial_http: http.clone(),
             active_http: Arc::new(RwLock::new(http)),
+            active_proxy: Arc::new(RwLock::new(proxy)),
             user_agent: Arc::new(RwLock::new(user_agent)),
             connect_timeout,
             request_timeout,
@@ -155,31 +169,31 @@ impl NetClient {
     ) -> DmcResult<PreparedNetworkRebuild> {
         settings.validate()?;
         let user_agent = normalize_polite_user_agent(&settings.user_agent);
+        let proxy = resolve_active_proxy(settings, proxy_creds)?;
         // DoH 引导客户端不挂载自定义 DNS 解析器，避免解析 DoH 端点自身域名时发生死锁递归。
-        let bootstrap_http = configure_proxy_builder(
+        let bootstrap_http = apply_active_proxy(
             Client::builder()
                 .user_agent(&user_agent)
                 .connect_timeout(self.connect_timeout),
-            settings,
-            proxy_creds,
-        )?
+            &proxy,
+        )
         .build()
         .map_err(|err| sanitize_reqwest_error("Failed to rebuild DoH bootstrap client", &err))?;
 
-        let http = configure_proxy_builder(
+        let http = apply_active_proxy(
             Client::builder()
                 .user_agent(&user_agent)
                 .connect_timeout(self.connect_timeout)
                 .dns_resolver(Arc::new(self.doh.clone())),
-            settings,
-            proxy_creds,
-        )?
+            &proxy,
+        )
         .build()
         .map_err(|err| sanitize_reqwest_error("Failed to rebuild HTTP client", &err))?;
 
         Ok(PreparedNetworkRebuild {
             http,
             bootstrap_http,
+            proxy,
             user_agent,
             doh_config: DohConfig::from_network_settings(settings),
             bypass_host: proxy_bypass_host(settings),
@@ -195,6 +209,7 @@ impl NetClient {
             prepared.bypass_host,
         );
         *self.active_http.write().unwrap_or_else(|e| e.into_inner()) = prepared.http;
+        *self.active_proxy.write().unwrap_or_else(|e| e.into_inner()) = prepared.proxy;
         *self.user_agent.write().unwrap_or_else(|e| e.into_inner()) = prepared.user_agent;
         self.limiter
             .set_limit_bytes_per_sec(prepared.speed_limit_bps);
@@ -202,51 +217,35 @@ impl NetClient {
 
     /// 从完整代理 URL（`http://...` 或 `socks5://...`）直接构建 `NetClient`；任何报错均先遮蔽内嵌账密。
     pub fn from_proxy_url(proxy_url: &str, user_agent: Option<&str>) -> DmcResult<Self> {
-        let parsed = url::Url::parse(proxy_url).map_err(|_| {
-            let masked = redact_url_userinfo(proxy_url);
-            DmcError::invalid_params(format!("Invalid proxy URL: {masked}"))
-        })?;
-
-        let scheme = parsed.scheme();
-        if !matches!(scheme, "http" | "https" | "socks5" | "socks5h") {
-            let masked = redact_url_userinfo(proxy_url);
+        let masked = redact_url_userinfo(proxy_url);
+        let parsed = url::Url::parse(proxy_url)
+            .map_err(|_| DmcError::invalid_params(format!("Invalid proxy URL: {masked}")))?;
+        if !matches!(parsed.scheme(), "http" | "https" | "socks5" | "socks5h") {
             return Err(DmcError::invalid_params(format!(
                 "Unsupported proxy scheme in URL: {masked}"
             )));
         }
         let Some(host_str) = parsed.host_str() else {
-            let masked = redact_url_userinfo(proxy_url);
             return Err(DmcError::invalid_params(format!(
                 "Missing proxy host in URL: {masked}"
             )));
         };
-        let bypass = Some(
-            host_str
-                .trim_start_matches('[')
-                .trim_end_matches(']')
-                .to_ascii_lowercase(),
-        );
-
-        let make_proxy = || {
-            Proxy::all(proxy_url).map_err(|_| {
-                let masked = redact_url_userinfo(proxy_url);
-                DmcError::invalid_params(format!("Failed to configure proxy URL: {masked}"))
-            })
-        };
-
+        let bypass = Some(host_str.trim_matches(['[', ']']).to_ascii_lowercase());
+        let proxy = Proxy::all(proxy_url).map_err(|_| {
+            DmcError::invalid_params(format!("Failed to configure proxy URL: {masked}"))
+        })?;
         let ua = normalize_polite_user_agent(user_agent.unwrap_or(""));
         let bootstrap_http = Client::builder()
             .user_agent(&ua)
             .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
-            .proxy(make_proxy()?)
+            .proxy(proxy.clone())
             .build()
             .map_err(|err| sanitize_reqwest_error("Failed to build proxied HTTP client", &err))?;
-
         let doh = DohResolverState::new(DohConfig::default(), bootstrap_http, bypass);
         let http = Client::builder()
             .user_agent(&ua)
             .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
-            .proxy(make_proxy()?)
+            .proxy(proxy.clone())
             .dns_resolver(Arc::new(doh.clone()))
             .build()
             .map_err(|err| sanitize_reqwest_error("Failed to build proxied HTTP client", &err))?;
@@ -254,12 +253,41 @@ impl NetClient {
         Ok(Self {
             initial_http: http.clone(),
             active_http: Arc::new(RwLock::new(http)),
+            active_proxy: Arc::new(RwLock::new(ActiveProxy::Custom(Box::new(proxy)))),
             user_agent: Arc::new(RwLock::new(ua)),
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             doh,
             limiter: Arc::new(BandwidthLimiter::default()),
         })
+    }
+
+    /// 按当前热生效的代理、DoH 解析器与礼貌 `User-Agent` 派生带自定义读超时和重定向策略的 `reqwest::Client`。
+    pub fn build_http_client_with(
+        &self,
+        read_timeout: Option<Duration>,
+        redirect_policy: reqwest::redirect::Policy,
+    ) -> DmcResult<Client> {
+        let ua = self.user_agent();
+        let proxy = self
+            .active_proxy
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mut builder = apply_active_proxy(
+            Client::builder()
+                .user_agent(&ua)
+                .connect_timeout(self.connect_timeout)
+                .redirect(redirect_policy)
+                .dns_resolver(Arc::new(self.doh.clone())),
+            &proxy,
+        );
+        if let Some(timeout) = read_timeout {
+            builder = builder.read_timeout(timeout);
+        }
+        builder
+            .build()
+            .map_err(|err| sanitize_reqwest_error("Failed to build derived HTTP client", &err))
     }
 
     /// 返回初始 `reqwest::Client` 借用（供无需跨生命周期热切换的短调用兼容使用）；长生命周期热切换请用 `current_http`。

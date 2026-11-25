@@ -64,13 +64,10 @@ impl AppCore {
         clones::create_clone(&self.paths()?.data_root, instance_id).await
     }
 
-    /// 对比副本及正式实例的玩家文件。
+    /// 对比副本及正式实例的玩家文件（保留进程内副本互斥锁，但不被运行中的副本试跑进程阻断）。
     pub async fn diff_instance_clone(&self, clone_id: &str) -> DmcResult<CloneDiffReport> {
         clones::validate_clone_id(clone_id)?;
-        let guard = self
-            .instance_locks
-            .acquire_for_clone(clone_id, self.db()?)
-            .await?;
+        let guard = self.instance_locks.acquire_clone_mutex(clone_id).await?;
         let data = self.paths()?.data_root.clone();
         let id = clone_id.to_owned();
         m2_blocking(move || {
@@ -119,7 +116,7 @@ impl AppCore {
             return self.inspect_instance_mods(instance_id).await;
         };
         let pool = SharedPool::from_data_root(&self.paths()?.data_root);
-        self.with_clone(instance_id, clone_id, move |root, config| {
+        self.with_clone_locked(instance_id, clone_id, false, move |root, config| {
             inspect_instance(&clones::inspect_request(&pool, root, config)?)
         })
         .await
@@ -140,7 +137,7 @@ impl AppCore {
             Arc::clone(self.redactor()),
         );
         let clone_id_owned = clone_id.to_owned();
-        self.with_clone(instance_id, clone_id, move |root, config| {
+        self.with_clone_locked(instance_id, clone_id, false, move |root, config| {
             if let Some(id) = &run_id {
                 validate_id(id)?;
                 if !db.get_run(id)?.is_some_and(|run| {
@@ -181,7 +178,7 @@ impl AppCore {
         instance_id: &str,
         clone_id: &str,
     ) -> DmcResult<Vec<InstalledModEntry>> {
-        self.with_clone(instance_id, clone_id, |root, _| list_installed_mods(root))
+        self.with_clone_locked(instance_id, clone_id, false, |r, _| list_installed_mods(r))
             .await
     }
 
@@ -194,7 +191,7 @@ impl AppCore {
         enable: bool,
     ) -> DmcResult<ModMutationResult> {
         let source = mod_rel(file_name)?;
-        self.with_clone(instance_id, clone_id, move |root, config| {
+        self.with_clone_locked(instance_id, clone_id, true, move |root, config| {
             if clone_io::open(root, &source)?.is_none() {
                 return Err(DmcError::not_found("副本内没有此模组。"));
             }
@@ -222,7 +219,7 @@ impl AppCore {
         file_name: &str,
     ) -> DmcResult<ModMutationResult> {
         let rel = mod_rel(file_name)?;
-        self.with_clone(instance_id, clone_id, move |root, config| {
+        self.with_clone_locked(instance_id, clone_id, true, move |root, config| {
             if clone_io::open(root, &rel)?.is_none() {
                 return Err(DmcError::not_found("副本内没有此模组。"));
             }
@@ -239,7 +236,7 @@ impl AppCore {
         clone_id: &str,
         path: &str,
     ) -> DmcResult<Vec<WorkspaceEntry>> {
-        self.with_clone_workspace(instance_id, clone_id, path, |store, path| {
+        self.with_clone_workspace(instance_id, clone_id, path, false, |store, path| {
             let mut items = store.list_dir(path)?;
             items.retain(|item| clones::is_clone_player_path(&item.rel_path));
             Ok(items)
@@ -258,7 +255,7 @@ impl AppCore {
         max_bytes: Option<u64>,
     ) -> DmcResult<String> {
         let redactor = Arc::clone(self.redactor());
-        self.with_clone_workspace(instance_id, clone_id, path, move |store, path| {
+        self.with_clone_workspace(instance_id, clone_id, path, false, move |store, path| {
             let text = store.read_text(path, offset, limit, max_bytes)?;
             Ok(redactor.redact_for_exit(ToolResult, &text))
         })
@@ -274,7 +271,7 @@ impl AppCore {
         text: &str,
     ) -> DmcResult<WorkspaceWriteOutcome> {
         let text = text.to_owned();
-        self.with_clone_workspace(instance_id, clone_id, path, move |store, path| {
+        self.with_clone_workspace(instance_id, clone_id, path, true, move |store, path| {
             store.write_text(path, &text)
         })
         .await
@@ -290,7 +287,7 @@ impl AppCore {
         new: &str,
     ) -> DmcResult<WorkspaceWriteOutcome> {
         let (old, new) = (old.to_owned(), new.to_owned());
-        self.with_clone_workspace(instance_id, clone_id, path, move |store, path| {
+        self.with_clone_workspace(instance_id, clone_id, path, true, move |store, path| {
             store.edit_text(path, &old, &new)
         })
         .await
@@ -303,7 +300,7 @@ impl AppCore {
         clone_id: &str,
         path: &str,
     ) -> DmcResult<()> {
-        self.with_clone_workspace(instance_id, clone_id, path, WorkspaceStore::delete_entry)
+        self.with_clone_workspace(instance_id, clone_id, path, true, |s, p| s.delete_entry(p))
             .await
     }
 
@@ -320,7 +317,7 @@ impl AppCore {
         max_hits: usize,
     ) -> DmcResult<Vec<WorkspaceSearchHit>> {
         let (query, redactor) = (query.to_owned(), Arc::clone(self.redactor()));
-        self.with_clone_workspace(instance_id, clone_id, path, move |store, path| {
+        self.with_clone_workspace(instance_id, clone_id, path, false, move |store, path| {
             let mut hits =
                 store.search_text(path, &query, case_insensitive, max_files, max_hits)?;
             hits.retain(|hit| clones::is_clone_player_path(&hit.rel_path));
@@ -337,10 +334,11 @@ impl AppCore {
         instance: &str,
         clone: &str,
         path: &str,
+        write: bool,
         run: impl FnOnce(&WorkspaceStore, &str) -> DmcResult<T> + Send + 'static,
     ) -> DmcResult<T> {
         let path = path.to_owned();
-        self.with_clone(instance, clone, move |root, _| {
+        self.with_clone_locked(instance, clone, write, move |root, _| {
             let resolved =
                 crate::security::resolve_in_sandbox(root, &path, SandboxAccessMode::PlayerContent)?;
             let path = path
@@ -357,17 +355,21 @@ impl AppCore {
         .await
     }
 
-    async fn with_clone<T: Send + 'static>(
+    async fn with_clone_locked<T: Send + 'static>(
         &self,
         instance: &str,
         clone: &str,
+        write: bool,
         run: impl FnOnce(&Path, InstanceConfig) -> DmcResult<T> + Send + 'static,
     ) -> DmcResult<T> {
         clones::validate_clone_id(clone)?;
-        let guard = self
-            .instance_locks
-            .acquire_for_clone(clone, self.db()?)
-            .await?;
+        let guard = if write {
+            self.instance_locks
+                .acquire_for_clone(clone, self.db()?)
+                .await?
+        } else {
+            self.instance_locks.acquire_clone_mutex(clone).await?
+        };
         let persistence = Arc::clone(self.persistent()?);
         let (instance, clone) = (instance.to_owned(), clone.to_owned());
         m2_blocking(move || {

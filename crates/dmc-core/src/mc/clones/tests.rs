@@ -70,7 +70,8 @@ impl Fixture {
         let db = self.core().db().unwrap();
         db.insert_run_starting(run, "source", Some(id)).unwrap();
         db.record_run_starting_pid(run, 4242).unwrap();
-        db.mark_run_exited(run).unwrap();
+        db.mark_run_exited_with_outcome(run, Some(0), false)
+            .unwrap();
     }
 }
 
@@ -502,4 +503,245 @@ async fn links_are_skipped_and_clone_roots_cannot_alias_formal_instances() {
         ErrorCode::SandboxViolation
     );
     assert_eq!(read(&f.formal, "saves/world/data"), "secret");
+}
+
+#[tokio::test]
+async fn trial_verification_rejects_crash_stale_replay_and_post_launch_edits_and_accepts_stop() {
+    let f = Fixture::new().await;
+    let (meta, clone) = f.clone().await;
+    let id = &meta.clone_id;
+    let db = f.core().db().unwrap();
+    write(&clone, "config/a.toml", "v1");
+
+    // 1. 崩溃退出（exit_code = 1 且未受控停机）绝不能获 `VerifiedFull`。
+    db.insert_run_starting("run_crash", "source", Some(id))
+        .unwrap();
+    db.record_run_starting_pid("run_crash", 4242).unwrap();
+    db.mark_run_exited_with_outcome("run_crash", Some(1), false)
+        .unwrap();
+    assert_eq!(
+        f.core()
+            .mark_clone_trial_verified(id, "run_crash")
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidParams
+    );
+
+    // 2. 主动停机（`stopped_by_user = true`，即便 Unix SIGTERM 退出码为 None）应验真通过。
+    let fps = snapshot_clone_fingerprints(&f.data, id).unwrap().unwrap();
+    record_pending_trial(&f.data, id, "run_stop", fps).unwrap();
+    db.insert_run_starting("run_stop", "source", Some(id))
+        .unwrap();
+    db.record_run_starting_pid("run_stop", 4243).unwrap();
+    db.mark_run_exited_with_outcome("run_stop", None, true)
+        .unwrap();
+    let verified = f
+        .core()
+        .mark_clone_trial_verified(id, "run_stop")
+        .await
+        .unwrap();
+    assert!(verified.trial_verified);
+
+    // 3. 试跑启动后改文件再调验真，不得将未测试修改盖章为 `VerifiedFull`。
+    let fps2 = snapshot_clone_fingerprints(&f.data, id).unwrap().unwrap();
+    record_pending_trial(&f.data, id, "run_tamper", fps2).unwrap();
+    db.insert_run_starting("run_tamper", "source", Some(id))
+        .unwrap();
+    db.record_run_starting_pid("run_tamper", 4244).unwrap();
+    db.mark_run_exited_with_outcome("run_tamper", Some(0), false)
+        .unwrap();
+    write(&clone, "config/a.toml", "mutated-after-launch");
+    let after_tamper = f
+        .core()
+        .mark_clone_trial_verified(id, "run_tamper")
+        .await
+        .unwrap();
+    assert!(!after_tamper.trial_verified);
+
+    // 4. 禁止拿更早的历史运行 `run_stop` 重放盖章。
+    assert_eq!(
+        f.core()
+            .mark_clone_trial_verified(id, "run_stop")
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidParams
+    );
+}
+
+#[tokio::test]
+async fn clone_reads_succeed_while_trial_running_and_default_java_avoids_zero() {
+    let f = Fixture::new().await;
+    write(&f.formal, "config/a.toml", "hello = 1");
+    write(&f.formal, "mods/m.jar", "jar");
+    let (meta, clone) = f.clone().await;
+    let id = &meta.clone_id;
+
+    let db = f.core().db().unwrap();
+    db.insert_run_starting("live_trial", "source", Some(id))
+        .unwrap();
+    assert!(!f
+        .core()
+        .list_clone_mods("source", id)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(f
+        .core()
+        .inspect_target_mods("source", Some(id))
+        .await
+        .is_ok());
+    assert!(f
+        .core()
+        .workspace_list_clone("source", id, "config")
+        .await
+        .is_ok());
+    assert_eq!(
+        f.core()
+            .workspace_read_clone("source", id, "config/a.toml", 0, 10, None)
+            .await
+            .unwrap(),
+        "hello = 1"
+    );
+    assert!(f
+        .core()
+        .workspace_search_clone("source", id, "config", "hello", false, 10, 10)
+        .await
+        .is_ok());
+    assert!(f.core().diff_instance_clone(id).await.is_ok());
+    assert_eq!(
+        f.core()
+            .workspace_write_clone("source", id, "config/a.toml", "blocked")
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::InstanceBusy
+    );
+    db.mark_run_exited("live_trial").unwrap();
+
+    // 缺失 `<mc_version>.json` 时按 MC 版本号推导默认 Java 主版本，避免注入 `java@0`。
+    let pool = crate::mc::SharedPool::from_data_root(&f.data);
+    for (mc, expected) in [
+        ("26.1", 25),
+        ("1.21.1", 21),
+        ("1.20.5", 21),
+        ("1.18.2", 17),
+        ("1.17.1", 16),
+        ("1.12.2", 8),
+    ] {
+        let mut cfg = f.core().load_instance("source").unwrap();
+        cfg.game.mc_version = mc.into();
+        let req = inspect_request(&pool, &clone, cfg).unwrap();
+        assert_eq!(req.java_major, expected, "mc={mc}");
+    }
+}
+
+#[tokio::test]
+async fn apply_clone_checks_selected_conflicts_only_rejects_empty_and_oversized_config() {
+    let f = Fixture::new().await;
+    write(&f.formal, "config/clean.toml", "v0");
+    write(&f.formal, "config/conflict.toml", "v0");
+    let (meta, clone) = f.clone().await;
+    write(&clone, "config/clean.toml", "v1");
+    write(&clone, "config/conflict.toml", "clone-edit");
+    write(&f.formal, "config/conflict.toml", "formal-edit");
+
+    // 1. 空选必须拒绝，且不递增 `mutation_rev` 也不销毁副本。
+    let mut empty = request(&meta);
+    empty.selected_paths = Some(vec![]);
+    assert_eq!(
+        f.core().apply_instance_clone(empty).await.unwrap_err().code,
+        ErrorCode::InvalidParams
+    );
+    assert!(clone.exists());
+    assert_eq!(f.core().load_instance("source").unwrap().mutation_rev, 0);
+
+    // 2. 超过 4 MiB 的待合入配置文件必须被 `apply_clone` 拦截，避免写入后砖化正式快照。
+    write(
+        &clone,
+        "config/huge.toml",
+        &"x".repeat(4 * 1024 * 1024 + 16),
+    );
+    let mut huge_req = request(&meta);
+    huge_req.selected_paths = Some(vec!["config/huge.toml".into()]);
+    assert_eq!(
+        f.core()
+            .apply_instance_clone(huge_req)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidParams
+    );
+    fs::remove_file(clone.join("config/huge.toml")).unwrap();
+
+    // 3. 仅勾选无冲突的 `config/clean.toml` 时，不得被未勾选的 `config/conflict.toml` 冲突阻断。
+    let mut partial = request(&meta);
+    partial.selected_paths = Some(vec!["config/clean.toml".into()]);
+    partial.force_overwrite_conflicts = false;
+    let outcome = f.core().apply_instance_clone(partial).await.unwrap();
+    assert_eq!(outcome.applied_paths, ["config/clean.toml"]);
+    assert_eq!(read(&f.formal, "config/clean.toml"), "v1");
+    assert_eq!(read(&f.formal, "config/conflict.toml"), "formal-edit");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn real_clone_launch_auto_verifies_on_clean_exit_and_stop_but_not_on_crash() {
+    use crate::mc::LaunchCommandSpec;
+    use std::time::Duration;
+
+    let f = Fixture::new().await;
+    let (meta, clone) = f.clone().await;
+    let id = &meta.clone_id;
+    write(&clone, "config/trial.toml", "v1");
+
+    // 1. 崩溃退出（exit 1）不应自动标记 `VerifiedFull`。
+    let crash_spec = LaunchCommandSpec {
+        program: PathBuf::from("/bin/sh"),
+        args: vec!["-c".into(), "exit 1".into()],
+        working_dir: clone.clone(),
+        env: BTreeMap::new(),
+    };
+    let crash_handle = f
+        .core()
+        .launch_custom_command_for_instance("source", Some(id), &crash_spec, vec![], false)
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if f.core()
+            .db()
+            .unwrap()
+            .get_run(&crash_handle.run_id)
+            .unwrap()
+            .is_some_and(|r| r.state == RunState::Exited)
+            && f.core().process_manager().active_run_ids().await.is_empty()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let after_crash = f.core().diff_instance_clone(id).await.unwrap();
+    assert!(!after_crash.trial_verified);
+
+    // 2. 受控停机（`stop_run`）返回后应已自动验真 `VerifiedFull`。
+    let sleep_spec = LaunchCommandSpec {
+        program: PathBuf::from("/bin/sleep"),
+        args: vec!["15".into()],
+        working_dir: clone.clone(),
+        env: BTreeMap::new(),
+    };
+    let stop_handle = f
+        .core()
+        .launch_custom_command_for_instance("source", Some(id), &sleep_spec, vec![], false)
+        .await
+        .unwrap();
+    f.core().stop_run(&stop_handle.run_id).await.unwrap();
+    let after_stop = f.core().diff_instance_clone(id).await.unwrap();
+    assert!(after_stop.trial_verified);
+    assert_eq!(
+        after_stop.verification_status,
+        CloneVerificationStatus::VerifiedFull
+    );
 }

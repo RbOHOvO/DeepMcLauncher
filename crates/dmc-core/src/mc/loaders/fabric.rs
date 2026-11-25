@@ -10,6 +10,7 @@ use super::{default_http_client, fetch_text_cancellable, StandardProfileJson};
 use crate::error::DmcResult;
 use crate::mc::manifest::maven_coord_to_rel_path;
 use crate::net::NetClient;
+use crate::storage::locks::validate_version_segment;
 use crate::traits::ModLoader;
 use crate::types::{
     LoaderInstallRequest, LoaderKind, LoaderLibrary, LoaderProfilePatch, LoaderVersion,
@@ -91,6 +92,7 @@ impl ModLoader for FabricLoader {
         mc_version: &str,
         cancel: CancellationToken,
     ) -> DmcResult<Vec<LoaderVersion>> {
+        validate_version_segment(mc_version)?;
         let base = self.meta_base_url.trim_end_matches('/');
         let url = format!("{base}/v2/versions/loader/{mc_version}");
         let body = fetch_text_cancellable(&self.client, &url, &cancel).await?;
@@ -112,6 +114,8 @@ impl ModLoader for FabricLoader {
         req: &LoaderInstallRequest,
         cancel: CancellationToken,
     ) -> DmcResult<LoaderProfilePatch> {
+        validate_version_segment(&req.mc_version)?;
+        validate_version_segment(&req.loader_version)?;
         let base = self.meta_base_url.trim_end_matches('/');
         let url = format!(
             "{base}/v2/versions/loader/{}/{}/profile/json",

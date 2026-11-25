@@ -1,39 +1,87 @@
 //! 从闭合历史提取进度及六项工作记忆，保留四个最近玩家轮次。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use dmc_core::{AppCore, DmcResult};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::compaction::{
-    build_compaction_plan, replay_start, should_compact, WorkingMemoryCard, KEEP_RECENT_USER_TURNS,
+    build_compaction_plan, replay_start, should_compact, ToolFailure, WorkingMemoryCard,
+    KEEP_RECENT_USER_TURNS,
 };
 use crate::diary::{DiaryEvent, SessionScope, ToolResultStatus};
+use crate::llm_sse::StreamToolCall;
+use crate::scheduler::is_mutating_call;
 
-/// 查找最近结账的目标进度。
-pub(super) fn goal_progress(events: &[DiaryEvent]) -> Option<String> {
-    let mut results = BTreeMap::new();
-    for event in events.iter().rev() {
+/// 查找最近结账的目标进度，按批次内 `(turn_id, call_id, call_index)` 精确配对防复用 `call_id` 串台。
+pub(crate) fn goal_progress(events: &[DiaryEvent]) -> Option<String> {
+    let mut open = BTreeSet::new();
+    let mut latest = None;
+    for event in events {
         match event {
-            DiaryEvent::ToolResult {
+            DiaryEvent::UserInput { .. }
+            | DiaryEvent::AssistantText { .. }
+            | DiaryEvent::AssistantReasoning { .. } => open.clear(),
+            DiaryEvent::ToolCall {
+                turn_id,
                 call_id,
+                call_index,
+                tool_name,
+                ..
+            } if tool_name == "goal.update" => {
+                open.insert((turn_id.as_str(), call_id.as_str(), *call_index));
+            }
+            DiaryEvent::ToolResult {
+                turn_id,
+                call_id,
+                call_index,
                 content,
                 status: ToolResultStatus::Ok,
                 ..
-            } if content.get("goal").is_some() && content.get("progress").is_some() => {
-                results.insert(call_id, content);
-            }
-            DiaryEvent::ToolCall {
-                call_id, tool_name, ..
-            } if tool_name == "goal.update" => {
-                if let Some(value) = results.get(call_id) {
-                    return Some(value.to_string());
-                }
+            } if open.remove(&(turn_id.as_str(), call_id.as_str(), *call_index))
+                && content.get("goal").is_some()
+                && content.get("progress").is_some() =>
+            {
+                latest = Some(content.to_string());
             }
             _ => {}
         }
     }
-    None
+    latest
+}
+
+/// 提取本步工具批次的无进展失败指纹：只要批次含 `Error` 且无实质写操作成功，即使混入只读或进度更新调用仍计入连续失败。
+pub(crate) fn batch_failure(
+    calls: &[StreamToolCall],
+    results: &[DiaryEvent],
+) -> DmcResult<Option<ToolFailure>> {
+    let mut errors = Vec::new();
+    for (call, result) in calls.iter().zip(results) {
+        match result {
+            DiaryEvent::ToolResult {
+                status: ToolResultStatus::Error,
+                content,
+                ..
+            } => {
+                errors.push(json!({
+                    "tool": call.name,
+                    "arguments": call.arguments,
+                    "code": content["error"]["code"],
+                }));
+            }
+            DiaryEvent::ToolResult {
+                status: ToolResultStatus::Ok,
+                ..
+            } if is_mutating_call(call) => {
+                return Ok(None);
+            }
+            _ => {}
+        }
+    }
+    if errors.is_empty() {
+        return Ok(None);
+    }
+    ToolFailure::new("batch", Value::Array(errors), "TOOL_FAILURE").map(Some)
 }
 
 /// 当上下文越过阈值时构造闭合检查点。
@@ -83,42 +131,63 @@ pub(super) fn maybe_compact(
     let mut names = BTreeMap::new();
     for event in &events[start..keep] {
         match event {
-            DiaryEvent::UserInput { text, .. } => card.core_problem_and_inspection = clip(text),
+            DiaryEvent::UserInput { text, .. } => {
+                names.clear();
+                card.core_problem_and_inspection = clip(text);
+            }
+            DiaryEvent::AssistantReasoning { .. } => names.clear(),
             DiaryEvent::ToolCall {
-                call_id, tool_name, ..
+                turn_id,
+                call_id,
+                call_index,
+                tool_name,
+                ..
             } => {
-                names.insert(call_id, tool_name);
+                names.insert(
+                    (turn_id.as_str(), call_id.as_str(), *call_index),
+                    tool_name.as_str(),
+                );
             }
             DiaryEvent::ToolResult {
+                turn_id,
                 call_id,
+                call_index,
                 content,
                 status,
                 ..
             } if *status != ToolResultStatus::Ok => {
-                let name = names.get(call_id).map_or("工具", |name| name.as_str());
+                let name = names
+                    .remove(&(turn_id.as_str(), call_id.as_str(), *call_index))
+                    .unwrap_or("工具");
                 card.tried_and_failed
                     .push(format!("{name}：{}", clip(&content.to_string())));
             }
             DiaryEvent::ToolResult {
-                call_id, content, ..
+                turn_id,
+                call_id,
+                call_index,
+                content,
+                ..
             } => {
+                let name = names.remove(&(turn_id.as_str(), call_id.as_str(), *call_index));
                 if let Some(clone) = content.get("clone_id").and_then(Value::as_str) {
                     card.active_clone = Some(clone.to_owned());
                 }
-                if names.get(call_id).is_some_and(|name| {
-                    matches!(
-                        name.as_str(),
-                        "instance.apply_clone" | "instance.discard_clone"
-                    )
-                }) {
+                if matches!(
+                    name,
+                    Some("instance.apply_clone" | "instance.discard_clone")
+                ) {
                     card.active_clone = None;
                 }
                 if let Some(progress) = content.get("progress").and_then(Value::as_str) {
                     card.next_plan = clip(progress);
                 }
             }
-            DiaryEvent::AssistantText { text, .. } if !text.is_empty() => {
-                card.core_problem_and_inspection = clip(text);
+            DiaryEvent::AssistantText { text, .. } => {
+                names.clear();
+                if !text.is_empty() {
+                    card.core_problem_and_inspection = clip(text);
+                }
             }
             _ => {}
         }

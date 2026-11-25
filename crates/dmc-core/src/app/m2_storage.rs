@@ -30,9 +30,14 @@ impl AppCore {
         ))
     }
 
-    /// 获取复用应用下载器的快照管理器。
+    /// 获取复用应用下载器与状态数据库的快照管理器。
     pub fn snapshot_manager(&self) -> SnapshotManager {
-        SnapshotManager::with_downloader(self.downloader.clone())
+        match self.db() {
+            Ok(db) => {
+                SnapshotManager::with_downloader_and_db(self.downloader.clone(), Arc::clone(db))
+            }
+            Err(_) => SnapshotManager::with_downloader(self.downloader.clone()),
+        }
     }
 
     /// 按时间降序列出实例的轻快照。

@@ -153,17 +153,9 @@ impl AppCore {
         file_name: &str,
         enable: bool,
     ) -> DmcResult<ModMutationResult> {
-        let file_name = file_name.to_owned();
-        self.with_m2_write(instance_id, move |ctx| {
-            toggle_mod_file(
-                ctx.root,
-                ctx.id,
-                &file_name,
-                enable,
-                ctx.snapshots,
-                ctx.trash,
-                ctx.db,
-            )
+        let name = file_name.to_owned();
+        self.with_m2_write(instance_id, move |c| {
+            toggle_mod_file(c.root, c.id, &name, enable, c.snapshots, c.trash, c.db)
         })
         .await
     }
@@ -175,17 +167,10 @@ impl AppCore {
         file_name: &str,
         has_remote_source: bool,
     ) -> DmcResult<ModMutationResult> {
-        let file_name = file_name.to_owned();
-        self.with_m2_write(instance_id, move |ctx| {
-            remove_mod_to_trash(
-                ctx.root,
-                ctx.id,
-                &file_name,
-                has_remote_source,
-                ctx.snapshots,
-                ctx.trash,
-                ctx.db,
-            )
+        let name = file_name.to_owned();
+        self.with_m2_write(instance_id, move |c| {
+            let s = has_remote_source;
+            remove_mod_to_trash(c.root, c.id, &name, s, c.snapshots, c.trash, c.db)
         })
         .await
     }
@@ -295,7 +280,9 @@ impl AppCore {
         let path = pool.version_json_path(&config.game.mc_version);
         let java_major = match File::open(path) {
             Ok(file) => serde_json::from_reader::<_, VersionJson>(file)?.required_java_major(),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => 0,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                infer_default_java_major(&config.game.mc_version)
+            }
             Err(err) => return Err(err.into()),
         };
         Ok((
@@ -389,6 +376,16 @@ fn read_redacted_tail(mut file: File, lines: usize, redactor: &Redactor) -> DmcR
         .collect::<Vec<_>>();
     tail.reverse();
     Ok(tail)
+}
+
+fn infer_default_java_major(mc: &str) -> u32 {
+    match crate::java::parse_mc_version_tuple(mc) {
+        Some((maj, min, _)) if (maj, min) >= (26, 1) => 25,
+        Some((1, min, patch)) if (min, patch) >= (20, 5) => 21,
+        Some((1, min, _)) if min >= 18 => 17,
+        Some((1, 17, _)) => 16,
+        _ => 8,
+    }
 }
 
 pub(super) async fn m2_blocking<T: Send + 'static>(

@@ -74,6 +74,7 @@ pub fn is_closed_tool_boundary(events: &[DiaryEvent]) -> bool {
                 settling = !open.is_empty();
                 if !settling {
                     indexes.clear();
+                    seen.clear();
                 }
             }
             DiaryEvent::AssistantText { .. }

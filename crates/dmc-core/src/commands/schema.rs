@@ -9,11 +9,12 @@ use serde_json::{json, Value};
 use crate::content::search::ContentSearchRequest;
 use crate::mc::{clones::CloneApplyRequest, InstanceSubdirKind};
 use crate::{
-    AppConfig, CommandSchemaMap, DmcError, DmcResult, GameSpec, HooksSpec, InstanceAccountSpec,
+    CommandSchemaMap, DmcError, DmcResult, GameSpec, HooksSpec, InstanceAccountSpec,
     InstanceConfig, LoaderKind, MirrorSettings, NetworkSettings, RuntimeSpec, UiSettings,
 };
 
 use super::handlers::*;
+use super::handlers_config::*;
 use super::handlers_content::*;
 use super::handlers_m3::*;
 use super::{canonical_json, Invocation};
@@ -82,7 +83,7 @@ commands! {
     "auth.set_default", "设置默认账号", "safe", true, AccountId => set_default;
     "config.get", "读取全局配置", "safe", true, Empty => get_config;
     "config.schema", "导出全局配置 Schema", "safe", true, Empty => config_schema;
-    "config.update", "更新全局配置，切换数据根目录需要 L3 审批", "dynamic", true, ConfigUpdate => update_config;
+    "config.update", "更新全局配置，修改代理需 L2 确认，切换数据根目录需要 L3 审批", "dynamic", true, ConfigUpdate => update_config;
     "content.search", "聚合搜索市场与中文词典", "safe", true, ContentSearchRequest => search;
     "content.search_zh", "搜索本地中文模组词典", "safe", true, SearchZh => search_zh;
     "crash.analyze", "离线分析游戏崩溃", "safe", true, CrashAnalyze => analyze_crash / CloneCrash => analyze_clone_crash;
@@ -182,22 +183,10 @@ pub(super) struct AccountId {
     pub(super) account_id: String,
 }
 
-#[derive(Deserialize, JsonSchema)]
-#[serde(untagged)]
-pub(super) enum ConfigUpdate {
-    Full(FullConfig),
-    Patch(ConfigPatch),
-}
-
+/// 全局配置增量补丁（显式排除 `accounts`/`default_account_id`/`ai_profiles`，防止越权批量覆写）。
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub(super) struct FullConfig {
-    pub(super) config: AppConfig,
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub(super) struct ConfigPatch {
+pub(super) struct ConfigUpdate {
     #[serde(default, deserialize_with = "present")]
     pub(super) data_root: Option<Option<PathBuf>>,
     pub(super) mirrors: Option<MirrorSettings>,

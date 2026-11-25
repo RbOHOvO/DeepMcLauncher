@@ -172,9 +172,10 @@ pub(super) fn read_configs(dir: &MetadataDir) -> DmcResult<BTreeMap<String, Vec<
 }
 
 fn config_path(rel: &str) -> bool {
-    matches!(rel, "instance.toml" | "options.txt")
+    matches!(rel, "instance.toml" | "options.txt" | ".dmc/PROJECT.md")
         || rel.split_once('/').is_some_and(|(dir, rest)| {
-            matches!(dir, "config" | "defaultconfigs")
+            matches!(dir, "config" | "defaultconfigs" | "kubejs")
+                && !rest.is_empty()
                 && rest
                     .split('/')
                     .all(|name| !matches!(name, "" | "." | "..") && !name.contains('\\'))
@@ -238,6 +239,9 @@ pub struct SnapshotManifest {
     pub mods: Vec<SnapshotModEntry>,
     /// 配置归档的条目及指纹。
     pub configs: Vec<SnapshotConfigEntry>,
+    /// 数据包、资源包与光影包的指纹清单（经回收区恢复，向后兼容旧清单）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub packs: Vec<SnapshotModEntry>,
 }
 
 pub(super) fn validate_configs(

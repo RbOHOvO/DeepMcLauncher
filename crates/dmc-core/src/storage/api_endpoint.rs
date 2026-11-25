@@ -137,6 +137,8 @@ fn read_endpoint(run: &MetadataDir, app_dir: &Path) -> DmcResult<Option<ApiEndpo
             return Err(insecure_endpoint());
         }
     }
+    #[cfg(windows)]
+    win_acl::validate(&file)?;
     let mut bytes = Vec::new();
     file.take(ENDPOINT_MAX_BYTES + 1).read_to_end(&mut bytes)?;
     check_size(&bytes)?;
@@ -168,89 +170,12 @@ fn create_private(path: &Path) -> DmcResult<File> {
 }
 
 #[cfg(windows)]
+#[path = "api_endpoint_win.rs"]
+mod win_acl;
+
+#[cfg(windows)]
 fn create_private(path: &Path) -> DmcResult<File> {
-    use std::ffi::{c_void, CStr};
-    use std::io;
-    use std::mem::size_of;
-    use std::os::windows::{ffi::OsStrExt, io::FromRawHandle};
-    use std::ptr::null_mut;
-    use windows_sys::Win32::Foundation::{LocalFree, HANDLE, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::Security::Authorization::{
-        ConvertSidToStringSidA, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-    };
-    use windows_sys::Win32::Security::{
-        GetTokenInformation, TokenUser, SECURITY_ATTRIBUTES, TOKEN_USER,
-    };
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn CreateFileW(
-            name: *const u16,
-            access: u32,
-            share: u32,
-            attributes: *const SECURITY_ATTRIBUTES,
-            disposition: u32,
-            flags: u32,
-            template: HANDLE,
-        ) -> HANDLE;
-    }
-
-    struct LocalAllocation(*mut c_void);
-    impl Drop for LocalAllocation {
-        fn drop(&mut self) {
-            // SAFETY: the wrapped buffer came from a Win32 API that specifies LocalFree.
-            unsafe { LocalFree(self.0) };
-        }
-    }
-
-    let token = -4isize as HANDLE; // GetCurrentProcessToken pseudo handle.
-    let mut len = 0;
-    // SAFETY: aligned token and SID buffers live through creation.
-    unsafe {
-        GetTokenInformation(token, TokenUser, null_mut(), 0, &mut len);
-        if len == 0 {
-            return Err(io::Error::last_os_error().into());
-        }
-        let mut info = vec![0usize; (len as usize).div_ceil(size_of::<usize>())];
-        if GetTokenInformation(token, TokenUser, info.as_mut_ptr().cast(), len, &mut len) == 0 {
-            return Err(io::Error::last_os_error().into());
-        }
-        let user = &*info.as_ptr().cast::<TOKEN_USER>();
-        let mut sid = null_mut();
-        if ConvertSidToStringSidA(user.User.Sid, &mut sid) == 0 {
-            return Err(io::Error::last_os_error().into());
-        }
-        let _sid = LocalAllocation(sid.cast());
-        let sid = CStr::from_ptr(sid.cast())
-            .to_str()
-            .map_err(io::Error::other)?;
-        let sddl: Vec<_> = format!("O:{sid}D:P(A;;FA;;;{sid})")
-            .encode_utf16()
-            .chain([0])
-            .collect();
-        let mut descriptor = null_mut();
-        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            sddl.as_ptr(),
-            1,
-            &mut descriptor,
-            null_mut(),
-        ) == 0
-        {
-            return Err(io::Error::last_os_error().into());
-        }
-        let descriptor = LocalAllocation(descriptor);
-        let attributes = SECURITY_ATTRIBUTES {
-            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: descriptor.0,
-            bInheritHandle: 0,
-        };
-        let name: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
-        let handle = CreateFileW(name.as_ptr(), 0x4000_0000, 7, &attributes, 1, 0, null_mut());
-        if handle == INVALID_HANDLE_VALUE {
-            return Err(io::Error::last_os_error().into());
-        }
-        Ok(File::from_raw_handle(handle))
-    }
+    win_acl::create(path)
 }
 
 pub(super) fn replace_stream(
@@ -258,65 +183,22 @@ pub(super) fn replace_stream(
     path: &Path,
     write: impl FnOnce(&mut File) -> DmcResult<()>,
 ) -> DmcResult<()> {
+    let target = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| DmcError::invalid_params("Invalid target filename"))?;
     let tmp = format!(".{}.tmp", Ulid::new());
-    dir.replace(&tmp, &[])?;
+    let mut file = dir.create_temp(&tmp)?;
     let result = (|| {
-        let mut file = open_temp(dir, path, &tmp)?;
         write(&mut file)?;
         file.sync_all()?;
         drop(file);
-        dir.rename(
-            &tmp,
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .expect("bound filename"),
-        )
+        dir.rename(&tmp, target)
     })();
     if result.is_err() {
         let _ = dir.unlink(&tmp);
     }
     result
-}
-fn open_temp(_dir: &MetadataDir, path: &Path, name: &str) -> DmcResult<File> {
-    let mut options = File::options();
-    options.write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-        // 用已绑定目录打开的同名临时文件复核 inode，任何字节写入前拦截祖先替换。
-        let expected = _dir.open_file(name)?.0.metadata()?;
-        #[cfg(target_os = "macos")]
-        let nonblock = 4;
-        #[cfg(target_os = "linux")]
-        let nonblock = if cfg!(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_arch = "mips32r6",
-            target_arch = "mips64r6"
-        )) {
-            0x80
-        } else if cfg!(any(target_arch = "sparc", target_arch = "sparc64")) {
-            0x4000
-        } else {
-            0x800
-        };
-        options.custom_flags(super::paths::NOFOLLOW | nonblock);
-        let file = options.open(path.with_file_name(name))?;
-        let actual = file.metadata()?;
-        if !actual.is_file()
-            || actual.nlink() != 1
-            || (actual.dev(), actual.ino()) != (expected.dev(), expected.ino())
-        {
-            return Err(DmcError::sandbox_violation(
-                "Temporary file identity changed",
-            ));
-        }
-        Ok(file)
-    }
-    #[cfg(windows)]
-    {
-        Ok(options.open(path.with_file_name(name))?)
-    }
 }
 /// 在复制到临时文件时复核指纹，再原子发布。
 pub(super) fn copy_verified(dest: &BoundFile, source: &mut File, sha: &str) -> DmcResult<()> {

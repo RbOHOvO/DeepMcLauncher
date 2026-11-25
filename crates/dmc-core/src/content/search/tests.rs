@@ -106,3 +106,83 @@ async fn pre_cancelled_search_returns_before_network() {
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::Cancelled);
 }
+
+#[tokio::test]
+async fn pinyin_alias_resolves_through_search_content_and_caps_broad_fanout() {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use axum::extract::Query;
+    use axum::routing::get;
+    use axum::{Json, Router};
+
+    let hits_count = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits_count);
+    let app = Router::new().route(
+        "/v2/search",
+        get(move |Query(q): Query<HashMap<String, String>>| {
+            let hits = Arc::clone(&hits_srv);
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                let query = q.get("query").cloned().unwrap_or_default();
+                let payload = if query == "create" {
+                    json!({
+                        "hits": [{"project_id": "p_create", "slug": "create", "title": "Create", "downloads": 999}],
+                        "total_hits": 1
+                    })
+                } else {
+                    json!({"hits": [], "total_hits": 0})
+                };
+                Json(payload)
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let temp = tempfile::tempdir().unwrap();
+    let db = AppDb::open(temp.path().join("app.db")).unwrap();
+    seed_builtin_zh_index(&db).unwrap();
+    let client = ModrinthClient::with_base_url(
+        reqwest::Client::builder().no_proxy().build().unwrap(),
+        format!("http://{addr}/v2"),
+    );
+
+    let pinyin = search_content_with_zh_index(
+        &db,
+        &client,
+        &ContentSearchRequest {
+            query: "jxdl".into(),
+            ..Default::default()
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert!(!pinyin.local_hits.is_empty());
+    assert_eq!(pinyin.hits.len(), 1);
+    assert_eq!(pinyin.hits[0].slug, "create");
+    assert_eq!(pinyin.hits[0].title, "机械动力 (Create)");
+
+    hits_count.store(0, Ordering::SeqCst);
+    let broad = search_content_with_zh_index(
+        &db,
+        &client,
+        &ContentSearchRequest {
+            query: "优化".into(),
+            limit: 50,
+            ..Default::default()
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert!(broad.local_hits.len() > 5);
+    assert!(hits_count.load(Ordering::SeqCst) <= 5);
+
+    srv.abort();
+}

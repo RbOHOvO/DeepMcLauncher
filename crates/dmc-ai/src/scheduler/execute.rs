@@ -18,9 +18,9 @@ use super::{
 use crate::undo::actual_fingerprint;
 
 /// 工具成功结果及其可选正式实例提交凭据。
-pub(super) struct Executed {
+pub(crate) struct Executed {
     pub(super) value: Value,
-    pub(super) mutation: Option<Receipt>,
+    pub(crate) mutation: Option<Receipt>,
 }
 
 impl Executed {

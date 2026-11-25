@@ -572,3 +572,124 @@ async fn rollback_uses_remote_source_when_no_local_copy_exists() {
     );
     server.abort();
 }
+
+#[test]
+fn workspace_write_and_edit_enforce_two_mib_text_limit() {
+    let f = Fixture::new();
+    let store = WorkspaceStore::new(&f.root);
+    let oversized = "a".repeat(WORKSPACE_MAX_TEXT_BYTES as usize + 1);
+    assert_eq!(
+        store
+            .write_text("config/oversized.toml", &oversized)
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidParams
+    );
+    assert!(!f.root.join("config/oversized.toml").exists());
+
+    store.write_text("config/grow.toml", "seed").unwrap();
+    assert_eq!(
+        store
+            .edit_text("config/grow.toml", "seed", &oversized)
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidParams
+    );
+    assert_eq!(
+        store.read_text("config/grow.toml", 0, 10, None).unwrap(),
+        "seed"
+    );
+}
+
+#[test]
+fn trash_pin_lease_and_malformed_pending_op_keep_eviction_safe() {
+    let f = Fixture::new();
+    f.write("mods/pinned.jar", b"pinned-bytes");
+    f.write("mods/evictable.jar", b"evict-bytes");
+    f.write("mods/salvaged.jar", b"salvaged-bytes");
+    let pinned = f.trash("mods/pinned.jar", true);
+    let evictable = f.trash("mods/evictable.jar", true);
+    let salvaged = f.trash("mods/salvaged.jar", true);
+
+    let lease = f.trash.pin_hashes([pinned.sha256.clone()]).unwrap();
+    fs::create_dir_all(f.paths.instances_dir().join(".deleting-123")).unwrap();
+    let broken_dir = f.paths.instances_dir().join("broken-inst").join(".dmc");
+    fs::create_dir_all(&broken_dir).unwrap();
+    fs::write(
+        broken_dir.join("pending_op.json"),
+        format!(
+            "{{\"corrupt\": true, \"ref\": \"trash/blobs/{}\", ",
+            salvaged.blob_filename
+        ),
+    )
+    .unwrap();
+
+    let report = f.trash.evict(0, 0, i64::MAX).unwrap();
+    assert_eq!(report.evicted_entries, 1);
+    assert!(!f.trash.has_valid_blob(&evictable.sha256).unwrap());
+    assert!(f.trash.has_valid_blob(&pinned.sha256).unwrap());
+    assert!(f.trash.has_valid_blob(&salvaged.sha256).unwrap());
+
+    drop(lease);
+    let report = f.trash.evict(0, 0, i64::MAX).unwrap();
+    assert_eq!(report.evicted_entries, 1);
+    assert!(!f.trash.has_valid_blob(&pinned.sha256).unwrap());
+    assert!(f.trash.has_valid_blob(&salvaged.sha256).unwrap());
+}
+
+#[tokio::test]
+async fn snapshot_rolls_back_kubejs_project_md_and_packs_completely() {
+    let f = Fixture::new();
+    let manager = SnapshotManager::new().with_db(Arc::clone(&f.db));
+    let write_rel = |rel: &str, data: &[u8]| {
+        let p = f.root.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, data).unwrap();
+    };
+    write_rel(
+        "kubejs/server_scripts/recipes.js",
+        b"onEvent('recipes', v1)",
+    );
+    write_rel(".dmc/PROJECT.md", b"# Modpack v1");
+    write_rel("datapacks/custom/pack.mcmeta", b"{\"pack\":1}");
+    write_rel("resourcepacks/ui.zip", b"rp-v1");
+    write_rel("shaderpacks/shader.zip", b"sp-v1");
+
+    let snap = f.snapshot(&manager);
+    let targets = BTreeMap::from([
+        (
+            ".dmc/PROJECT.md".to_owned(),
+            Some(snapshots_io::fingerprint(b"# Modpack v1")),
+        ),
+        (
+            "kubejs/server_scripts/recipes.js".to_owned(),
+            Some(snapshots_io::fingerprint(b"onEvent('recipes', v1)")),
+        ),
+    ]);
+    assert!(manager
+        .untouched_snapshot_matches(&f.root, "lane-s2", &snap.snapshot_id, &targets)
+        .unwrap());
+
+    f.trash("datapacks/custom/pack.mcmeta", false);
+    f.trash("resourcepacks/ui.zip", false);
+    f.trash("shaderpacks/shader.zip", false);
+    write_rel("kubejs/server_scripts/recipes.js", b"broken v2");
+    write_rel("kubejs/startup_scripts/bad.js", b"crash()");
+    write_rel("shaderpacks/extra.zip", b"extra");
+    fs::remove_file(f.root.join(".dmc/PROJECT.md")).unwrap();
+
+    manager
+        .rollback_snapshot(&f.root, "lane-s2", &snap.snapshot_id, &f.trash, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        f.read("kubejs/server_scripts/recipes.js"),
+        b"onEvent('recipes', v1)"
+    );
+    assert_eq!(f.read(".dmc/PROJECT.md"), b"# Modpack v1");
+    assert_eq!(f.read("datapacks/custom/pack.mcmeta"), b"{\"pack\":1}");
+    assert_eq!(f.read("resourcepacks/ui.zip"), b"rp-v1");
+    assert_eq!(f.read("shaderpacks/shader.zip"), b"sp-v1");
+    assert!(!f.root.join("kubejs/startup_scripts/bad.js").exists());
+    assert!(!f.root.join("shaderpacks/extra.zip").exists());
+}

@@ -1,26 +1,22 @@
-//! 将全局配置、认证、Java、实例、快照、存档及运行指令接入应用层。
+//! 将 Java、实例、快照、存档及停机指令接入应用层。
 
 use std::path::Path;
 
 use chrono::Utc;
 use schemars::schema_for;
 use serde_json::Value;
-use uuid::Uuid;
 
-use crate::mc::{
-    FabricLoader, ForgeLoader, InstanceSubdirKind, NeoForgeLoader, QuiltLoader, SharedPool,
-    VersionJson, FABRIC_META_BASE_URL, FORGE_MAVEN_BASE_URL, NEOFORGE_MAVEN_BASE_URL,
-    QUILT_META_BASE_URL,
-};
+use crate::mc::InstanceSubdirKind;
 use crate::security::{evaluate_risk, resolve_in_sandbox, RiskTarget};
+use crate::storage::locks::validate_version_segment;
 use crate::storage::validate_id;
 use crate::{
-    AppConfig, DmcError, DmcResult, ErrorCode, GameSpec, InstanceConfig, JavaMode, LaunchRequest,
-    LoaderInstallRequest, LoaderKind, ModLoader, RiskLevel, SandboxAccessMode,
+    AppConfig, DmcError, DmcResult, ErrorCode, GameSpec, InstanceConfig, LoaderKind,
+    SandboxAccessMode,
 };
 
 use super::schema::*;
-use super::{authorize_instance, check_cancel, Invocation};
+use super::{authorize_instance, Invocation};
 
 /// 读取当前能力快照。
 pub(super) async fn status(ctx: Invocation<'_>, _: Empty) -> DmcResult<Value> {
@@ -35,80 +31,6 @@ pub(super) async fn get_config(ctx: Invocation<'_>, _: Empty) -> DmcResult<Value
 /// 导出配置类型的 Schema。
 pub(super) async fn config_schema(_: Invocation<'_>, _: Empty) -> DmcResult<Value> {
     result(schema_for!(AppConfig))
-}
-
-/// 判级并提交配置变更。
-pub(super) async fn update_config(ctx: Invocation<'_>, p: ConfigUpdate) -> DmcResult<Value> {
-    let _guard = ctx.dispatcher.config_write.lock().await;
-    let current = ctx.core().config_snapshot().await;
-    let mut next = current.clone();
-    match p {
-        ConfigUpdate::Full(full) => next = full.config,
-        ConfigUpdate::Patch(patch) => {
-            next.data_root = patch.data_root.unwrap_or(next.data_root);
-            next.mirrors = patch.mirrors.unwrap_or(next.mirrors);
-            next.network = patch.network.unwrap_or(next.network);
-            next.ai_enabled = patch.ai_enabled.unwrap_or(next.ai_enabled);
-            next.ui = patch.ui.unwrap_or(next.ui);
-        }
-    }
-    next.validate()?;
-    let risk = evaluate_risk(
-        "config.update",
-        RiskTarget::GlobalConfig {
-            current: &current,
-            proposed: &next,
-        },
-    )?;
-    let target = match &next.data_root {
-        Some(path) => path.display().to_string(),
-        None => "系统默认数据根目录".into(),
-    };
-    ctx.authorize(risk, &target, "更改游戏数据根目录，重启后生效。")
-        .await?;
-    ctx.core().save_config(next.clone()).await?;
-    result(next)
-}
-
-/// 读取账号列表及默认项。
-pub(super) async fn list_accounts(ctx: Invocation<'_>, _: Empty) -> DmcResult<Value> {
-    let config = ctx.core().config_snapshot().await;
-    Ok(serde_json::json!({
-        "accounts": config.accounts,
-        "default_account_id": config.default_account_id
-    }))
-}
-
-/// 登记新的离线账号。
-pub(super) async fn create_offline(ctx: Invocation<'_>, p: OfflineAccount) -> DmcResult<Value> {
-    let uuid = p
-        .custom_uuid
-        .map(|id| Uuid::parse_str(&id))
-        .transpose()
-        .map_err(|_| DmcError::invalid_params("custom_uuid 不是合法 UUID。"))?;
-    let _guard = ctx.dispatcher.config_write.lock().await;
-    check_cancel(&ctx.cancel)?;
-    result(
-        ctx.core()
-            .add_offline_account(p.username, uuid, p.set_as_default)
-            .await?,
-    )
-}
-
-/// 设定已有默认账号。
-pub(super) async fn set_default(ctx: Invocation<'_>, p: AccountId) -> DmcResult<Value> {
-    let _guard = ctx.dispatcher.config_write.lock().await;
-    check_cancel(&ctx.cancel)?;
-    let account = ctx
-        .core()
-        .config_snapshot()
-        .await
-        .accounts
-        .into_iter()
-        .find(|account| account.id == p.account_id)
-        .ok_or_else(|| DmcError::not_found("指定账号不存在。"))?;
-    ctx.core().upsert_account(account, true).await?;
-    Ok(Value::Null)
 }
 
 /// 扫描本机和共享池 Java。
@@ -151,7 +73,10 @@ pub(super) async fn create_instance(ctx: Invocation<'_>, p: CreateInstance) -> D
         }
     };
     validate_id(&config.id)?;
-    validate_id(&config.game.mc_version)?;
+    validate_version_segment(&config.game.mc_version)?;
+    if !config.game.loader_version.is_empty() {
+        validate_version_segment(&config.game.loader_version)?;
+    }
     config.validate()?;
     let risk = evaluate_risk(
         "instance.create",
@@ -188,7 +113,10 @@ pub(super) async fn update_instance(ctx: Invocation<'_>, p: UpdateInstance) -> D
         hooks: p.hooks.unwrap_or_else(|| current.hooks.clone()),
         ..current.clone()
     };
-    validate_id(&proposed.game.mc_version)?;
+    validate_version_segment(&proposed.game.mc_version)?;
+    if !proposed.game.loader_version.is_empty() {
+        validate_version_segment(&proposed.game.loader_version)?;
+    }
     let risk = evaluate_risk(
         "instance.update",
         RiskTarget::InstanceConfig {
@@ -312,76 +240,6 @@ pub(super) async fn restore_save(ctx: Invocation<'_>, p: RestoreSave) -> DmcResu
     result(
         ctx.core()
             .restore_instance_save(&p.instance_id, &p.backup_zip_path, &p.target_save_name)
-            .await?,
-    )
-}
-
-/// 从已安装版本启动，按运行配置检查宿主机风险。
-pub(super) async fn launch(ctx: Invocation<'_>, p: Launch) -> DmcResult<Value> {
-    let (instance, fingerprint) = ctx.core().load_instance_with_fingerprint(&p.instance_id)?;
-    let runtime = &instance.runtime;
-    if runtime.java_mode == JavaMode::Custom || !runtime.extra_jvm_args.is_empty() {
-        let target = format!("{}：{}", instance.id, runtime.java_path);
-        ctx.authorize(
-            RiskLevel::Critical,
-            &target,
-            "使用自定义 Java 或 JVM 参数启动游戏。",
-        )
-        .await?;
-    }
-    let game = &instance.game;
-    validate_id(&game.mc_version)?;
-    let pool = SharedPool::from_data_root(&ctx.core().paths()?.data_root);
-    let metadata = tokio::fs::read(pool.version_json_path(&game.mc_version)).await?;
-    let version: VersionJson = serde_json::from_slice(&metadata)?;
-    if version.id != game.mc_version || !pool.client_jar_path(&game.mc_version).is_file() {
-        return Err(DmcError::not_found(
-            "共享池缺少匹配的版本清单或客户端 JAR。",
-        ));
-    }
-    let patch = if game.loader == LoaderKind::Vanilla {
-        None
-    } else {
-        validate_id(&game.loader_version)?;
-        let http = ctx.core().net_client().current_http();
-        let loader: Box<dyn ModLoader> = match game.loader {
-            LoaderKind::Vanilla => unreachable!(),
-            LoaderKind::Fabric => Box::new(FabricLoader::with_base_url(
-                http,
-                FABRIC_META_BASE_URL,
-                false,
-            )),
-            LoaderKind::NeoForge => {
-                Box::new(NeoForgeLoader::with_base_url(http, NEOFORGE_MAVEN_BASE_URL))
-            }
-            LoaderKind::Forge => Box::new(ForgeLoader::with_base_url(http, FORGE_MAVEN_BASE_URL)),
-            LoaderKind::Quilt => Box::new(QuiltLoader::with_base_url(http, QUILT_META_BASE_URL)),
-        };
-        let request = LoaderInstallRequest {
-            mc_version: game.mc_version.clone(),
-            loader_version: game.loader_version.clone(),
-            pool_dir: pool.pool_root().to_owned(),
-            java_path: None,
-        };
-        Some(loader.install_profile(&request, ctx.cancel.clone()).await?)
-    };
-    let _config_guard = ctx.lock_instance_config().await?;
-    if ctx.core().load_instance_with_fingerprint(&p.instance_id)?.1 != fingerprint {
-        return Err(DmcError::new(
-            ErrorCode::CloneBaseConflict,
-            "启动准备期间实例配置已变更。",
-        ));
-    }
-    let request = LaunchRequest {
-        instance_id: p.instance_id,
-        clone_id: None,
-        account_id_override: None,
-        quick_play_server: None,
-        force_multi_launch: p.force_multi_launch,
-    };
-    result(
-        ctx.core()
-            .launch_instance(&request, &version, patch.as_ref(), ctx.cancel.clone())
             .await?,
     )
 }

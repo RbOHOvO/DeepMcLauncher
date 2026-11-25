@@ -623,3 +623,100 @@ async fn oversized_64kib_line_redacts_straddling_secrets_and_on_exited_runs_befo
         assert!(sink.contains("CLEAN_AFTER_OVERSIZED"));
     }
 }
+
+struct StopOutcomeHook {
+    outcome: Mutex<Option<(Option<i32>, bool)>>,
+}
+
+#[async_trait]
+impl RunLifecycleHook for StopOutcomeHook {
+    async fn on_starting(&self, _record: &ActiveRunRecord) -> DmcResult<()> {
+        Ok(())
+    }
+    async fn on_running(&self, _run_id: &str, _pid: u32, _ns: Option<i64>) -> DmcResult<()> {
+        Ok(())
+    }
+    async fn on_exited(&self, _run_id: &str, exit_code: Option<i32>) -> DmcResult<()> {
+        *self.outcome.lock().await = Some((exit_code, false));
+        Ok(())
+    }
+    async fn on_exited_with_stop(
+        &self,
+        _run_id: &str,
+        exit_code: Option<i32>,
+        stopped_by_user: bool,
+    ) -> DmcResult<()> {
+        *self.outcome.lock().await = Some((exit_code, stopped_by_user));
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn exit_hook_distinguishes_natural_crash_from_user_stop() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let bus = EventBus::default();
+    let launcher = ProcessLauncher::new(bus);
+    let redactor: LogRedactorFn = Arc::new(|line: &str| line.to_string());
+
+    let crash_hook = Arc::new(StopOutcomeHook {
+        outcome: Mutex::new(None),
+    });
+    let crash_spec = LaunchCommandSpec {
+        program: PathBuf::from("/bin/sh"),
+        args: vec!["-c".into(), "exit 7".into()],
+        working_dir: tmp.path().to_path_buf(),
+        env: BTreeMap::new(),
+    };
+    launcher
+        .spawn_process(
+            "inst_crash",
+            None,
+            &crash_spec,
+            vec![],
+            redactor.clone(),
+            crash_hook.clone(),
+        )
+        .await
+        .expect("spawn crash");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline && crash_hook.outcome.lock().await.is_none() {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(*crash_hook.outcome.lock().await, Some((Some(7), false)));
+
+    let stop_hook = Arc::new(StopOutcomeHook {
+        outcome: Mutex::new(None),
+    });
+    let sleep_spec = LaunchCommandSpec {
+        program: PathBuf::from("/bin/sleep"),
+        args: vec!["15".into()],
+        working_dir: tmp.path().to_path_buf(),
+        env: BTreeMap::new(),
+    };
+    let handle = launcher
+        .spawn_process(
+            "inst_stop_flag",
+            None,
+            &sleep_spec,
+            vec![],
+            redactor,
+            stop_hook.clone(),
+        )
+        .await
+        .expect("spawn sleep");
+    launcher
+        .stop_run(&handle.run_id, Duration::from_millis(300))
+        .await
+        .expect("stop sleep");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline && stop_hook.outcome.lock().await.is_none() {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let (_, stopped) = stop_hook
+        .outcome
+        .lock()
+        .await
+        .expect("stop outcome recorded");
+    assert!(stopped, "stop_run must pass stopped_by_user = true");
+}

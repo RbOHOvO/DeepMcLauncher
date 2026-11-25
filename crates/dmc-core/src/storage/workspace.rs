@@ -1,20 +1,23 @@
 //! 实例玩家工作区的有界文本读写、检索与父目录句柄约束。
 
-use std::fs::{self, File};
+#[path = "workspace_io.rs"]
+mod workspace_io;
+
+use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::path::PathBuf;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::api_endpoint::{digest_stream, replace_stream};
-use super::metadata_dir::MetadataDir;
+use super::api_endpoint::digest_stream;
 use super::paths::is_link;
 use super::snapshots_io::fingerprint;
 use crate::error::{DmcError, DmcResult, ErrorCode};
 use crate::security::resolve_in_sandbox;
-use crate::types::SandboxAccessMode::{self, PlayerContent};
+use crate::types::SandboxAccessMode::PlayerContent;
+
+pub(super) use workspace_io::*;
 
 /// 工作区文本默认字节上限（2 MiB）。
 pub const WORKSPACE_MAX_TEXT_BYTES: u64 = 2 * 1024 * 1024;
@@ -92,12 +95,12 @@ impl WorkspaceStore {
 
     /// 原子创建或替换 UTF-8 文本，返回写入前后的指纹。
     pub fn write_text(&self, rel_path: &str, text: &str) -> DmcResult<WorkspaceWriteOutcome> {
+        ensure_text_limit(text.len())?;
         let file = BoundFile::resolve(&self.root, rel_path, PlayerContent, true)?;
         let before_sha256 = file
             .open()?
-            .map(|(file, _)| digest_stream(file, io::sink()))
-            .transpose()?
-            .map(|(sha, _)| sha);
+            .map(|(f, _)| digest_stream(f, io::sink()).map(|(sha, _)| sha))
+            .transpose()?;
         file.replace(text.as_bytes())?;
         Ok(WorkspaceWriteOutcome {
             before_sha256,
@@ -120,6 +123,7 @@ impl WorkspaceStore {
             ));
         }
         let updated = text.replacen(old, new, 1);
+        ensure_text_limit(updated.len())?;
         file.replace(updated.as_bytes())?;
         Ok(WorkspaceWriteOutcome {
             before_sha256: Some(fingerprint(text.as_bytes())),
@@ -220,10 +224,10 @@ impl WorkspaceStore {
         let file = BoundFile::resolve(&self.root, rel_path, PlayerContent, false)?;
         let bytes = match file.read(WORKSPACE_MAX_TEXT_BYTES) {
             Ok(bytes) => bytes,
-            Err(err) if matches!(err.code, ErrorCode::InvalidParams | ErrorCode::NotFound) => {
+            Err(e) if matches!(e.code, ErrorCode::InvalidParams | ErrorCode::NotFound) => {
                 return Ok(())
             }
-            Err(err) => return Err(err),
+            Err(e) => return Err(e),
         };
         let Ok(text) = std::str::from_utf8(&bytes) else {
             return Ok(());
@@ -247,154 +251,8 @@ fn utf8(bytes: Vec<u8>) -> DmcResult<String> {
     String::from_utf8(bytes).map_err(|_| DmcError::invalid_params("Workspace file is not UTF-8"))
 }
 
-/// 在已验证父目录下按单段名称操作文件。
-pub(super) struct BoundFile {
-    dir: Rc<MetadataDir>,
-    name: String,
-    path: PathBuf,
-}
-
-impl BoundFile {
-    pub(super) fn new(dir: Rc<MetadataDir>, path: PathBuf) -> DmcResult<Self> {
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or_else(|| DmcError::invalid_params("Invalid target filename"))?
-            .to_owned();
-        Ok(Self { dir, name, path })
-    }
-
-    pub(super) fn from_path(path: &Path) -> DmcResult<Self> {
-        let dir = path
-            .parent()
-            .filter(|p| *p != Path::new(""))
-            .unwrap_or(Path::new("."));
-        Self::new(Rc::new(MetadataDir::open(dir)?), path.to_owned())
-    }
-
-    pub(super) fn resolve(
-        root: &Path,
-        rel: &str,
-        mode: SandboxAccessMode,
-        create: bool,
-    ) -> DmcResult<Self> {
-        let root = root.canonicalize()?;
-        let path = resolve_in_sandbox(&root, rel, mode)?;
-        let relative = path
-            .strip_prefix(&root)
-            .map_err(|_| DmcError::sandbox_violation("Invalid sandbox target"))?;
-        let mut dir = Rc::new(MetadataDir::open(&root)?);
-        for component in relative.parent().into_iter().flat_map(Path::iter) {
-            let name = component
-                .to_str()
-                .ok_or_else(|| DmcError::invalid_params("Invalid directory name"))?;
-            dir = if create {
-                dir.ensure_child(name)?
-            } else {
-                Rc::new(dir.child(name)?)
-            };
-        }
-        Self::new(dir, path)
-    }
-
-    pub(super) fn open(&self) -> DmcResult<Option<(File, u64)>> {
-        match self.dir.open_file(&self.name) {
-            Ok(file) => Ok(Some(file)),
-            Err(err) if err.code == ErrorCode::NotFound => Ok(None),
-            Err(err) => Err(err),
-        }
-    }
-
-    pub(super) fn read(&self, limit: u64) -> DmcResult<Vec<u8>> {
-        self.dir.read_bounded(&self.name, limit)
-    }
-
-    pub(super) fn replace(&self, bytes: &[u8]) -> DmcResult<()> {
-        self.dir.replace(&self.name, bytes)
-    }
-
-    pub(super) fn unlink(&self) -> DmcResult<()> {
-        self.dir.unlink(&self.name)
-    }
-
-    pub(super) fn replace_stream(
-        &self,
-        write: impl FnOnce(&mut File) -> DmcResult<()>,
-    ) -> DmcResult<()> {
-        replace_stream(&self.dir, &self.path, write)
-    }
-}
-
-pub(super) fn safe_path(root: &Path, rel: &str) -> DmcResult<PathBuf> {
-    let path = resolve_in_sandbox(root, rel, SandboxAccessMode::CoreInternal)?;
-    if rel != "instance.toml" {
-        resolve_in_sandbox(root, rel, PlayerContent)?;
-    }
-    (path == root.canonicalize()?.join(rel))
-        .then_some(path)
-        .ok_or_else(|| DmcError::sandbox_violation("Snapshot path is an alias"))
-}
-
-pub(super) fn target(root: &Path, rel: &str, create: bool) -> DmcResult<BoundFile> {
-    safe_path(root, rel)?;
-    BoundFile::resolve(root, rel, SandboxAccessMode::CoreInternal, create)
-}
-
-pub(super) fn open_target(root: &Path, rel: &str) -> DmcResult<Option<(File, u64)>> {
-    match target(root, rel, false) {
-        Err(e) if e.code == ErrorCode::NotFound => Ok(None),
-        result => result?.open(),
-    }
-}
-
-pub(super) fn current_sha(root: &Path, rel: &str) -> DmcResult<Option<String>> {
-    open_target(root, rel)?
-        .map(|(f, _)| digest_stream(f, io::sink()).map(|(sha, _)| sha))
-        .transpose()
-}
-
-pub(super) fn mod_path(rel: &str) -> bool {
-    rel.starts_with("mods/") && rel.len() > 5 && !rel.contains('\\')
-}
-
-pub(super) fn scan_files(root: &Path, dirs: &[&str], singles: &[&str]) -> DmcResult<Vec<String>> {
-    let mut files = Vec::new();
-    let mut pending = dirs
-        .iter()
-        .chain(singles)
-        .map(|rel| (*rel).to_owned())
-        .collect::<Vec<_>>();
-    while let Some(rel) = pending.pop() {
-        let path = root.join(&rel);
-        let meta = match fs::symlink_metadata(&path) {
-            Ok(meta) => meta,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(err.into()),
-        };
-        if is_link(&meta) {
-            continue;
-        }
-        if meta.is_dir() && !singles.contains(&rel.as_str()) {
-            for entry in fs::read_dir(path)? {
-                let name = entry?.file_name();
-                let name = name
-                    .to_str()
-                    .filter(|name| !name.contains('\\'))
-                    .ok_or_else(|| DmcError::invalid_params("Unsupported snapshot filename"))?;
-                pending.push(format!("{rel}/{name}"));
-            }
-        } else if meta.is_file() {
-            files.push(rel);
-        }
-    }
-    files.sort_unstable();
-    Ok(files)
-}
-
-pub(super) fn instance_id_at(root: &Path) -> DmcResult<String> {
-    root.canonicalize()?
-        .file_name()
-        .and_then(|id| id.to_str())
-        .map(str::to_owned)
-        .ok_or_else(|| DmcError::invalid_params("Missing instance id"))
+fn ensure_text_limit(len: usize) -> DmcResult<()> {
+    (len as u64 <= WORKSPACE_MAX_TEXT_BYTES)
+        .then_some(())
+        .ok_or_else(|| DmcError::invalid_params("Workspace content exceeds its text limit"))
 }

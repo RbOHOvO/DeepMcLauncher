@@ -76,12 +76,12 @@ impl AppDb {
         Ok(())
     }
 
-    /// 按主键 `run_id` 查询单条运行记录（包含已转入 `EXITED` 的记录，供停机等待精确核验终态）。
+    /// 按主键 `run_id` 查询单条运行记录（包含已转入 `EXITED` 的记录及退出码/受控停机标记）。
     pub fn get_run(&self, run_id: &str) -> DmcResult<Option<ActiveRunRecord>> {
         Ok(self
             .conn()?
             .query_row(
-                "SELECT run_id, instance_id, is_clone, clone_id, state, pid, proc_start_time_ns, started_at, updated_at
+                "SELECT run_id, instance_id, is_clone, clone_id, state, pid, proc_start_time_ns, started_at, updated_at, exit_code, stopped_by_user
                  FROM active_runs WHERE run_id = ?1",
                 [run_id],
                 read_run,
@@ -112,16 +112,42 @@ impl AppDb {
         Ok(())
     }
 
-    /// 将指定 `run_id` 标记为已退出（`EXITED`）。
-    pub fn mark_run_exited(&self, run_id: &str) -> DmcResult<()> {
+    /// 将指定 `run_id` 标记为已退出（`EXITED`），并持久化真实退出码与是否受控停机。
+    pub fn mark_run_exited_with_outcome(
+        &self,
+        run_id: &str,
+        exit_code: Option<i32>,
+        stopped_by_user: bool,
+    ) -> DmcResult<()> {
         let changed = self.conn()?.execute(
-            "UPDATE active_runs SET state = 'EXITED', updated_at = unixepoch() WHERE run_id = ?1",
-            [run_id],
+            "UPDATE active_runs
+             SET state = 'EXITED', exit_code = ?2, stopped_by_user = ?3, updated_at = unixepoch()
+             WHERE run_id = ?1",
+            params![run_id, exit_code, stopped_by_user],
         )?;
         if changed == 0 {
             return Err(DmcError::process_not_found("Run was not registered"));
         }
         Ok(())
+    }
+
+    /// 将指定 `run_id` 标记为正常退出（`EXITED`、`exit_code = 0`；真实子进程退出请调用 `mark_run_exited_with_outcome`）。
+    pub fn mark_run_exited(&self, run_id: &str) -> DmcResult<()> {
+        self.mark_run_exited_with_outcome(run_id, Some(0), false)
+    }
+
+    /// 查询指定隔离副本最近登记的一条运行记录 ID（按插入顺序），用于阻断拿历史旧运行重签新改动。
+    pub fn latest_clone_run_id(&self, clone_id: &str) -> DmcResult<Option<String>> {
+        Ok(self
+            .conn()?
+            .query_row(
+                "SELECT run_id FROM active_runs
+                 WHERE is_clone = 1 AND clone_id = ?1 COLLATE NOCASE
+                 ORDER BY rowid DESC LIMIT 1",
+                [clone_id],
+                |row| row.get(0),
+            )
+            .optional()?)
     }
 
     /// 列出全部未退出的运行记录（包含正式实例与全部隔离副本，供全局启动对账使用）。
@@ -160,7 +186,7 @@ impl AppDb {
     ) -> DmcResult<Vec<ActiveRunRecord>> {
         let conn = self.conn()?;
         let sql = format!(
-            "SELECT run_id, instance_id, is_clone, clone_id, state, pid, proc_start_time_ns, started_at, updated_at
+            "SELECT run_id, instance_id, is_clone, clone_id, state, pid, proc_start_time_ns, started_at, updated_at, exit_code, stopped_by_user
              FROM active_runs WHERE state != 'EXITED'{extra_clause} ORDER BY started_at, run_id"
         );
         let mut stmt = conn.prepare(&sql)?;
@@ -296,6 +322,8 @@ fn read_run(row: &Row<'_>) -> rusqlite::Result<ActiveRunRecord> {
         proc_start_time_ns: row.get(6)?,
         started_at: row.get(7)?,
         updated_at: row.get(8)?,
+        exit_code: row.get(9)?,
+        stopped_by_user: row.get(10)?,
     })
 }
 

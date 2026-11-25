@@ -3,10 +3,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
 use super::{
     current_sha, inspect_sources, instance_config, instance_id_at, load_snapshot, require_idle,
-    scan_files, target, DownloadStage, InstanceLockManager, SnapshotManager, TrashStore,
-    CONFIG_DIRS, CONFIG_FILES, INSTANCE, MAX_CONFIG_BYTES,
+    scan_files, target, DownloadStage, InstanceLockManager, SnapshotManager, SnapshotManifest,
+    TrashStore, CONFIG_DIRS, CONFIG_FILES, INSTANCE, MAX_CONFIG_BYTES, PACK_DIRS,
 };
 use crate::{DmcError, DmcResult};
 
@@ -31,10 +34,18 @@ impl SnapshotManager {
         targets: &BTreeMap<String, Option<String>>,
     ) -> DmcResult<bool> {
         if targets.keys().any(|path| {
-            !matches!(path.as_str(), "options.txt" | INSTANCE)
-                && !["mods/", "config/", "defaultconfigs/"]
-                    .iter()
-                    .any(|prefix| path.starts_with(prefix))
+            !matches!(path.as_str(), "options.txt" | INSTANCE | ".dmc/PROJECT.md")
+                && ![
+                    "mods/",
+                    "config/",
+                    "defaultconfigs/",
+                    "kubejs/",
+                    "datapacks/",
+                    "resourcepacks/",
+                    "shaderpacks/",
+                ]
+                .iter()
+                .any(|prefix| path.starts_with(prefix))
         }) {
             return Ok(false);
         }
@@ -47,11 +58,13 @@ impl SnapshotManager {
                 manifest
                     .mods
                     .iter()
+                    .chain(&manifest.packs)
                     .map(|entry| (&entry.rel_path, entry.sha256.as_str())),
             )
             .collect();
         let mut directories = CONFIG_DIRS.to_vec();
         directories.push("mods");
+        directories.extend_from_slice(PACK_DIRS);
         let present = scan_files(root, &directories, CONFIG_FILES)?;
         let paths: BTreeSet<_> = present.iter().chain(baseline.keys().copied()).collect();
         for path in paths {
@@ -94,7 +107,8 @@ impl SnapshotManager {
         let id = instance_id.to_owned();
         let snapshot_id = snapshot_id.to_owned();
         let trash = trash.clone();
-        let (check_root, check_id, check_trash) = (root.clone(), id.clone(), trash.clone());
+        let (check_root, check_id, check_trash, check_db) =
+            (root.clone(), id.clone(), trash.clone(), self.db.clone());
         let prepared = tokio::task::spawn_blocking(move || {
             require_idle(&check_root)?;
             if check_id != instance_id_at(&check_root)? {
@@ -105,10 +119,19 @@ impl SnapshotManager {
             }
             let (manifest, configs) = load_snapshot(&check_root, &snapshot_id)?;
             let _trash = check_trash.lock()?;
-            let preflight = inspect_sources(&check_root, &manifest, &check_trash)?;
+            let preflight =
+                inspect_sources(&check_root, &manifest, &check_trash, check_db.as_deref())?;
             preflight.require_sources(skip_missing)?;
+            let lease = check_trash.pin_hashes(
+                manifest
+                    .mods
+                    .iter()
+                    .chain(&manifest.packs)
+                    .map(|entry| entry.sha256.clone()),
+            )?;
             Ok(Some((
                 guard,
+                lease,
                 verify_under_lock,
                 manifest,
                 configs,
@@ -117,18 +140,23 @@ impl SnapshotManager {
         })
         .await
         .map_err(join_error)??;
-        let Some((guard, verify_under_lock, manifest, configs, preflight)) = prepared else {
+        let Some((guard, lease, verify_under_lock, manifest, configs, preflight)) = prepared else {
             return Ok(GuardedRollbackOutcome::GuardRejected);
         };
-        let staged =
-            DownloadStage::download_sources(self.downloader.as_ref(), &root, &manifest, &preflight)
-                .await?;
+        let staged = DownloadStage::download_sources(
+            self.downloader.as_ref(),
+            self.db.as_deref(),
+            &root,
+            &manifest,
+            &preflight,
+        )
+        .await?;
         let manager = self.clone();
         tokio::task::spawn_blocking(move || {
-            let _guard = guard;
+            let (_guard, _lease) = (guard, lease);
             let _trash = trash.lock()?;
             require_idle(&root)?;
-            let preflight = inspect_sources(&root, &manifest, &trash)?;
+            let preflight = inspect_sources(&root, &manifest, &trash, manager.db.as_deref())?;
             if !verify_under_lock(&root)? {
                 return Ok(GuardedRollbackOutcome::GuardRejected);
             }
@@ -151,4 +179,34 @@ impl SnapshotManager {
 
 fn join_error(error: tokio::task::JoinError) -> DmcError {
     DmcError::internal(format!("Rollback task failed: {error}"))
+}
+
+/// 用于历史列表的快照摘要。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SnapshotSummary {
+    /// 快照 ID。
+    pub snapshot_id: String,
+    /// 快照时间（Unix 秒）。
+    pub created_at: i64,
+    /// 拍摄时的实例修订号。
+    pub base_rev: u64,
+    /// 触发快照的操作类别。
+    pub op_kind: String,
+    /// Mod 文件数。
+    pub mods_count: usize,
+    /// 归档配置文件数。
+    pub config_files_count: usize,
+}
+
+impl From<SnapshotManifest> for SnapshotSummary {
+    fn from(m: SnapshotManifest) -> Self {
+        Self {
+            snapshot_id: m.snapshot_id,
+            created_at: m.created_at,
+            base_rev: m.base_rev,
+            op_kind: m.op_kind,
+            mods_count: m.mods.len(),
+            config_files_count: m.configs.len(),
+        }
+    }
 }

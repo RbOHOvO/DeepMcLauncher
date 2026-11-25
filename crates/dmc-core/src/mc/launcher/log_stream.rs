@@ -266,13 +266,16 @@ pub(super) fn spawn_log_and_exit_supervisor(params: LogSupervisorParams) {
         flush_log_batch(&events, &run_id, &mut seq, &mut batch, &mut file).await;
         drop(line_rx);
 
-        // 严格顺序：必须先调 `hook.on_exited` 把 `EXITED` 落盘，再从内存 `active_map` 移除，
-        // 消除「内存已移除但数据库仍标 `RUNNING`」导致并发写锁误判的竞态窗口。
-        if let Err(err) = hook.on_exited(&run_id, exit_code).await {
+        // 严格顺序：必须先调 `hook.on_exited_with_stop` 把 `EXITED`、退出码与受控停机标记落盘，
+        // 再从内存 `active_map` 移除，消除并发写锁竞态并让副本试跑验证在停机返回前完成。
+        if let Err(err) = hook
+            .on_exited_with_stop(&run_id, exit_code, stop_requested)
+            .await
+        {
             tracing::warn!(
                 run_id = %run_id,
                 error = %err,
-                "RunLifecycleHook::on_exited failed while finalizing exited process"
+                "RunLifecycleHook::on_exited_with_stop failed while finalizing exited process"
             );
         }
         {

@@ -24,7 +24,7 @@ use ulid::Ulid;
 use crate::error::{DmcError, DmcResult};
 use crate::storage::{
     clear_pending_op, compute_toml_fingerprint, sha256_file_sync, validate_id, write_pending_op,
-    AppDb, PendingOpItem, PendingOpJournal, SnapshotManager, SnapshotManifest, TrashStore,
+    AppDb, PendingOpItem, PendingOpJournal, SnapshotManager, TrashStore,
 };
 use crate::types::InstanceConfig;
 
@@ -79,14 +79,14 @@ impl Mutation<'_> {
     }
 
     pub(crate) fn commit(&self, kind: &str, changes: Vec<Change>) -> DmcResult<ModMutationResult> {
-        self.commit_with_snapshot(kind, changes, None)
+        self.commit_with_hints(kind, changes, BTreeMap::new())
     }
 
-    pub(crate) fn commit_with_snapshot(
+    pub(crate) fn commit_with_hints(
         &self,
         kind: &str,
         mut changes: Vec<Change>,
-        prepared: Option<SnapshotManifest>,
+        mut hints: BTreeMap<String, Option<String>>,
     ) -> DmcResult<ModMutationResult> {
         self.check()?;
         let root = self.root.canonicalize()?;
@@ -136,30 +136,14 @@ impl Mutation<'_> {
             .ok_or_else(|| DmcError::invalid_params("Instance revision overflow"))?;
         let mut table: toml::Table = toml::from_str(&text).map_err(|_| invalid())?;
         table.insert("mutation_rev".into(), toml::Value::Integer(next));
-        let hints = changes
-            .iter()
-            .filter_map(|c| c.remote.clone().map(|url| (c.rel.clone(), url)))
-            .collect::<BTreeMap<_, _>>();
-        let snapshot = match prepared {
-            Some(snapshot) => {
-                for change in &changes {
-                    let sha = snapshot
-                        .mods
-                        .iter()
-                        .find(|item| item.rel_path == change.rel)
-                        .map(|item| &item.sha256);
-                    if sha != change.old.as_ref() {
-                        return Err(DmcError::instance_busy(
-                            "Mod file changed after batch snapshot",
-                        ));
-                    }
-                }
-                snapshot
-            }
-            None => self
-                .snapshots
-                .create_snapshot(self.root, prior, kind, &hints)?,
-        };
+        hints.extend(
+            changes
+                .iter()
+                .filter_map(|c| c.remote.clone().map(|url| (c.rel.clone(), url))),
+        );
+        let snapshot = self
+            .snapshots
+            .create_snapshot(self.root, prior, kind, &hints)?;
         let config_sha = compute_toml_fingerprint(text.as_bytes());
         if !snapshot
             .configs
@@ -188,27 +172,35 @@ impl Mutation<'_> {
         };
         let mut backups = Vec::new();
         for change in &changes {
-            let old_backup_ref = if change.rel == INSTANCE {
-                Some("configs.tar.zst::instance.toml".into())
-            } else if let Some(sha) = &change.old {
-                let backup = stage.0.join("backup");
-                copy_synced(&checked_path(self.root, &change.rel)?, &backup)?;
-                if sha256_file_sync(&backup)? != *sha {
-                    return Err(DmcError::instance_busy(
-                        "File changed while preparing recovery",
-                    ));
+            let archived_in_configs = |rel: &str, sha: &str| {
+                snapshot
+                    .configs
+                    .iter()
+                    .any(|entry| entry.rel_path == rel && entry.sha256 == sha)
+            };
+            let old_backup_ref = match &change.old {
+                Some(sha) if archived_in_configs(&change.rel, sha) => {
+                    Some(format!("configs.tar.zst::{}", change.rel))
                 }
-                let record = self.trash.move_to_trash(
-                    &backup,
-                    self.id,
-                    &change.rel,
-                    change.remote.is_some(),
-                )?;
-                let reference = format!("trash/blobs/{}", record.blob_filename);
-                backups.push((reference.clone(), sha.clone()));
-                Some(reference)
-            } else {
-                None
+                Some(sha) => {
+                    let backup = stage.0.join("backup");
+                    copy_synced(&checked_path(self.root, &change.rel)?, &backup)?;
+                    if sha256_file_sync(&backup)? != *sha {
+                        return Err(DmcError::instance_busy(
+                            "File changed while preparing recovery",
+                        ));
+                    }
+                    let record = self.trash.move_to_trash(
+                        &backup,
+                        self.id,
+                        &change.rel,
+                        change.remote.is_some(),
+                    )?;
+                    let reference = format!("trash/blobs/{}", record.blob_filename);
+                    backups.push((reference.clone(), sha.clone()));
+                    Some(reference)
+                }
+                None => None,
             };
             journal.items.push(PendingOpItem {
                 rel_path: change.rel.clone(),

@@ -10,7 +10,7 @@ use dmc_core::{AppCore, DmcResult};
 use crate::undo::{actual_fingerprint, TurnUndoTracker};
 
 /// 归属一次正式实例改动的撤回记录。
-pub(super) struct Receipt {
+pub(crate) struct Receipt {
     pub(super) instance_id: String,
     snapshot_id: String,
     before_rev: u64,
@@ -69,7 +69,7 @@ impl Receipt {
         Some(receipt)
     }
 
-    pub(super) fn record(self, tracker: &mut TurnUndoTracker) {
+    pub(crate) fn record(self, tracker: &mut TurnUndoTracker) {
         let external_edit = tracker.turn_ref(&self.instance_id).is_some_and(|anchor| {
             self.before.iter().any(|(path, previous)| {
                 anchor
@@ -79,10 +79,20 @@ impl Receipt {
             })
         });
         let outside_snapshot = self.fingerprints.keys().any(|path| {
-            !matches!(path.as_str(), "options.txt" | "instance.toml")
-                && !["mods/", "config/", "defaultconfigs/"]
-                    .iter()
-                    .any(|prefix| path.starts_with(prefix))
+            !matches!(
+                path.as_str(),
+                "options.txt" | "instance.toml" | ".dmc/PROJECT.md"
+            ) && ![
+                "mods/",
+                "config/",
+                "defaultconfigs/",
+                "kubejs/",
+                "datapacks/",
+                "resourcepacks/",
+                "shaderpacks/",
+            ]
+            .iter()
+            .any(|prefix| path.starts_with(prefix))
         });
         tracker.record_ai_mutation(
             &self.snapshot_id,

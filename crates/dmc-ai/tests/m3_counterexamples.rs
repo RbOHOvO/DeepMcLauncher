@@ -513,3 +513,72 @@ async fn scheduler_parallel_reads_and_same_target_write_barrier_preserve_call_in
 async fn counterexample_6_five_exit_redaction_and_artifact_session_isolation() {
     redaction::verify().await;
 }
+
+#[tokio::test]
+async fn clone_launch_l3_approval_exposes_redacted_custom_java_and_jvm_args() {
+    use dmc_core::commands::{L3ApprovalHandler, L3ApprovalRequest, L3Decision};
+    use dmc_core::{GameSpec, InstanceConfig, JavaMode, LoaderKind};
+    use std::sync::Mutex;
+
+    let f = Fixture::new();
+    f.core.redactor().register("secret", "tok_jvm_secret_777");
+    let mut cfg = InstanceConfig::new(
+        INSTANCE,
+        "测试版本",
+        "2026-11-25T00:00:00Z",
+        GameSpec {
+            mc_version: "1.21.1".into(),
+            loader: LoaderKind::Fabric,
+            loader_version: "0.16.10+build.1".into(),
+        },
+    );
+    cfg.runtime.java_mode = JavaMode::Custom;
+    cfg.runtime.java_path = "/opt/custom-jdk-21/bin/java".into();
+    cfg.runtime.extra_jvm_args = vec![
+        "-javaagent:/opt/agent.jar=tok_jvm_secret_777".into(),
+        "-Dcustom.flag=1".into(),
+    ];
+    f.core.create_instance(&cfg).await.unwrap();
+    let clone = f.core.create_instance_clone(INSTANCE).await.unwrap();
+
+    struct CaptureL3(Arc<Mutex<Option<L3ApprovalRequest>>>);
+    #[async_trait]
+    impl L3ApprovalHandler for CaptureL3 {
+        async fn request_approval(&self, req: L3ApprovalRequest) -> DmcResult<L3Decision> {
+            *self.0.lock().unwrap() = Some(req);
+            Ok(L3Decision::Denied)
+        }
+    }
+
+    let captured = Arc::new(Mutex::new(None));
+    let sched =
+        scheduler(&f.core).with_l3_approval_handler(Arc::new(CaptureL3(Arc::clone(&captured))));
+    let mut s = session(&f.core, "l3_check");
+    let mut tracker = TurnUndoTracker::new("turn_l3");
+    let launch_out = batch(
+        &sched,
+        &mut s,
+        "l3_check",
+        "turn_l3",
+        &[call(0, "mc.launch", json!({"clone_id": clone.clone_id}))],
+        &mut tracker,
+        CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(
+        tool(&launch_out.results[0]).1,
+        ToolResultStatus::ApprovalDenied
+    );
+    let l3_req = captured
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("L3 approval invoked");
+    assert!(l3_req
+        .target_summary
+        .contains("/opt/custom-jdk-21/bin/java"));
+    assert!(l3_req
+        .target_summary
+        .contains("-javaagent:/opt/agent.jar=<REDACTED:secret>"));
+    assert!(!l3_req.target_summary.contains("tok_jvm_secret_777"));
+}

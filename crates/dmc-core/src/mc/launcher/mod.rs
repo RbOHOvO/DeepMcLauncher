@@ -48,6 +48,15 @@ pub trait RunLifecycleHook: Send + Sync {
     ) -> DmcResult<()>;
     /// 在进程退出或启动中止时调用：将记录标记为 `EXITED` 并保存退出码（必须在清理内存表之前完成）。
     async fn on_exited(&self, run_id: &str, exit_code: Option<i32>) -> DmcResult<()>;
+    /// 在进程退出或启动中止时调用，并附带是否为受控停机（`stopped_by_user`）标记供副本试跑验真。
+    async fn on_exited_with_stop(
+        &self,
+        run_id: &str,
+        exit_code: Option<i32>,
+        _stopped_by_user: bool,
+    ) -> DmcResult<()> {
+        self.on_exited(run_id, exit_code).await
+    }
 }
 
 /// 空操作生命周期回调，供无数据库挂载的独立单测或轻量调用方使用。
@@ -130,6 +139,8 @@ impl ProcessLauncher {
             proc_start_time_ns: None,
             started_at,
             updated_at: started_at,
+            exit_code: None,
+            stopped_by_user: false,
         };
         hook.on_starting(&starting_record).await?;
         self.events.publish_typed(
@@ -165,7 +176,7 @@ impl ProcessLauncher {
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(err) => {
-                let _ = hook.on_exited(&run_id, None).await;
+                let _ = hook.on_exited_with_stop(&run_id, None, false).await;
                 self.events.publish_typed(
                     TOPIC_MC_PROCESS_STATE,
                     &McProcessStateEvent {
@@ -191,7 +202,7 @@ impl ProcessLauncher {
             send_force_kill(pid);
             let _ = child.start_kill();
             let exit_code = child.wait().await.ok().and_then(|s| s.code());
-            let _ = hook.on_exited(&run_id, exit_code).await;
+            let _ = hook.on_exited_with_stop(&run_id, exit_code, false).await;
             self.events.publish_typed(
                 TOPIC_MC_PROCESS_STATE,
                 &McProcessStateEvent {

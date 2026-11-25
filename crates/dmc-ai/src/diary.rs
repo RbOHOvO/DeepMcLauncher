@@ -337,10 +337,6 @@ pub(crate) fn now() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-pub(crate) fn contains_redaction(text: &str) -> bool {
-    text.contains("<REDACTED:") || text.contains("<USER_HOME>")
-}
-
 fn redact_event(redactor: &Redactor, event: &DiaryEvent) -> DmcResult<Value> {
     let mut tree = serde_json::to_value(event)?;
     // 字段名和枚举标签属于固定协议，递归只清洗载荷及载荷的自定义键。
@@ -368,8 +364,7 @@ fn redact_event(redactor: &Redactor, event: &DiaryEvent) -> DmcResult<Value> {
     } = event
     {
         let masked = tree["reasoning_content"].as_str().unwrap_or_default();
-        tree["redacted"] =
-            Value::Bool(*redacted || masked != reasoning_content || contains_redaction(masked));
+        tree["redacted"] = Value::Bool(*redacted || masked != reasoning_content);
     }
     Ok(tree)
 }

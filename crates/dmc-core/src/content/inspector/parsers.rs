@@ -44,19 +44,16 @@ macro_rules! parser {
     };
 }
 
+fn parse_quilt_meta(zip: &dyn ReadOnlyZipIndex) -> DmcResult<ParsedJarMeta> {
+    parse_quilt(zip).map(|(meta, _)| meta)
+}
+fn parse_neoforge(zip: &dyn ReadOnlyZipIndex) -> DmcResult<ParsedJarMeta> {
+    parse_toml(zip, LoaderKind::NeoForge, NEOFORGE)
+}
+
 parser!(FabricMetaParser, Fabric, parse_fabric, FABRIC);
-parser!(
-    QuiltMetaParser,
-    Quilt,
-    |zip| parse_quilt(zip).map(|(meta, _)| meta),
-    QUILT
-);
-parser!(
-    NeoForgeMetaParser,
-    NeoForge,
-    |zip| parse_toml(zip, LoaderKind::NeoForge, NEOFORGE),
-    NEOFORGE
-);
+parser!(QuiltMetaParser, Quilt, parse_quilt_meta, QUILT);
+parser!(NeoForgeMetaParser, NeoForge, parse_neoforge, NEOFORGE);
 parser!(ForgeMetaParser, Forge, parse_forge, FORGE, LEGACY);
 
 /// 对已索引 JAR 的加载器识别与解析结果。
@@ -77,7 +74,7 @@ pub enum JarParseOutcome {
     CorruptedJar(DmcError),
 }
 
-/// 优先解析实例加载器的描述文件，Quilt 实例同时接受 Fabric 描述文件。
+/// 优先解析实例加载器的描述文件；Quilt 兼容 Fabric，NeoForge 兼容 `META-INF/mods.toml`。
 pub fn parse_jar_for_instance_loader(
     zip: &dyn ReadOnlyZipIndex,
     instance_loader: LoaderKind,
@@ -101,14 +98,11 @@ pub(super) fn parse_with_aliases(
         &NeoForgeMetaParser,
         &ForgeMetaParser,
     ];
-    let priority = |kind| {
-        if kind == loader {
-            0
-        } else if kind == LoaderKind::Fabric && loader == LoaderKind::Quilt {
-            1
-        } else {
-            2
-        }
+    let priority = |kind| match (kind, loader) {
+        (a, b) if a == b => 0,
+        (LoaderKind::Fabric, LoaderKind::Quilt) => 1,
+        (LoaderKind::Forge, LoaderKind::NeoForge) if zip.contains_entry(FORGE) => 1,
+        _ => 2,
     };
     let Some(parser) = parsers
         .into_iter()
@@ -231,14 +225,12 @@ fn parse_toml(
     let entries = descriptor["mods"]
         .as_array()
         .ok_or_else(|| invalid_metadata(path))?;
-    let manifest = if entries
+    let manifest = entries
         .iter()
         .any(|entry| entry["version"].as_str() == Some(MANIFEST_VERSION))
-    {
-        manifest_version(zip)?
-    } else {
-        None
-    };
+        .then(|| manifest_version(zip))
+        .transpose()?
+        .flatten();
     let mut mods = Vec::with_capacity(entries.len());
     for entry in entries {
         let mut module = json_mod(entry, "modId", "displayName")?;
@@ -249,24 +241,32 @@ fn parse_toml(
         }
         .into();
         for edge in array(&descriptor["dependencies"][&module.mod_id]) {
-            if edge["side"].as_str() == Some("SERVER") {
+            if edge["side"]
+                .as_str()
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("server"))
+            {
                 continue;
             }
             let id = edge["modId"]
                 .as_str()
                 .ok_or_else(|| invalid_metadata(path))?;
-            let kind = match edge["type"].as_str() {
-                Some("optional") => "optional",
-                Some("incompatible" | "discouraged") => "conflicts",
-                Some("required") => "depends",
+            let kind = match edge["type"].as_str().map(str::trim) {
+                Some(t) if t.eq_ignore_ascii_case("optional") => "optional",
+                Some(t)
+                    if t.eq_ignore_ascii_case("incompatible")
+                        || t.eq_ignore_ascii_case("discouraged") =>
+                {
+                    "conflicts"
+                }
+                Some(t) if t.eq_ignore_ascii_case("required") => "depends",
                 _ if edge["mandatory"].as_bool() == Some(false) => "optional",
                 _ => "depends",
             };
             let range = edge["versionRange"].as_str().unwrap_or("*");
             module.dependencies.push(dependency(id, kind, range.into()));
-            let order = match edge["ordering"].as_str() {
-                Some("BEFORE") => "ordering:before",
-                Some("AFTER") => "ordering:after",
+            let order = match edge["ordering"].as_str().map(str::trim) {
+                Some(s) if s.eq_ignore_ascii_case("before") => "ordering:before",
+                Some(s) if s.eq_ignore_ascii_case("after") => "ordering:after",
                 _ => continue,
             };
             module

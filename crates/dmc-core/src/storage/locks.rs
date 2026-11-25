@@ -91,15 +91,22 @@ impl InstanceLockManager {
         Ok(guard)
     }
 
-    /// 获取隔离副本专属互斥锁（锁键 `clone:<clone_id>` 与正式实例完全隔离），拦截同一副本并发双开。
+    /// 获取隔离副本进程内协程互斥锁（锁键 `clone:<clone_id>`），不拦截活跃副本试跑进程。
+    ///
+    /// 供纯只读副本查询与 `diff_instance_clone` 使用：仍与副本写/删操作串行，但不再被运行中的试跑 JVM 阻断。
+    pub async fn acquire_clone_mutex(&self, clone_id: &str) -> DmcResult<OwnedMutexGuard<()>> {
+        validate_id(clone_id)?;
+        // `validate_id` 禁止正式 ID 含冒号，`clone:` 前缀天然与所有正式实例锁键零冲突。
+        acquire_lock_key(format!("clone:{}", clone_id.to_ascii_lowercase())).await
+    }
+
+    /// 获取隔离副本专属写锁（锁键 `clone:<clone_id>` 与正式实例完全隔离），拦截同一副本并发双开或运行中改写。
     pub async fn acquire_for_clone(
         &self,
         clone_id: &str,
         db: &AppDb,
     ) -> DmcResult<OwnedMutexGuard<()>> {
-        validate_id(clone_id)?;
-        // `validate_id` 禁止正式 ID 含冒号，`clone:` 前缀天然与所有正式实例锁键零冲突。
-        let guard = acquire_lock_key(format!("clone:{}", clone_id.to_ascii_lowercase())).await?;
+        let guard = self.acquire_clone_mutex(clone_id).await?;
         let active = db.list_active_for_clone(clone_id)?;
         if active.is_empty() {
             return Ok(guard);
@@ -156,25 +163,45 @@ async fn acquire_lock_key(key: String) -> DmcResult<OwnedMutexGuard<()>> {
     Ok(mutex.lock_owned().await)
 }
 
-/// 校验实例或副本 ID 是否为合法跨平台单段目录名（拒绝空串、首尾点号、路径分隔符及 Windows `CON`/`NUL`/`COM1` 等保留设备名）。
-pub fn validate_id(id: &str) -> DmcResult<()> {
+fn is_windows_device_stem(id: &str) -> bool {
     let stem = id.split('.').next().unwrap_or_default();
-    let is_device = matches!(
+    matches!(
         stem.to_ascii_uppercase().as_str(),
         "CON" | "NUL" | "AUX" | "PRN"
     ) || (stem.len() == 4
         && stem.as_bytes()[3].is_ascii_digit()
         && (stem.as_bytes()[..3].eq_ignore_ascii_case(b"COM")
-            || stem.as_bytes()[..3].eq_ignore_ascii_case(b"LPT")));
+            || stem.as_bytes()[..3].eq_ignore_ascii_case(b"LPT")))
+}
+
+/// 校验实例或副本 ID 是否为合法跨平台单段目录名（拒绝空串、首尾点号、路径分隔符及 Windows `CON`/`NUL`/`COM1` 等保留设备名）。
+pub fn validate_id(id: &str) -> DmcResult<()> {
     if id.is_empty()
         || id.starts_with('.')
         || id.ends_with('.')
-        || is_device
+        || is_windows_device_stem(id)
         || !id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
     {
         return Err(DmcError::invalid_params("Invalid instance id"));
+    }
+    Ok(())
+}
+
+/// 校验 Minecraft 或模组加载器版本号段（允许 `[A-Za-z0-9._+-]`，兼容 Quilt/Fabric 含 `+` 构建元数据，
+/// 仍严格拒绝空串、首尾 `.`、`..`、路径分隔符与 Windows 保留设备名）。
+pub fn validate_version_segment(version: &str) -> DmcResult<()> {
+    if version.is_empty()
+        || version.starts_with('.')
+        || version.ends_with('.')
+        || version.contains("..")
+        || is_windows_device_stem(version)
+        || !version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))
+    {
+        return Err(DmcError::invalid_params("Invalid version segment"));
     }
     Ok(())
 }

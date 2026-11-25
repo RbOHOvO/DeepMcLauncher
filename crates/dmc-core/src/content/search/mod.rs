@@ -7,6 +7,7 @@ pub mod zh_index;
 
 use std::collections::BTreeSet;
 
+use futures_util::stream::{self, StreamExt};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
@@ -86,7 +87,10 @@ pub struct ContentSearchOutcome {
     pub offline: bool,
 }
 
-/// 先反查中文词条、再按 slug 查询市场，保留断网时的本地结果。
+const MAX_LOCAL_SLUG_FANOUT: usize = 5;
+const SEARCH_FANOUT_CONCURRENCY: usize = 4;
+
+/// 先反查本地中文/拼音词条、再按有界并发查询市场，保留断网时的本地结果。
 pub async fn search_content_with_zh_index(
     db: &AppDb,
     client: &ModrinthClient,
@@ -95,42 +99,61 @@ pub async fn search_content_with_zh_index(
 ) -> DmcResult<ContentSearchOutcome> {
     check_cancel(&cancel)?;
     let limit = req.limit.min(100);
-    let local_hits = if contains_cjk(&req.query)
-        && req.project_type.as_deref().is_none_or(|kind| kind == "mod")
+    let trimmed = req.query.trim();
+    let local_hits =
+        if !trimmed.is_empty() && req.project_type.as_deref().is_none_or(|kind| kind == "mod") {
+            search_zh_local(db, trimmed, limit)?
+        } else {
+            Vec::new()
+        };
+    let mut queries = Vec::new();
+    let mut seen_queries = BTreeSet::new();
+    for hit in &local_hits {
+        let candidate = hit.modrinth_slug.as_deref().unwrap_or(&hit.en_name);
+        if seen_queries.insert(candidate.to_ascii_lowercase()) {
+            queries.push(candidate.to_owned());
+            if queries.len() >= MAX_LOCAL_SLUG_FANOUT {
+                break;
+            }
+        }
+    }
+    if queries.is_empty()
+        || (!contains_cjk(trimmed)
+            && !trimmed.is_empty()
+            && seen_queries.insert(trimmed.to_ascii_lowercase()))
     {
-        search_zh_local(db, &req.query, limit)?
-    } else {
-        Vec::new()
-    };
-    let queries: Vec<_> = if local_hits.is_empty() {
-        vec![req.query.as_str()]
-    } else {
-        let mut seen = BTreeSet::new();
-        local_hits
-            .iter()
-            .map(|hit| hit.modrinth_slug.as_deref().unwrap_or(&hit.en_name))
-            .filter(|query| seen.insert(*query))
-            .collect()
-    };
+        queries.push(req.query.clone());
+    }
     let mut outcome = ContentSearchOutcome {
         hits: Vec::new(),
         local_hits: Vec::new(),
         offline: false,
     };
-    for query in queries {
-        let lookup = ContentSearchRequest {
-            query: query.into(),
-            limit,
-            ..req.clone()
-        };
-        match client.search_projects(&lookup, cancel.clone()).await {
+    let mut batches: Vec<_> = stream::iter(queries.into_iter().enumerate())
+        .map(|(idx, query)| {
+            let lookup = ContentSearchRequest {
+                query: query.clone(),
+                limit,
+                ..req.clone()
+            };
+            let cancel = cancel.clone();
+            async move {
+                let res = client.search_projects(&lookup, cancel).await;
+                (idx, query, res)
+            }
+        })
+        .buffer_unordered(SEARCH_FANOUT_CONCURRENCY)
+        .collect()
+        .await;
+    batches.sort_by_key(|(idx, _, _)| *idx);
+    for (_, query, res) in batches {
+        match res {
             Ok(mut hits) => {
-                hits.sort_by_key(|hit| !hit.slug.eq_ignore_ascii_case(query));
+                hits.sort_by_key(|hit| !hit.slug.eq_ignore_ascii_case(&query));
                 outcome.hits.extend(hits);
             }
             Err(error) if error.code == ErrorCode::NetworkError => {
                 outcome.offline = true;
-                break;
             }
             Err(error) => return Err(error),
         }

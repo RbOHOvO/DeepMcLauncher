@@ -154,10 +154,10 @@ fn environment(request: &InspectInstanceRequest) -> Vec<ModLocation> {
         source: None,
         is_virtual: true,
     };
-    let mut nodes = vec![
-        node("minecraft", &request.mc_version),
-        node("java", &request.java_major.to_string()),
-    ];
+    let mut nodes = vec![node("minecraft", &request.mc_version)];
+    if request.java_major > 0 {
+        nodes.push(node("java", &request.java_major.to_string()));
+    }
     for &(kind, id) in LOADERS {
         if kind == request.loader
             || (request.loader == LoaderKind::Quilt && kind == LoaderKind::Fabric)
@@ -183,14 +183,13 @@ type Missing<'a> = (BTreeSet<&'a ModLocation>, BTreeSet<(&'a str, bool)>);
 fn validate(nodes: &[Node<'_>], report: &mut InspectionReport) {
     let mut providers = BTreeMap::<&str, Vec<Provider>>::new();
     for location in &report.environment {
-        let provider = Provider {
-            location: location.clone(),
-            index: None,
-        };
         providers
             .entry(&location.mod_id)
             .or_default()
-            .push(provider);
+            .push(Provider {
+                location: location.clone(),
+                index: None,
+            });
     }
     for (index, node) in nodes.iter().enumerate() {
         let id = node.module.mod_id.as_str();
@@ -208,11 +207,10 @@ fn validate(nodes: &[Node<'_>], report: &mut InspectionReport) {
             {
                 location.version.clone_from(version);
             }
-            let provider = Provider {
+            providers.entry(capability).or_default().push(Provider {
                 location,
                 index: Some(index),
-            };
-            providers.entry(capability).or_default().push(provider);
+            });
         }
     }
     for (&id, entries) in &providers {
@@ -239,7 +237,7 @@ fn validate(nodes: &[Node<'_>], report: &mut InspectionReport) {
             let id = edge.target_mod_id.as_str();
             let available = providers.get(id).map_or(&[][..], Vec::as_slice);
             if available.is_empty() {
-                if edge.kind == "depends" {
+                if edge.kind == "depends" && id != "java" {
                     let (by, requirements) = missing.entry(id).or_default();
                     by.insert(&node.location);
                     requirements.insert((&edge.version_range, maven));

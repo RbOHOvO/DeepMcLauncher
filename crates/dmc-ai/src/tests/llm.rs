@@ -154,3 +154,71 @@ async fn event_bus_releases_safe_lines_and_masks_secrets_across_deltas() {
         .iter()
         .any(|e| e["kind"] == "text" && e["delta"].as_str().unwrap().starts_with("余下")));
 }
+
+#[tokio::test]
+async fn llm_client_from_net_client_uses_configured_doh_and_refuses_redirects() {
+    use super::{profile, prompt::make_prompt, user};
+    use crate::llm::LlmClient;
+    use axum::routing::{get, post};
+    use axum::{Json, Router};
+    use dmc_core::net::NetClient;
+    use dmc_core::{NetworkSettings, ProxyKind, ReasoningReplayPolicy, RedactedSecret};
+
+    let doh_app = Router::new().route(
+        "/resolve",
+        get(|| async {
+            Json(json!({
+                "Status": 0,
+                "Answer": [{"name": "llm-test.invalid.", "type": 1, "TTL": 60, "data": "127.0.0.1"}]
+            }))
+        }),
+    );
+    let doh_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let doh_addr = doh_listener.local_addr().unwrap();
+    let doh_srv = tokio::spawn(async move {
+        let _ = axum::serve(doh_listener, doh_app).await;
+    });
+
+    let redirect_app = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async { axum::response::Redirect::temporary("http://127.0.0.1:9/steal") }),
+    );
+    let llm_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let llm_port = llm_listener.local_addr().unwrap().port();
+    let llm_srv = tokio::spawn(async move {
+        let _ = axum::serve(llm_listener, redirect_app).await;
+    });
+
+    let net = NetClient::new(
+        &NetworkSettings {
+            proxy_kind: ProxyKind::Direct,
+            doh_enabled: true,
+            doh_url: Some(format!("http://{doh_addr}/resolve")),
+            ..NetworkSettings::default()
+        },
+        None,
+    )
+    .unwrap();
+    let redactor = Redactor::with_home("");
+    let client = LlmClient::from_net_client(&net, redactor.clone(), EventBus::default()).unwrap();
+    let mut prof = profile(ReasoningReplayPolicy::Omit);
+    prof.base_url = format!("http://llm-test.invalid:{llm_port}/v1");
+    let prompt = make_prompt(&redactor);
+    let history = [user("t1", "hi")];
+    let turn = ChatTurn {
+        session_id: "s1",
+        turn_id: "t1",
+        diary_events: &history,
+        goal_progress: None,
+    };
+    let key = RedactedSecret::new("sk-secret-bearer");
+    let err = client
+        .stream_chat(&prof, Some(&key), &prompt, &turn, &CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::NetworkError);
+    assert!(err.message.contains("307"));
+
+    doh_srv.abort();
+    llm_srv.abort();
+}

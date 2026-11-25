@@ -145,3 +145,36 @@ async fn clone_runs_do_not_block_formal_writes_but_block_same_clone_and_parent_d
     drop(mgr.acquire_for_clone("clone_alpha", &db).await.unwrap());
     drop(mgr.acquire_for_delete("inst_main", &db).await.unwrap());
 }
+
+#[tokio::test]
+async fn clone_mutex_allows_read_during_active_run_and_version_segment_allows_plus() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = AppDb::open(temp.path().join("app.db")).unwrap();
+    db.insert_run_starting("run_clone_live", "inst_main", Some("clone_live"))
+        .unwrap();
+
+    // Read-only clone mutex does not reject active clone runs, but still serializes in-process.
+    let guard = InstanceLockManager
+        .acquire_clone_mutex("clone_live")
+        .await
+        .unwrap();
+    let mut waiter = Box::pin(InstanceLockManager.acquire_clone_mutex("CLONE_LIVE"));
+    assert!(futures_util::poll!(&mut waiter).is_pending());
+    drop(guard);
+    drop(waiter.await.unwrap());
+
+    assert!(validate_version_segment("0.26.0+build.132").is_ok());
+    assert!(validate_version_segment("10.13.4.1614-1.7.10").is_ok());
+    for bad in [
+        "",
+        ".",
+        "..",
+        ".hidden",
+        "1.20.",
+        "1.20/../bad",
+        "CON",
+        "a/b",
+    ] {
+        assert!(validate_version_segment(bad).is_err(), "{bad}");
+    }
+}

@@ -60,7 +60,8 @@ pub enum RunState {
     Exited,
 }
 
-/// SQLite `active_runs` 单行模型：用 `pid` + `proc_start_time_ns` 守护存活脱管游戏进程防误写。
+/// SQLite `active_runs` 单行模型：用 `pid` + `proc_start_time_ns` 守护存活脱管游戏进程防误写，
+/// 并记录退出码与受控停机标记供隔离副本试跑验真。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ActiveRunRecord {
     pub run_id: String,
@@ -75,6 +76,12 @@ pub struct ActiveRunRecord {
     pub proc_start_time_ns: Option<i64>,
     pub started_at: i64,
     pub updated_at: i64,
+    /// 子进程退出码（正常退出通常为 `Some(0)`，被信号终止或未落盘为 `None`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// 是否由用户或 AI 通过 `mc.stop` 主动优雅停机（区分受控关窗与自发崩溃）。
+    #[serde(default)]
+    pub stopped_by_user: bool,
 }
 
 /// 启动正式实例或隔离测试副本的请求入参。

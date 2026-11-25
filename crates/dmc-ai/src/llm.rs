@@ -16,7 +16,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use crate::diary::{contains_redaction, redact_value, DiaryEvent};
+use crate::diary::{redact_value, DiaryEvent};
 use crate::llm_sse::{SseParser, StreamDelta, StreamResponse};
 use crate::prompt::{resolve_reasoning_policy, Prompt};
 
@@ -56,6 +56,7 @@ pub struct ChatRequest {
 }
 
 /// 一次模型流完成后的结果及思考链脱敏元数据。
+#[derive(Debug)]
 pub struct ChatCompletion {
     /// 模型回复与待校验的工具参数。
     pub response: StreamResponse,
@@ -126,6 +127,23 @@ impl LlmClient {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|_| DmcError::network("无法初始化模型客户端"))?;
+        Ok(Self {
+            client,
+            redactor,
+            events,
+        })
+    }
+
+    /// 复用核心 `NetClient` 的代理、DoH 与礼貌 `User-Agent`，同时启用 120s 读超时并禁用重定向防携 Key 跳转。
+    pub fn from_net_client(
+        net: &dmc_core::net::NetClient,
+        redactor: Redactor,
+        events: EventBus,
+    ) -> DmcResult<Self> {
+        let client = net.build_http_client_with(
+            Some(Duration::from_secs(120)),
+            reqwest::redirect::Policy::none(),
+        )?;
         Ok(Self {
             client,
             redactor,
@@ -204,8 +222,7 @@ impl LlmClient {
         let reasoning = self
             .redactor
             .redact_for_exit(RedactionExit::ToolResult, &response.reasoning_content);
-        let reasoning_redacted =
-            reasoning != response.reasoning_content || contains_redaction(&reasoning);
+        let reasoning_redacted = reasoning != response.reasoning_content;
         response.reasoning_content = reasoning;
         response.text = self
             .redactor

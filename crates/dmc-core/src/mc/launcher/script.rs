@@ -38,9 +38,9 @@ pub fn export_launch_script(
     let (args, mut secrets) = classify_args(&spec.args);
     secrets.extend(
         spec.env
-            .values()
-            .filter(|value| value.as_str() != "0")
-            .map(|value| ("environment", value.as_str())),
+            .iter()
+            .filter(|(key, value)| should_register_env_secret(key, value))
+            .map(|(_, value)| ("environment", value.as_str())),
     );
     let local = Redactor::with_home("");
     local.register_batch(&secrets);
@@ -92,6 +92,61 @@ fn redact_path(path: &Path, redact: impl Fn(&str) -> String) -> DmcResult<String
     Ok(redact(path))
 }
 
+fn normalize_key(key: &str) -> String {
+    key.bytes()
+        .filter(u8::is_ascii_alphanumeric)
+        .map(|byte| byte.to_ascii_lowercase() as char)
+        .collect()
+}
+
+fn should_register_env_secret(key: &str, value: &str) -> bool {
+    if value.is_empty() || value == "0" {
+        return false;
+    }
+    let norm = normalize_key(key);
+    const SENSITIVE: &[&str] = &[
+        "secret",
+        "token",
+        "password",
+        "passwd",
+        "apikey",
+        "auth",
+        "cred",
+        "proxy",
+        "cookie",
+        "session",
+        "privatekey",
+    ];
+    if SENSITIVE.iter().any(|p| norm.contains(p)) || norm.ends_with("key") {
+        return true;
+    }
+    const BENIGN: &[&str] = &[
+        "driprime",
+        "lang",
+        "lcall",
+        "display",
+        "waylanddisplay",
+        "term",
+        "shell",
+        "tz",
+        "pwd",
+        "path",
+        "home",
+        "user",
+        "username",
+        "tmpdir",
+        "temp",
+        "tmp",
+        "enablevkbasalt",
+        "sdlaudiodriver",
+        "glxvendorlibraryname",
+    ];
+    const BENIGN_PREFIX: &[&str] = &["lc", "xdg", "mesa", "vk", "gl", "nv"];
+    let benign =
+        BENIGN.contains(&norm.as_str()) || BENIGN_PREFIX.iter().any(|p| norm.starts_with(p));
+    !benign && value.len() >= 8
+}
+
 fn secret_option(arg: &str) -> Option<(&str, Option<&str>, &'static str)> {
     let flag = arg.strip_prefix("--").or_else(|| arg.strip_prefix("-D"))?;
     let split = flag.find(|ch: char| ch == '=' || ch.is_ascii_whitespace());
@@ -99,11 +154,7 @@ fn secret_option(arg: &str) -> Option<(&str, Option<&str>, &'static str)> {
         Some(index) => (&flag[..index], Some(flag[index + 1..].trim_start())),
         None => (flag, None),
     };
-    let normalized: String = key
-        .bytes()
-        .filter(u8::is_ascii_alphanumeric)
-        .map(|byte| byte.to_ascii_lowercase() as char)
-        .collect();
+    let normalized = normalize_key(key);
     let kind = match normalized.as_str() {
         "accesstoken" if arg.starts_with("--") => "mc_token",
         normalized
@@ -123,7 +174,11 @@ fn secret_option(arg: &str) -> Option<(&str, Option<&str>, &'static str)> {
         normalized if normalized.ends_with("apikey") || normalized.ends_with("clientsecret") => {
             "api_key"
         }
-        "token" | "accesstoken" | "refreshtoken" | "authtoken" | "password" | "authorization" => {
+        normalized
+            if ["token", "password", "passwd", "secret", "authorization"]
+                .iter()
+                .any(|suffix| normalized.ends_with(suffix)) =>
+        {
             "secret"
         }
         _ => return None,

@@ -1,6 +1,7 @@
 //! 核实市场版本与文件哈希，再通过核心事务安装模组。
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Arc;
 
 use dmc_core::content::mods::install_verified_mod_file;
@@ -94,20 +95,17 @@ impl ToolBatchScheduler {
                 )
                 .await?;
             let sha = match expected {
-                Some(sha) => sha,
+                Some(sha) => sha.to_ascii_lowercase(),
                 None => sha256_file_sync(&temp)?,
             };
             let rel = format!("mods/{}", file.filename);
             let db = Arc::clone(self.core.db()?);
             let locks = self.core.instance_locks();
-            let guard = match clone {
-                Some(id) => locks.acquire_for_clone(id, &db).await?,
-                None => locks.acquire_for_write(instance, &db).await?,
-            };
-            if cancel.is_cancelled() {
-                return Err(DmcError::cancelled("模组尚未提交"));
-            }
             if let Some(id) = clone {
+                let guard = locks.acquire_for_clone(id, &db).await?;
+                if cancel.is_cancelled() {
+                    return Err(DmcError::cancelled("模组尚未提交"));
+                }
                 if store.load_clone_with_fingerprint(id)?.1 != baseline {
                     return Err(DmcError::instance_busy("副本配置在下载期间已变更"));
                 }
@@ -122,41 +120,84 @@ impl ToolBatchScheduler {
                 }
                 tokio::fs::create_dir_all(root.join("mods")).await?;
                 tokio::fs::rename(&temp, dest).await?;
+                if file.url.starts_with("https://") {
+                    db.set_with_ttl(&format!("mod_source:{sha}"), &file.url, None)?;
+                }
                 drop(guard);
                 return Executed::new(json!({"changed_paths": [rel]}), None);
             }
-            store.require_no_pending_op(instance)?;
-            if store.load_instance_with_fingerprint(instance)?.1 != baseline {
-                return Err(DmcError::instance_busy("正式实例配置在下载期间已变更"));
-            }
-            let root = self.core.instance_dir(instance)?;
-            let (instance_id, filename, remote) =
-                (instance.to_owned(), file.filename.clone(), file.url.clone());
-            let snapshots = self.core.snapshot_manager();
-            let trash = self.core.trash_store()?;
-            let temp = temp.clone();
-            let committed_sha = sha.clone();
-            let result = tokio::task::spawn_blocking(move || {
-                let _guard = guard;
-                install_verified_mod_file(
-                    &root,
-                    &instance_id,
-                    &filename,
-                    &temp,
-                    &committed_sha,
-                    Some(&remote),
-                    &snapshots,
-                    &trash,
-                    &db,
-                )
-            })
+            self.commit_verified_formal_mod(
+                instance,
+                &baseline,
+                &file.filename,
+                &temp,
+                &sha,
+                &file.url,
+                cancel,
+            )
             .await
-            .map_err(|_| DmcError::internal("模组安装任务异常结束"))??;
-            let receipt = Receipt::from_mod(instance, &result, BTreeMap::from([(rel, Some(sha))]));
-            Executed::new(result, receipt)
         }
         .await;
         let _ = tokio::fs::remove_dir_all(staging).await;
         outcome
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn commit_verified_formal_mod(
+        &self,
+        instance: &str,
+        baseline: &str,
+        filename: &str,
+        temp: &Path,
+        sha: &str,
+        remote: &str,
+        cancel: &CancellationToken,
+    ) -> DmcResult<Executed> {
+        let paths = self.core.paths()?;
+        let db = Arc::clone(self.core.db()?);
+        let store = InstanceStore::new(paths.clone(), Arc::clone(&db))?;
+        let guard = self
+            .core
+            .instance_locks()
+            .acquire_for_write(instance, &db)
+            .await?;
+        if cancel.is_cancelled() {
+            return Err(DmcError::cancelled("模组尚未提交"));
+        }
+        store.require_no_pending_op(instance)?;
+        if store.load_instance_with_fingerprint(instance)?.1 != baseline {
+            return Err(DmcError::instance_busy("正式实例配置在下载期间已变更"));
+        }
+        let rel = format!("mods/{filename}");
+        let root = self.core.instance_dir(instance)?;
+        let (instance_id, filename, remote) =
+            (instance.to_owned(), filename.to_owned(), remote.to_owned());
+        let snapshots = self.core.snapshot_manager();
+        let trash = self.core.trash_store()?;
+        let temp = temp.to_owned();
+        let committed_sha = sha.to_ascii_lowercase();
+        let before_rel = rel.clone();
+        let (result, before_fp) = tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            let before_fp = crate::undo::actual_fingerprint(&root, &before_rel)?;
+            let res = install_verified_mod_file(
+                &root,
+                &instance_id,
+                &filename,
+                &temp,
+                &committed_sha,
+                Some(&remote),
+                &snapshots,
+                &trash,
+                &db,
+            )?;
+            Ok::<_, DmcError>((res, before_fp))
+        })
+        .await
+        .map_err(|_| DmcError::internal("模组安装任务异常结束"))??;
+        let before = BTreeMap::from([(rel.clone(), before_fp)]);
+        let expected = BTreeMap::from([(rel, Some(sha.to_ascii_lowercase()))]);
+        let receipt = Receipt::from_mod(instance, &result, expected).map(|r| r.with_before(before));
+        Executed::new(result, receipt)
     }
 }

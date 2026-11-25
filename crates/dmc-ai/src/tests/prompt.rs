@@ -160,12 +160,17 @@ fn reasoning_policies_preserve_cross_turn_current_turn_or_no_reasoning() {
         assert_eq!(reasons(&messages.messages), expected);
         let n = messages.messages.len();
         assert_eq!(
-            messages.messages[n - 4]["tool_calls"][0]["function"]["name"],
+            messages.messages[n - 3]["tool_calls"][0]["function"]["name"],
             "instance__list"
         );
-        assert_eq!(messages.messages[n - 3]["tool_call_id"], "b");
-        assert_eq!(messages.messages[n - 2]["tool_call_id"], "c");
-        assert_eq!(messages.messages[n - 1]["content"], "当前目标进度\n9/10");
+        assert_eq!(messages.messages[n - 2]["tool_call_id"], "b");
+        assert_eq!(messages.messages[n - 1]["tool_call_id"], "c");
+        let last_tool: Value =
+            serde_json::from_str(messages.messages[n - 1]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(last_tool["current_goal_progress"], "当前目标进度\n9/10");
+        assert!(messages.messages[2..]
+            .iter()
+            .all(|msg| msg["role"] != "system"));
     }
 }
 
@@ -360,4 +365,143 @@ fn loop_guard_soft_stops_at_sixty_extends_thirty_and_stops_on_four_equal_failure
         guard.record_tool_turn(Some(equal)),
         Some(LoopStopReason::NoProgressEarlyStop)
     );
+}
+
+#[test]
+fn reused_call_id_echoed_placeholders_no_double_user_and_mixed_batch_early_stop() {
+    use crate::diary::ToolResultStatus;
+    use crate::llm_sse::StreamToolCall;
+    use crate::runtime::{batch_failure, goal_progress};
+
+    let redactor = Redactor::with_home("/Users/alice");
+    redactor.register("secret", "sk-real-secret-999");
+    let prompt = make_prompt(&redactor);
+
+    // R2-01: Local providers reusing "call_0" across multiple steps of the same turn_id.
+    let goal_call = |step_goal: &str, step_prog: &str| {
+        (
+            DiaryEvent::ToolCall {
+                turn_id: "t1".into(),
+                call_id: "call_0".into(),
+                call_index: 0,
+                tool_name: "goal.update".into(),
+                arguments: json!({"goal": step_goal, "progress": step_prog}),
+                created_at: 1,
+            },
+            DiaryEvent::ToolResult {
+                turn_id: "t1".into(),
+                call_id: "call_0".into(),
+                call_index: 0,
+                status: ToolResultStatus::Ok,
+                synthetic: false,
+                content: json!({"goal": step_goal, "progress": step_prog}),
+                artifact_id: None,
+                created_at: 1,
+            },
+        )
+    };
+    let (g1_c, g1_r) = goal_call("修崩溃", "1/2");
+    let (g2_c, g2_r) = goal_call("修崩溃", "2/2");
+    let multi_step = vec![
+        user("t1", "排查崩溃"),
+        reasoning(
+            "t1",
+            "正在查看 <USER_HOME>/logs/latest.log 与 <REDACTED:secret>",
+            false,
+        ),
+        g1_c,
+        g1_r,
+        reasoning("t1", "继续第二步", false),
+        g2_c,
+        g2_r,
+        reply("t1", "已完成"),
+    ];
+    assert!(is_closed_tool_boundary(&multi_step));
+    assert_eq!(
+        goal_progress(&multi_step).as_deref(),
+        Some(r#"{"goal":"修崩溃","progress":"2/2"}"#)
+    );
+
+    // R2-02 (Part 1): Echoed <USER_HOME> / <REDACTED:...> without real secret MUST NOT reset context.
+    let built = build_chat_request(
+        &profile(ReasoningReplayPolicy::Auto),
+        &prompt,
+        &ChatTurn {
+            session_id: "s",
+            turn_id: "t1",
+            diary_events: &multi_step,
+            goal_progress: Some("2/2"),
+        },
+        &redactor,
+    )
+    .unwrap();
+    assert!(!built.reasoning_context_reset);
+    let msgs = built.body["messages"].as_array().unwrap();
+    assert_eq!(reasons(msgs).len(), 2);
+    assert!(msgs[2..].iter().all(|m| m["role"] != "system"));
+
+    // R2-02 (Part 2): Redacted terminal reply followed by new UserInput MUST NOT emit consecutive user roles.
+    let reset_then_user = [
+        user("t1", "第一轮问题"),
+        reasoning("t1", "泄露 sk-real-secret-999", false),
+        reply("t1", "第一轮回答"),
+        user("t2", "第二轮跟进"),
+    ];
+    let after_reset = prompt
+        .messages(
+            &reset_then_user,
+            ResolvedReasoningPolicy::PreserveAcrossTurnsWithTools,
+            Some("进行中"),
+            &redactor,
+        )
+        .unwrap();
+    assert!(after_reset.reasoning_context_reset);
+    assert!(after_reset
+        .messages
+        .windows(2)
+        .all(|pair| !(pair[0]["role"] == "user" && pair[1]["role"] == "user")));
+    assert_eq!(after_reset.messages.last().unwrap()["role"], "user");
+    assert!(after_reset.messages.last().unwrap()["content"]
+        .as_str()
+        .unwrap()
+        .contains("第二轮跟进\n\n当前目标进度\n进行中"));
+
+    // B2-01: Mixed batch [goal.update(Ok), mod.install(Error)] still triggers 4-turn early stop.
+    let mixed_calls = [
+        StreamToolCall {
+            index: 0,
+            id: "c0".into(),
+            name: "goal__update".into(),
+            arguments: json!({"goal": "装模组", "progress": "重试"}),
+        },
+        StreamToolCall {
+            index: 1,
+            id: "c1".into(),
+            name: "mod__install".into(),
+            arguments: json!({"instance_id": "inst-a", "provider": "modrinth", "project_id": "sodium", "version_id": "bad"}),
+        },
+    ];
+    let mixed_results = [
+        result("t", "c0", 0),
+        DiaryEvent::ToolResult {
+            turn_id: "t".into(),
+            call_id: "c1".into(),
+            call_index: 1,
+            status: ToolResultStatus::Error,
+            synthetic: false,
+            content: json!({"artifact_id": "art_1", "error": {"code": "NOT_FOUND"}}),
+            artifact_id: Some("art_1".into()),
+            created_at: 1,
+        },
+    ];
+    let mut guard = LoopGuard::default();
+    for step in 1..=4 {
+        let f = batch_failure(&mixed_calls, &mixed_results).unwrap();
+        assert!(f.is_some());
+        let stop = guard.record_tool_turn(f);
+        assert_eq!(
+            stop,
+            (step == 4).then_some(LoopStopReason::NoProgressEarlyStop)
+        );
+    }
 }

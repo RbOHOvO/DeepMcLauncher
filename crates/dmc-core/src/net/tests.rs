@@ -453,3 +453,73 @@ async fn doh_empty_a_records_errors_without_fallback_and_bypass_host_skips_doh()
 
     doh_srv.abort();
 }
+
+#[tokio::test]
+async fn derived_http_client_inherits_doh_proxy_and_blocks_redirects() {
+    let doh_hits = Arc::new(AtomicUsize::new(0));
+    let doh_hits_srv = Arc::clone(&doh_hits);
+    let doh_app = Router::new().route(
+        "/resolve",
+        get(move || {
+            let hits = Arc::clone(&doh_hits_srv);
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                Json(serde_json::json!({
+                    "Status": 0,
+                    "Answer": [{ "name": "llm-doh.invalid.", "type": 1, "TTL": 120, "data": "127.0.0.1" }]
+                }))
+            }
+        }),
+    );
+    let doh_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let doh_addr = doh_listener.local_addr().unwrap();
+    let doh_srv = tokio::spawn(async move {
+        let _ = axum::serve(doh_listener, doh_app).await;
+    });
+
+    let target_app = Router::new()
+        .route("/v1/chat/completions", get(|| async { "ok-via-doh" }))
+        .route(
+            "/redirect",
+            get(|| async { axum::response::Redirect::temporary("http://127.0.0.1:9/leak") }),
+        );
+    let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_port = target_listener.local_addr().unwrap().port();
+    let target_srv = tokio::spawn(async move {
+        let _ = axum::serve(target_listener, target_app).await;
+    });
+
+    let settings = NetworkSettings {
+        proxy_kind: ProxyKind::Direct,
+        doh_enabled: true,
+        doh_url: Some(format!("http://{doh_addr}/resolve")),
+        ..NetworkSettings::default()
+    };
+    let net = NetClient::new(&settings, None).unwrap();
+    let derived = net
+        .build_http_client_with(
+            Some(Duration::from_secs(30)),
+            reqwest::redirect::Policy::none(),
+        )
+        .unwrap();
+
+    let resp = derived
+        .get(format!(
+            "http://llm-doh.invalid:{target_port}/v1/chat/completions"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.text().await.unwrap(), "ok-via-doh");
+    assert_eq!(doh_hits.load(Ordering::SeqCst), 1);
+
+    let redirect_resp = derived
+        .get(format!("http://llm-doh.invalid:{target_port}/redirect"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(redirect_resp.status().as_u16(), 307);
+
+    doh_srv.abort();
+    target_srv.abort();
+}

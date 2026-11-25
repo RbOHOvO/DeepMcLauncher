@@ -8,6 +8,7 @@ use super::{default_http_client, fetch_text_cancellable, StandardProfileJson};
 use crate::error::{DmcError, DmcResult};
 use crate::mc::manifest::maven_coord_to_rel_path;
 use crate::net::NetClient;
+use crate::storage::locks::validate_version_segment;
 use crate::traits::ModLoader;
 use crate::types::{
     LoaderInstallRequest, LoaderKind, LoaderLibrary, LoaderProfilePatch, LoaderVersion,
@@ -107,18 +108,8 @@ fn metadata_error(mut err: DmcError) -> DmcError {
 }
 
 fn validate_version(version: &str) -> DmcResult<()> {
-    if version.is_empty()
-        || version == "."
-        || version.contains("..")
-        || !version
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"._+-".contains(&byte))
-    {
-        return Err(DmcError::invalid_params(
-            "Invalid Quilt or Minecraft version",
-        ));
-    }
-    Ok(())
+    validate_version_segment(version)
+        .map_err(|_| DmcError::invalid_params("Invalid Quilt or Minecraft version"))
 }
 
 pub(super) fn parse_versions(mc_version: &str, body: &str) -> DmcResult<Vec<LoaderVersion>> {

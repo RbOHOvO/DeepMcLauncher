@@ -493,3 +493,90 @@ async fn crash_facade_maps_stack_frames_and_exports_redacted_bundle() {
         }
     }
 }
+
+#[tokio::test]
+async fn kubejs_and_project_md_commits_keep_trash_clean_and_mod_source_survives_eviction() {
+    let (temp, core, root) = fixture().await;
+    core.workspace_write(ID, "kubejs/server_scripts/main.js", "v1")
+        .await
+        .unwrap();
+    core.workspace_write(ID, ".dmc/PROJECT.md", "# Blueprint v1")
+        .await
+        .unwrap();
+    let baseline = core.create_instance_snapshot(ID).await.unwrap();
+    core.workspace_edit(ID, "kubejs/server_scripts/main.js", "v1", "v2")
+        .await
+        .unwrap();
+    core.workspace_delete(ID, ".dmc/PROJECT.md").await.unwrap();
+    // Archived config/kubejs/PROJECT.md mutations must use configs.tar.zst, never polluting trash_entries.
+    assert!(core.db().unwrap().list_trash_entries().unwrap().is_empty());
+
+    core.rollback_instance_snapshot(ID, &baseline.snapshot_id, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(root.join("kubejs/server_scripts/main.js")).unwrap(),
+        "v1"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join(".dmc/PROJECT.md")).unwrap(),
+        "# Blueprint v1"
+    );
+
+    // Install a verified Modrinth mod, then take a manual snapshot with empty remote_hints.
+    let jar = temp.path().join("sodium.jar");
+    fs::write(&jar, b"sodium-binary").unwrap();
+    let sha = compute_toml_fingerprint(b"sodium-binary");
+    let remote_url = "https://cdn.modrinth.com/data/AANobbMI/versions/1/sodium.jar";
+    {
+        let db = core.db().unwrap();
+        let snapshots = core.snapshot_manager();
+        let trash = core.trash_store().unwrap();
+        let _guard = core
+            .instance_locks()
+            .acquire_for_write(ID, db)
+            .await
+            .unwrap();
+        install_verified_mod_file(
+            &root,
+            ID,
+            "sodium.jar",
+            &jar,
+            &sha,
+            Some(remote_url),
+            &snapshots,
+            &trash,
+            db,
+        )
+        .unwrap();
+    }
+    let manual = core.create_instance_snapshot(ID).await.unwrap();
+    assert_eq!(manual.mods.len(), 1);
+    assert!(manual.mods[0].has_remote_source);
+    assert_eq!(manual.mods[0].remote_url.as_deref(), Some(remote_url));
+
+    core.remove_instance_mod(ID, "sodium.jar", true)
+        .await
+        .unwrap();
+    core.trash_store().unwrap().evict(0, 0, i64::MAX).unwrap();
+    let preflight = core
+        .preflight_instance_rollback(ID, &manual.snapshot_id)
+        .await
+        .unwrap();
+    assert!(preflight.missing_local_files.is_empty());
+    assert_eq!(preflight.downloadable_from_remote, ["mods/sodium.jar"]);
+
+    // Cancelled batch apply before commit must never leave an orphan snapshot behind.
+    let before_count = core.list_instance_snapshots(ID).await.unwrap().len();
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    let err = core
+        .apply_instance_mod_updates(ID, BatchUpdatePlan::default(), cancelled)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::Cancelled);
+    assert_eq!(
+        core.list_instance_snapshots(ID).await.unwrap().len(),
+        before_count
+    );
+}

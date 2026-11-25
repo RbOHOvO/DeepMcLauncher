@@ -5,6 +5,7 @@ use std::fs;
 use std::io;
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use ulid::Ulid;
 
@@ -18,29 +19,29 @@ use super::snapshots_io::{
     require_idle, snapshot_dir, validate_configs, ARCHIVE, MAX_CONFIG_BYTES,
 };
 pub use super::trash::RollbackPreflight;
-use super::trash::{public_download_url, DownloadStage};
+use super::trash::{lookup_mod_source, public_download_url, DownloadStage};
 
 #[path = "snapshots_guard.rs"]
 mod snapshots_guard;
 use super::workspace::{
-    current_sha, instance_id_at, mod_path, open_target, safe_path, scan_files, target,
+    current_sha, instance_id_at, mod_path, open_target, pack_path, safe_path, scan_files, target,
 };
-use super::{InstanceLockManager, TrashStore};
+use super::{AppDb, InstanceLockManager, TrashStore};
 use crate::error::{DmcError, DmcResult, ErrorCode};
 use crate::net::MultiSourceDownloader;
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
-pub use snapshots_guard::GuardedRollbackOutcome;
+pub use snapshots_guard::{GuardedRollbackOutcome, SnapshotSummary};
 
 const INSTANCE: &str = "instance.toml";
-const CONFIG_DIRS: &[&str] = &["config", "defaultconfigs"];
-const CONFIG_FILES: &[&str] = &[INSTANCE, "options.txt"];
+const CONFIG_DIRS: &[&str] = &["config", "defaultconfigs", "kubejs"];
+const CONFIG_FILES: &[&str] = &[INSTANCE, "options.txt", ".dmc/PROJECT.md"];
+const PACK_DIRS: &[&str] = &["datapacks", "resourcepacks", "shaderpacks"];
 type Configs = BTreeMap<String, Vec<u8>>;
 
 /// 管理实例的轻量快照和可恢复回滚。
 #[derive(Clone, Debug, Default)]
 pub struct SnapshotManager {
     downloader: Option<MultiSourceDownloader>,
+    db: Option<Arc<AppDb>>,
 }
 
 impl SnapshotManager {
@@ -53,7 +54,22 @@ impl SnapshotManager {
     pub fn with_downloader(downloader: MultiSourceDownloader) -> Self {
         Self {
             downloader: Some(downloader),
+            db: None,
         }
+    }
+
+    /// 同时绑定下载器与状态数据库，支持自动查询 `mod_source:<sha256>` 远端溯源。
+    pub fn with_downloader_and_db(downloader: MultiSourceDownloader, db: Arc<AppDb>) -> Self {
+        Self {
+            downloader: Some(downloader),
+            db: Some(db),
+        }
+    }
+
+    /// 为离线快照管理器附加状态数据库句柄，启用 `mod_source:<sha256>` 溯源回退。
+    pub fn with_db(mut self, db: Arc<AppDb>) -> Self {
+        self.db = Some(db);
+        self
     }
 
     /// 拍摄轻快照。与其他正式实例写操作组合时，调用方持有实例写锁。
@@ -64,27 +80,9 @@ impl SnapshotManager {
         op_kind: &str,
         remote_hints: &BTreeMap<String, Option<String>>,
     ) -> DmcResult<SnapshotManifest> {
-        let mut mods = Vec::new();
-        for rel in scan_files(root, &["mods"], &[])?
-            .into_iter()
-            .filter(|rel| mod_path(rel))
-        {
-            let (file, _) = open_target(root, &rel)?
-                .ok_or_else(|| DmcError::not_found("Mod changed during snapshot"))?;
-            let (sha256, size_bytes) = digest_stream(file, io::sink())?;
-            let remote_url = remote_hints
-                .get(&rel)
-                .and_then(|hint| hint.as_deref())
-                .filter(|url| public_download_url(url))
-                .map(str::to_owned);
-            mods.push(SnapshotModEntry {
-                has_remote_source: remote_hints.contains_key(&rel),
-                rel_path: rel,
-                sha256,
-                size_bytes,
-                remote_url,
-            });
-        }
+        let db = self.db.as_deref();
+        let mods = scan_blob_entries(root, &["mods"], mod_path, remote_hints, db)?;
+        let packs = scan_blob_entries(root, PACK_DIRS, pack_path, remote_hints, db)?;
         let paths = scan_files(root, CONFIG_DIRS, CONFIG_FILES)?;
         if !paths.iter().any(|p| p == INSTANCE) {
             return Err(DmcError::not_found("Snapshot requires instance.toml"));
@@ -97,6 +95,7 @@ impl SnapshotManager {
             op_kind: op_kind.to_owned(),
             mods,
             configs: Vec::new(),
+            packs,
         };
         publish_snapshot(root, &mut manifest, &paths)?;
         Ok(manifest)
@@ -132,7 +131,7 @@ impl SnapshotManager {
         trash: &TrashStore,
     ) -> DmcResult<RollbackPreflight> {
         let (manifest, _) = load_snapshot(root, snapshot_id)?;
-        inspect_sources(root, &manifest, trash)
+        inspect_sources(root, &manifest, trash, self.db.as_deref())
     }
 
     /// 在实例写锁内完整回滚，并推进当前修订号。
@@ -182,7 +181,7 @@ impl SnapshotManager {
         trash: &TrashStore,
         staged: Option<&DownloadStage>,
     ) -> DmcResult<()> {
-        for entry in &desired.mods {
+        for entry in desired.mods.iter().chain(&desired.packs) {
             if plan.downloadable_from_remote.contains(&entry.rel_path) {
                 DownloadStage::open_required(staged, &entry.sha256)?;
             }
@@ -215,6 +214,7 @@ impl SnapshotManager {
         let old_mods: BTreeMap<_, _> = before
             .mods
             .iter()
+            .chain(&before.packs)
             .map(|e| (e.rel_path.as_str(), e))
             .collect();
         let mut old: BTreeMap<_, _> = before
@@ -222,7 +222,13 @@ impl SnapshotManager {
             .iter()
             .map(|e| (e.rel_path.as_str(), &e.sha256))
             .collect();
-        old.extend(before.mods.iter().map(|e| (e.rel_path.as_str(), &e.sha256)));
+        old.extend(
+            before
+                .mods
+                .iter()
+                .chain(&before.packs)
+                .map(|e| (e.rel_path.as_str(), &e.sha256)),
+        );
         let mut new: BTreeMap<_, _> = configs
             .iter()
             .map(|(path, data)| (path.as_str(), fingerprint(data)))
@@ -231,6 +237,7 @@ impl SnapshotManager {
             desired
                 .mods
                 .iter()
+                .chain(&desired.packs)
                 .map(|e| (e.rel_path.as_str(), e.sha256.clone())),
         );
         let paths: BTreeSet<_> = old.keys().chain(new.keys()).copied().collect();
@@ -294,10 +301,43 @@ impl SnapshotManager {
     }
 }
 
+fn scan_blob_entries(
+    root: &Path,
+    dirs: &[&str],
+    valid: fn(&str) -> bool,
+    remote_hints: &BTreeMap<String, Option<String>>,
+    db: Option<&AppDb>,
+) -> DmcResult<Vec<SnapshotModEntry>> {
+    let mut entries = Vec::new();
+    for rel in scan_files(root, dirs, &[])?
+        .into_iter()
+        .filter(|r| valid(r))
+    {
+        let (file, _) = open_target(root, &rel)?
+            .ok_or_else(|| DmcError::not_found("Instance file changed during snapshot"))?;
+        let (sha256, size_bytes) = digest_stream(file, io::sink())?;
+        let hinted = remote_hints.get(&rel);
+        let remote_url = hinted
+            .and_then(|hint| hint.as_deref())
+            .filter(|url| public_download_url(url))
+            .map(str::to_owned)
+            .or(lookup_mod_source(db, &sha256)?);
+        entries.push(SnapshotModEntry {
+            has_remote_source: hinted.is_some() || remote_url.is_some(),
+            rel_path: rel,
+            sha256,
+            size_bytes,
+            remote_url,
+        });
+    }
+    Ok(entries)
+}
+
 fn inspect_sources(
     root: &Path,
     m: &SnapshotManifest,
     trash: &TrashStore,
+    db: Option<&AppDb>,
 ) -> DmcResult<RollbackPreflight> {
     let mut plan = RollbackPreflight {
         snapshot_id: m.snapshot_id.clone(),
@@ -307,13 +347,15 @@ fn inspect_sources(
     for entry in &m.configs {
         safe_path(root, &entry.rel_path)?;
     }
-    for entry in &m.mods {
+    for entry in m.mods.iter().chain(&m.packs) {
         if current_sha(root, &entry.rel_path)?.as_deref() == Some(&entry.sha256) {
             continue;
         }
+        let has_remote = entry.remote_url.as_deref().is_some_and(public_download_url)
+            || lookup_mod_source(db, &entry.sha256)?.is_some();
         let paths = if trash.verified_blob(&entry.sha256)?.is_some() {
             &mut plan.restorable_from_trash
-        } else if entry.remote_url.as_deref().is_some_and(public_download_url) {
+        } else if has_remote {
             &mut plan.downloadable_from_remote
         } else {
             &mut plan.missing_local_files
@@ -328,45 +370,20 @@ fn load_snapshot(root: &Path, id: &str) -> DmcResult<(SnapshotManifest, Configs)
     let m = read_manifest(&dir, id)?;
     let configs = read_configs(&dir)?;
     validate_configs(&m, &configs)?;
-    let mut seen = BTreeSet::new();
-    for entry in &m.mods {
-        if !mod_path(&entry.rel_path)
-            || !seen.insert(&entry.rel_path)
-            || entry.sha256.len() != 64
-            || !entry.sha256.bytes().all(|b| b.is_ascii_hexdigit())
-        {
-            return Err(DmcError::invalid_params("Invalid snapshot Mod entry"));
+    for (items, valid_path) in [
+        (&m.mods, mod_path as fn(&str) -> bool),
+        (&m.packs, pack_path as fn(&str) -> bool),
+    ] {
+        let mut seen = BTreeSet::new();
+        for entry in items {
+            if !valid_path(&entry.rel_path)
+                || !seen.insert(&entry.rel_path)
+                || entry.sha256.len() != 64
+                || !entry.sha256.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return Err(DmcError::invalid_params("Invalid snapshot Mod entry"));
+            }
         }
     }
     Ok((m, configs))
-}
-
-/// 用于历史列表的快照摘要。
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct SnapshotSummary {
-    /// 快照 ID。
-    pub snapshot_id: String,
-    /// 快照时间（Unix 秒）。
-    pub created_at: i64,
-    /// 拍摄时的实例修订号。
-    pub base_rev: u64,
-    /// 触发快照的操作类别。
-    pub op_kind: String,
-    /// Mod 文件数。
-    pub mods_count: usize,
-    /// 归档配置文件数。
-    pub config_files_count: usize,
-}
-
-impl From<SnapshotManifest> for SnapshotSummary {
-    fn from(m: SnapshotManifest) -> Self {
-        Self {
-            snapshot_id: m.snapshot_id,
-            created_at: m.created_at,
-            base_rev: m.base_rev,
-            op_kind: m.op_kind,
-            mods_count: m.mods.len(),
-            config_files_count: m.configs.len(),
-        }
-    }
 }

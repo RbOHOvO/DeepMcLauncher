@@ -14,8 +14,8 @@ use crate::error::{DmcError, DmcResult, ErrorCode};
 use crate::events::TOPIC_MC_PROCESS_STATE;
 use crate::java::{detect_rosetta_status, ensure_rosetta_ready, HostPlatform};
 use crate::mc::{
-    build_launch_command, LaunchBuildInput, LaunchCommandSpec, LogRedactorFn, RunLifecycleHook,
-    SharedPool, VersionJson,
+    build_launch_command, clones, LaunchBuildInput, LaunchCommandSpec, LogRedactorFn,
+    RunLifecycleHook, SharedPool, VersionJson,
 };
 use crate::security::RedactionExit;
 use crate::storage::validate_id;
@@ -23,6 +23,7 @@ use crate::types::{
     InstanceConfig, JavaMode, LaunchHandle, LaunchRequest, LoaderProfilePatch, RunState,
 };
 
+use super::adapters::DbRunLifecycleHook;
 use super::java_tools::verify_javaagent_jar_present;
 use super::{AppCore, PersistentState};
 
@@ -62,6 +63,60 @@ impl AppCore {
     fn log_redactor_fn(&self) -> LogRedactorFn {
         let redactor = Arc::clone(&self.redactor);
         Arc::new(move |line: &str| redactor.redact_for_exit(RedactionExit::GameLog, line))
+    }
+
+    /// 在已持锁状态下孵化受控进程：若为托管 M3 隔离副本，则锁内预采启动时刻指纹、挂载带自动验真的钩子，
+    /// 并在释放副本锁前登记 `pending_trial_run_id`，杜绝试跑退出后事后改包绕过验证。
+    async fn spawn_tracked_process(
+        &self,
+        p: &PersistentState,
+        instance_id: &str,
+        clone_id: Option<&str>,
+        spec: &LaunchCommandSpec,
+        extra_secrets: Vec<String>,
+    ) -> DmcResult<LaunchHandle> {
+        let launch_fps = if let Some(cid) = clone_id {
+            let (data_root, cid_owned) = (p.paths.data_root.clone(), cid.to_owned());
+            tokio::task::spawn_blocking(move || {
+                clones::snapshot_clone_fingerprints(&data_root, &cid_owned)
+            })
+            .await
+            .map_err(|err| DmcError::internal(format!("Clone fingerprint task failed: {err}")))??
+        } else {
+            None
+        };
+        let hook: Arc<dyn RunLifecycleHook> = if clone_id.is_some() {
+            Arc::new(DbRunLifecycleHook::with_data_root(
+                Arc::clone(&p.db),
+                p.paths.data_root.clone(),
+            ))
+        } else {
+            Arc::clone(&p.run_hook) as Arc<dyn RunLifecycleHook>
+        };
+        let handle = self
+            .process_manager
+            .spawn_process(
+                instance_id,
+                clone_id,
+                spec,
+                extra_secrets,
+                self.log_redactor_fn(),
+                hook,
+            )
+            .await?;
+        if let (Some(cid), Some(fps)) = (clone_id, launch_fps) {
+            let (data_root, cid_owned, run_id) = (
+                p.paths.data_root.clone(),
+                cid.to_owned(),
+                handle.run_id.clone(),
+            );
+            tokio::task::spawn_blocking(move || {
+                clones::record_pending_trial(&data_root, &cid_owned, &run_id, fps)
+            })
+            .await
+            .map_err(|err| DmcError::internal(format!("Record pending trial failed: {err}")))??;
+        }
+        Ok(handle)
     }
 
     /// 在单实例/单副本锁保护下为指定实例或已登记副本拉起自定义命令：
@@ -107,16 +162,7 @@ impl AppCore {
         }
         effective_spec.working_dir = trusted_game_dir;
 
-        let hook: Arc<dyn RunLifecycleHook> = Arc::clone(&p.run_hook) as Arc<dyn RunLifecycleHook>;
-        self.process_manager
-            .spawn_process(
-                instance_id,
-                clone_id,
-                &effective_spec,
-                extra_secrets,
-                self.log_redactor_fn(),
-                hook,
-            )
+        self.spawn_tracked_process(p, instance_id, clone_id, &effective_spec, extra_secrets)
             .await
     }
 
@@ -130,6 +176,20 @@ impl AppCore {
         loader_patch: Option<&LoaderProfilePatch>,
         cancel: CancellationToken,
     ) -> DmcResult<LaunchHandle> {
+        self.launch_instance_with_expected_fingerprint(request, version, loader_patch, None, cancel)
+            .await
+    }
+
+    /// 带可选期望配置指纹（`expected_toml_sha256`）的启动流水线：
+    /// 在单实例/副本锁内复核调用方审批时锁定的配置指纹，彻底取代跨实例全局互斥锁。
+    pub async fn launch_instance_with_expected_fingerprint(
+        &self,
+        request: &LaunchRequest,
+        version: &VersionJson,
+        loader_patch: Option<&LoaderProfilePatch>,
+        expected_toml_sha256: Option<&str>,
+        cancel: CancellationToken,
+    ) -> DmcResult<LaunchHandle> {
         if cancel.is_cancelled() {
             return Err(DmcError::cancelled("Launch cancelled before preparation"));
         }
@@ -138,6 +198,12 @@ impl AppCore {
         let clone_id = request.clone_id.as_deref();
         let (target_instance, baseline_fp, trusted_game_dir) =
             resolve_trusted_target(p, &request.instance_id, clone_id)?;
+        if expected_toml_sha256.is_some_and(|exp| exp != baseline_fp) {
+            return Err(DmcError::new(
+                ErrorCode::CloneBaseConflict,
+                "Instance configuration changed during launch preparation; please retry launch",
+            ));
+        }
 
         let auth = self
             .prepare_launch_auth_for_instance(
@@ -246,16 +312,7 @@ impl AppCore {
             ));
         }
 
-        let hook: Arc<dyn RunLifecycleHook> = Arc::clone(&p.run_hook) as Arc<dyn RunLifecycleHook>;
-        self.process_manager
-            .spawn_process(
-                &request.instance_id,
-                clone_id,
-                &spec,
-                extra_secrets,
-                self.log_redactor_fn(),
-                hook,
-            )
+        self.spawn_tracked_process(p, &request.instance_id, clone_id, &spec, extra_secrets)
             .await
     }
 

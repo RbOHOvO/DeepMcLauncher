@@ -16,6 +16,7 @@ use crate::mc::manifest::{
 };
 use crate::mc::rules::{evaluate_rules, RuleContext};
 use crate::net::{NetClient, DEFAULT_REQUEST_TIMEOUT};
+use crate::storage::locks::validate_version_segment;
 use crate::traits::ModLoader;
 use crate::types::{
     LoaderInstallRequest, LoaderKind, LoaderLibrary, LoaderProfilePatch, LoaderVersion,
@@ -117,22 +118,22 @@ struct Promotions {
 /// 判断带 Minecraft 前缀的完整 Forge Maven 版本是否与目标游戏版本精确匹配。
 pub fn forge_matches_mc_version(mc_version: &str, raw_version: &str) -> bool {
     let prefix = format!("{mc_version}-");
-    valid_version_segment(mc_version)
+    validate_version_segment(mc_version).is_ok()
         && raw_version
             .strip_prefix(&prefix)
             .is_some_and(valid_forge_version)
 }
 
 fn valid_forge_version(version: &str) -> bool {
-    valid_version_segment(version) && forge_version_key(version).0.len() >= 3
+    validate_version_segment(version).is_ok() && forge_version_key(version).0.len() >= 3
 }
 
-fn valid_version_segment(segment: &str) -> bool {
-    !matches!(segment, "" | ".")
-        && !segment.contains("..")
-        && segment
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"._+-".contains(&byte))
+/// 校验裸 Forge 版本号：允许无后缀、非三段式标签（如 `-rc1`）或与目标 MC 一致的后缀（如 `10.13.4.1614-1.7.10`），
+/// 仍严格拒绝夹带其他 MC 前缀的跨版本坐标（如 `1.20.2-48.0.0`）。
+fn valid_bare_forge_version(mc_version: &str, version: &str) -> bool {
+    let sfx = forge_version_key(version).1;
+    valid_forge_version(version)
+        && (sfx.is_empty() || sfx == mc_version || !valid_forge_version(sfx))
 }
 
 /// 解析 Forge 推荐清单，按数字版本降序返回去重后的推荐及最新构建。
@@ -149,15 +150,12 @@ pub fn parse_forge_promotions_versions(
             continue;
         };
         let version = raw.strip_prefix(&prefix).unwrap_or(raw);
-        if !valid_forge_version(version)
-            || (version == raw && valid_forge_version(forge_version_key(version).1))
-        {
+        let valid = (version == raw && valid_bare_forge_version(mc_version, version))
+            || (version != raw && valid_forge_version(version));
+        if !valid {
             return Err(DmcError::invalid_params("Invalid Forge promotion version"));
         }
-        let duplicate = versions
-            .first()
-            .is_some_and(|entry| entry.version == version);
-        if duplicate {
+        if versions.first().is_some_and(|e| e.version == version) {
             continue;
         }
         versions.push(LoaderVersion {
@@ -185,7 +183,6 @@ impl ModLoader for ForgeLoader {
     fn kind(&self) -> LoaderKind {
         LoaderKind::Forge
     }
-
     async fn list_versions(
         &self,
         mc_version: &str,
@@ -202,19 +199,25 @@ impl ModLoader for ForgeLoader {
         req: &LoaderInstallRequest,
         cancel: CancellationToken,
     ) -> DmcResult<LoaderProfilePatch> {
-        let maven_version = forge_maven_version(req)?;
-        let base = self.maven_base_url.trim_end_matches('/');
-        let dir = format!("{base}/{FORGE_MAVEN_PATH}/{maven_version}");
-        let url = format!("{dir}/profile.json");
-        if let Some(json) = self.fetch(&url, MAX_PROFILE_BYTES, &cancel).await? {
-            return parse_profile(req, &json, base);
+        let primary = forge_maven_version(req)?;
+        let suffix = format!("-{}", req.mc_version);
+        let mut candidates = vec![primary.clone()];
+        if !primary.ends_with(&suffix) {
+            candidates.push(format!("{primary}{suffix}"));
         }
-        let url = format!("{dir}/forge-{maven_version}-installer.jar");
-        let installer = self
-            .fetch(&url, MAX_INSTALLER_BYTES, &cancel)
-            .await?
-            .ok_or_else(|| DmcError::not_found("Forge installer was not found"))?;
-        parse_profile(req, &read_installer_profile(&installer)?, base)
+        let base = self.maven_base_url.trim_end_matches('/');
+        for ver in candidates {
+            let dir = format!("{base}/{FORGE_MAVEN_PATH}/{ver}");
+            let profile_url = format!("{dir}/profile.json");
+            if let Some(json) = self.fetch(&profile_url, MAX_PROFILE_BYTES, &cancel).await? {
+                return parse_profile(req, &json, base);
+            }
+            let jar_url = format!("{dir}/forge-{ver}-installer.jar");
+            if let Some(jar) = self.fetch(&jar_url, MAX_INSTALLER_BYTES, &cancel).await? {
+                return parse_profile(req, &read_installer_profile(&jar)?, base);
+            }
+        }
+        Err(DmcError::not_found("Forge installer was not found"))
     }
 }
 
@@ -223,11 +226,8 @@ fn forge_maven_version(req: &LoaderInstallRequest) -> DmcResult<String> {
     if forge_matches_mc_version(mc, version) {
         return Ok(version.clone());
     }
-    // 带前缀却属于其他 Minecraft 版本的 Maven 坐标不可当作裸版本。
-    if valid_version_segment(mc)
-        && valid_forge_version(version)
-        && !valid_forge_version(forge_version_key(version).1)
-    {
+    // 允许经典版自带同 MC 后缀（如 `10.13.4.1614-1.7.10`），仍阻断跨 MC 前缀坐标。
+    if validate_version_segment(mc).is_ok() && valid_bare_forge_version(mc, version) {
         return Ok(format!("{mc}-{version}"));
     }
     Err(DmcError::invalid_params("Invalid Forge version"))
@@ -332,12 +332,12 @@ pub(super) fn parse_profile(
             _ => format!("{}/{rel}", default_base.trim_end_matches('/')),
         };
         let parsed = url::Url::parse(&url).map_err(|_| invalid())?;
-        if !matches!(parsed.scheme(), "http" | "https")
+        let bad_url = !matches!(parsed.scheme(), "http" | "https")
             || !parsed.username().is_empty()
             || parsed.password().is_some()
             || parsed.query().is_some()
-            || parsed.fragment().is_some()
-        {
+            || parsed.fragment().is_some();
+        if bad_url {
             return Err(invalid());
         }
         let artifact = artifact.unwrap_or_default();

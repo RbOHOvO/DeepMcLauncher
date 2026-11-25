@@ -5,6 +5,7 @@
 //! - `DbRunLifecycleHook`：通过 Tokio 阻塞池将游戏进程状态同步落库 `active_runs`。
 
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -12,12 +13,13 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 use uuid::Uuid;
 
+use super::AppCore;
 use crate::auth::{normalize_cred_key, AuthCredentialStore, AuthCredentials};
 use crate::error::{DmcError, DmcResult};
-use crate::mc::{query_proc_start_time_ns, RunLifecycleHook};
+use crate::mc::{clones, query_proc_start_time_ns, RunLifecycleHook};
 use crate::security::{CredentialVault, Redactor, VaultOp};
 use crate::storage::AppDb;
-use crate::types::{ActiveRunRecord, RedactedSecret};
+use crate::types::{ActiveRunRecord, AppConfig, RedactedSecret};
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -226,9 +228,11 @@ impl AuthCredentialStore for VaultAuthCredentialStore {
     }
 }
 
-/// 将 `mc::RunLifecycleHook` 桥接到 SQLite `active_runs` 表（经 `spawn_blocking` 避免阻塞异步工作线程）。
+/// 将 `mc::RunLifecycleHook` 桥接到 SQLite `active_runs` 表（经 `spawn_blocking` 避免阻塞异步工作线程），
+/// 并在托管隔离副本试跑正常退出或受控停机时自动触发 `mark_trial_verified`。
 pub struct DbRunLifecycleHook {
     db: Arc<AppDb>,
+    data_root: Option<PathBuf>,
 }
 
 impl fmt::Debug for DbRunLifecycleHook {
@@ -240,7 +244,18 @@ impl fmt::Debug for DbRunLifecycleHook {
 impl DbRunLifecycleHook {
     /// 创建绑定指定 `AppDb` 的进程生命周期持久化钩子。
     pub fn new(db: Arc<AppDb>) -> Self {
-        Self { db }
+        Self {
+            db,
+            data_root: None,
+        }
+    }
+
+    /// 创建同时绑定 `data_root` 的生命周期钩子，用于副本试跑正常/受控退出后自动验真。
+    pub fn with_data_root(db: Arc<AppDb>, data_root: PathBuf) -> Self {
+        Self {
+            db,
+            data_root: Some(data_root),
+        }
     }
 }
 
@@ -281,11 +296,63 @@ impl RunLifecycleHook for DbRunLifecycleHook {
         .map_err(|err| DmcError::internal(format!("DB on_running task failed: {err}")))?
     }
 
-    async fn on_exited(&self, run_id: &str, _exit_code: Option<i32>) -> DmcResult<()> {
+    async fn on_exited(&self, run_id: &str, exit_code: Option<i32>) -> DmcResult<()> {
+        self.on_exited_with_stop(run_id, exit_code, false).await
+    }
+
+    async fn on_exited_with_stop(
+        &self,
+        run_id: &str,
+        exit_code: Option<i32>,
+        stopped_by_user: bool,
+    ) -> DmcResult<()> {
         let db = Arc::clone(&self.db);
-        let run_id = run_id.to_owned();
-        tokio::task::spawn_blocking(move || db.mark_run_exited(&run_id))
+        let run_id_owned = run_id.to_owned();
+        let exited_run =
+            tokio::task::spawn_blocking(move || -> DmcResult<Option<ActiveRunRecord>> {
+                db.mark_run_exited_with_outcome(&run_id_owned, exit_code, stopped_by_user)?;
+                db.get_run(&run_id_owned)
+            })
             .await
-            .map_err(|err| DmcError::internal(format!("DB mark_run_exited task failed: {err}")))?
+            .map_err(|err| {
+                DmcError::internal(format!("DB mark_run_exited task failed: {err}"))
+            })??;
+
+        // 仅托管 M3 隔离副本在正常退出（exit_code == 0）或受控停机（mc.stop）时自动触发验真。
+        if let (Some(data_root), Some(run)) = (&self.data_root, exited_run) {
+            if run.is_clone && (run.exit_code == Some(0) || run.stopped_by_user) {
+                if let Some(clone_id) = run
+                    .clone_id
+                    .as_deref()
+                    .filter(|cid| clones::has_managed_clone_meta(data_root, cid))
+                {
+                    if let Err(err) =
+                        clones::mark_trial_verified(data_root, clone_id, &run.run_id, &self.db)
+                            .await
+                    {
+                        tracing::warn!(
+                            clone_id = %clone_id,
+                            run_id = %run.run_id,
+                            error = %err,
+                            "Auto mark_trial_verified skipped after clone exit"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl AppCore {
+    /// 在 `config_commit_lock` 串行提交锁内对最新全局配置做原子增量合并，返回提交后的配置快照。
+    ///
+    /// 供锁外完成 L2/L3 审批后的 `config.update` 与 `auth.set_default` 使用，彻底避免旧快照覆写并发变更。
+    pub async fn mutate_config(
+        &self,
+        mutate: impl FnOnce(&mut AppConfig) -> DmcResult<()>,
+    ) -> DmcResult<AppConfig> {
+        self.commit_config_mutation(mutate, None).await?;
+        Ok(self.config_snapshot().await)
     }
 }

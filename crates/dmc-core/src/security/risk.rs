@@ -107,11 +107,17 @@ pub fn evaluate_risk(command: &str, target: RiskTarget<'_>) -> DmcResult<RiskLev
 
     match target {
         RiskTarget::GlobalConfig { current, proposed } if command == "config.update" => {
-            Ok(if current.data_root != proposed.data_root {
-                Critical
+            if current.data_root != proposed.data_root {
+                Ok(Critical)
+            } else if current.network.proxy_kind != proposed.network.proxy_kind
+                || current.network.proxy_host != proposed.network.proxy_host
+                || current.network.proxy_port != proposed.network.proxy_port
+                || current.network.proxy_cred_key != proposed.network.proxy_cred_key
+            {
+                Ok(Confirm)
             } else {
-                Safe
-            })
+                Ok(Safe)
+            }
         }
         RiskTarget::CreateInstance { proposed } if command == "instance.create" => {
             Ok(if proposed.hooks != HooksSpec::default() {

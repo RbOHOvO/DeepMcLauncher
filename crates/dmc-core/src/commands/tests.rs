@@ -429,3 +429,130 @@ async fn forbidden_http_commands_never_reach_approval() {
         ErrorCode::NotFound
     );
 }
+
+struct BlockingApproval {
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+    decision: L3Decision,
+    requests: Mutex<Vec<L3ApprovalRequest>>,
+}
+
+#[async_trait]
+impl L3ApprovalHandler for BlockingApproval {
+    async fn request_approval(&self, req: L3ApprovalRequest) -> DmcResult<L3Decision> {
+        self.requests.lock().unwrap().push(req);
+        self.entered.notify_one();
+        self.release.notified().await;
+        Ok(self.decision)
+    }
+}
+
+#[tokio::test]
+async fn config_update_rejects_account_wipe_requires_l2_for_proxy_and_merges_incrementally() {
+    let (tmp, dispatcher) = fixture(DispatchChannel::DesktopUi);
+    call(
+        &dispatcher,
+        "auth.create_offline",
+        json!({"username": "Steve", "set_as_default": true}),
+    )
+    .await
+    .unwrap();
+
+    // 1. 不再接受 `{"config": ...}` 或 `{"accounts": []}` 批量覆写账号。
+    for bad in [
+        json!({"config": dispatcher.core().config_snapshot().await}),
+        json!({"accounts": []}),
+        json!({"data_root": "relative/path"}),
+    ] {
+        assert_eq!(
+            call(&dispatcher, "config.update", bad)
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidParams
+        );
+    }
+
+    // 2. 修改代理配置触发 L2 `ConfirmationRequired`，携有效口令后生效。
+    let mut net = dispatcher.core().config_snapshot().await.network;
+    net.proxy_kind = crate::types::ProxyKind::Http;
+    net.proxy_host = Some("127.0.0.1".into());
+    net.proxy_port = Some(7890);
+    let proxy_req = request("config.update", json!({"network": net}));
+    let approved = confirmation(&dispatcher, proxy_req).await;
+    let updated = dispatcher
+        .dispatch(approved, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(updated["network"]["proxy_port"], 7890);
+
+    // 3. L3 改 `data_root` 审批在锁外等待：期间并发新增的账号不得阻塞也不得在审批通过后被旧快照抹掉。
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let approval = Arc::new(BlockingApproval {
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+        decision: L3Decision::Approved,
+        requests: Mutex::default(),
+    });
+    let desktop = dispatcher.clone().with_l3_approval_handler(approval);
+    let new_root = tmp.path().join("migrated-data");
+    let update_fut = call(&desktop, "config.update", json!({"data_root": new_root}));
+    let concurrent_auth = async {
+        entered.notified().await;
+        call(
+            &desktop,
+            "auth.create_offline",
+            json!({"username": "Alex", "set_as_default": false}),
+        )
+        .await
+        .unwrap();
+        release.notify_one();
+    };
+    let (res, ()) = tokio::join!(update_fut, concurrent_auth);
+    let final_cfg = res.unwrap();
+    assert_eq!(final_cfg["data_root"], json!(new_root));
+    assert_eq!(final_cfg["accounts"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn launch_l3_displays_extra_jvm_args_and_version_validation_accepts_plus() {
+    let (_tmp, dispatcher) = fixture(DispatchChannel::DesktopUi);
+    call(
+        &dispatcher,
+        "instance.create",
+        json!({
+            "id": "quilt_pack",
+            "name": "Quilt Pack",
+            "mc_version": "1.20.1",
+            "loader": "quilt",
+            "loader_version": "0.26.0+build.132"
+        }),
+    )
+    .await
+    .unwrap();
+    let mut inst = dispatcher.core().load_instance("quilt_pack").unwrap();
+    inst.runtime.extra_jvm_args = vec!["-javaagent:/tmp/inspect.jar".into()];
+    dispatcher.core().save_instance(&mut inst).await.unwrap();
+
+    let approval = Arc::new(Approval {
+        decision: L3Decision::Denied,
+        requests: Mutex::default(),
+    });
+    let desktop = dispatcher
+        .clone()
+        .with_l3_approval_handler(approval.clone());
+    let err = call(&desktop, "mc.launch", json!({"instance_id": "quilt_pack"}))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::ApprovalDenied);
+    let reqs = approval.requests.lock().unwrap();
+    assert_eq!(reqs.len(), 1);
+    assert!(
+        reqs[0]
+            .target_summary
+            .contains("-javaagent:/tmp/inspect.jar"),
+        "target_summary must expose extra_jvm_args: {}",
+        reqs[0].target_summary
+    );
+}
