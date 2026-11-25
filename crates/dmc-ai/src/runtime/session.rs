@@ -24,7 +24,7 @@ impl AiWorkbench {
     }
 
     /// 打开会话，在首次创建时接收宿主硬件摘要。
-    pub(super) fn open_with_host(
+    pub(crate) fn open_with_host(
         &self,
         scope: &SessionScope,
         session_id: &str,

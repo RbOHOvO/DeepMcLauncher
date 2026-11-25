@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use dmc_core::security::{RedactionExit, Redactor};
 use dmc_core::{AiProfileMeta, DmcError, DmcResult, InstanceConfig, ReasoningReplayPolicy};
-use serde::Serialize;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::compaction::{is_closed_tool_boundary, replay_start};
@@ -51,7 +52,7 @@ fn is_thinking_profile(profile: &AiProfileMeta) -> bool {
 }
 
 /// 由宿主在开始会话时采集的平台快照。
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct HostSummary {
     /// 操作系统及版本。
     pub os: String,

@@ -8,6 +8,7 @@ use std::path::Path;
 use dmc_core::security::resolve_in_sandbox;
 use dmc_core::storage::{sha256_file_sync, GuardedRollbackOutcome};
 use dmc_core::{AppCore, DmcError, DmcResult, ErrorCode, SandboxAccessMode};
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 /// 外部改动导致一键撤回停用时的界面提示。
@@ -15,7 +16,7 @@ pub const EXTERNAL_WRITE_HINT: &str =
     "中途检测到你的手动修改，为防误删已停用一键撤回，可去快照历史恢复";
 
 /// 正式实例连续修订段的快捷撤回锚点。
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TurnSnapshotRefRecord {
     /// 玩家轮次 ID。
@@ -119,7 +120,8 @@ pub fn can_undo_turn(
 }
 
 /// 快捷撤回的执行结果。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
 pub enum TurnUndoOutcome {
     /// 已完整回滚。
     RolledBack,

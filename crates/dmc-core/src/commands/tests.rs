@@ -78,7 +78,7 @@ async fn confirmation(dispatcher: &CommandDispatcher, req: CallRequest) -> CallR
 #[test]
 fn schema_bytes_and_canonical_parameter_encoding_are_stable() {
     let all = export_command_schemas(None).unwrap();
-    assert!(all.len() >= 44);
+    assert!(all.len() >= 65);
     let encoded = serde_json::to_vec(&all).unwrap();
     assert_eq!(
         encoded,
@@ -556,3 +556,6 @@ async fn launch_l3_displays_extra_jvm_args_and_version_validation_accepts_plus()
         reqs[0].target_summary
     );
 }
+
+#[path = "tests_gui.rs"]
+mod tests_gui;

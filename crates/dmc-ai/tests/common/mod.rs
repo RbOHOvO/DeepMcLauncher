@@ -44,6 +44,7 @@ impl Fixture {
     }
 }
 
+#[allow(dead_code)]
 pub fn call(index: usize, name: &str, arguments: Value) -> StreamToolCall {
     StreamToolCall {
         index,

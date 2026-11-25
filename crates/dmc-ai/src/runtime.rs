@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use dmc_core::commands::L3ApprovalHandler;
 use dmc_core::{AiProfileMeta, AppCore, DmcError, DmcResult, ErrorCode, RedactedSecret};
+use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use ulid::Ulid;
@@ -46,7 +47,8 @@ pub struct RunTurnRequest {
 }
 
 /// 玩家轮次的最终状态。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "decision", rename_all = "snake_case")]
 pub enum RunTurnStatus {
     /// 模型正常给出最终答复。
     Completed,
@@ -61,7 +63,7 @@ pub enum RunTurnStatus {
 }
 
 /// 一次玩家输入结束后的正文、用量与撤回锚点。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RunTurnOutcome {
     /// 可查阅日记的玩家轮次 ID。
     pub turn_id: String,

@@ -16,7 +16,10 @@ use crate::{
 use super::handlers::*;
 use super::handlers_config::*;
 use super::handlers_content::*;
+use super::handlers_gui::*;
+use super::handlers_install::*;
 use super::handlers_m3::*;
+use super::schema_gui::*;
 use super::{canonical_json, Invocation};
 
 macro_rules! commands {
@@ -80,10 +83,21 @@ commands! {
     "artifact.read", "读取当前会话内的脱敏产物", "safe", true, ReadArtifact => read_artifact;
     "auth.create_offline", "创建离线账号", "safe", true, OfflineAccount => create_offline;
     "auth.list", "列出账号和默认账号", "safe", true, Empty => list_accounts;
+    "auth.login_microsoft_browser", "微软正版 PKCE 浏览器回环登录", "safe", true, MicrosoftBrowserLoginParams => login_microsoft_browser;
+    "auth.login_yggdrasil", "外置皮肤站账密登录", "safe", true, YggdrasilLoginParams => login_yggdrasil;
+    "auth.parse_yggdrasil_shortcut", "解析皮肤站拖拽快捷链接并可选探测元数据", "safe", true, ParseYggdrasilShortcut => parse_yggdrasil_shortcut;
+    "auth.poll_microsoft_device", "轮询微软设备码授权并完成正版登录", "safe", true, PollMicrosoftDeviceParams => poll_microsoft_device;
+    "auth.remove", "移除账号及对应加密凭据", "safe", true, AccountId => remove_account;
     "auth.set_default", "设置默认账号", "safe", true, AccountId => set_default;
+    "auth.start_microsoft_device", "申请 8 位微软设备验证码", "safe", true, StartMicrosoftDeviceParams => start_microsoft_device;
+    "auth.yggdrasil_presets", "列出内置皮肤站预设", "safe", true, Empty => yggdrasil_presets;
     "config.get", "读取全局配置", "safe", true, Empty => get_config;
     "config.schema", "导出全局配置 Schema", "safe", true, Empty => config_schema;
+    "config.set_mirror_enabled", "热启用或禁用指定下载镜像源", "safe", true, SetMirrorEnabled => set_mirror_enabled;
+    "config.set_proxy_credentials", "加密保存网络代理账密，需要 L2 确认", "confirm", true, SetProxyCredentials => set_proxy_credentials;
     "config.update", "更新全局配置，修改代理需 L2 确认，切换数据根目录需要 L3 审批", "dynamic", true, ConfigUpdate => update_config;
+    "content.get_project", "获取市场项目详情与中文百科信息", "safe", true, GetProjectParams => get_project;
+    "content.list_versions", "列出市场项目兼容发布版本", "safe", true, ListProjectVersionsParams => list_project_versions;
     "content.search", "聚合搜索市场与中文词典", "safe", true, ContentSearchRequest => search;
     "content.search_zh", "搜索本地中文模组词典", "safe", true, SearchZh => search_zh;
     "crash.analyze", "离线分析游戏崩溃", "safe", true, CrashAnalyze => analyze_crash / CloneCrash => analyze_clone_crash;
@@ -98,13 +112,20 @@ commands! {
     "instance.list", "列出实例", "safe", true, Empty => list_instances;
     "instance.update", "更新实例配置，修改钩子需要 L2 确认", "dynamic", true, UpdateInstance => update_instance;
     "jar.inspect", "体检实例的模组和嵌套 JAR", "safe", true, Inspect => inspect / CloneInspect => inspect_clone;
+    "java.install", "自动下载校验并安装 Java 运行时至共享池", "safe", true, InstallJavaParams => install_java;
     "java.list", "列出本机可用的 Java 运行时", "safe", true, Empty => scan_java;
+    "java.match", "按 Minecraft 版本匹配推荐 Java 与 Rosetta 状态", "safe", true, MatchJavaParams => match_java;
     "java.scan", "扫描本机 Java 运行时", "safe", true, Empty => scan_java;
     "log.read", "读取已脱敏的运行日志尾段", "safe", true, LogRead => read_log;
+    "mc.export_script", "导出脱敏启动脚本，写宿主机路径需要 L3 审批", "dynamic", true, ExportScriptParams => mc_export_script;
+    "mc.install_instance", "下载校验实例缺失核心、依赖库与资源至共享池", "safe", true, InstallInstanceParams => mc_install_instance;
     "mc.launch", "启动已安装的游戏，自定义 Java 或 JVM 参数需要 L3 审批", "dynamic", true, Launch => launch;
+    "mc.list_loader_versions", "列出指定 Minecraft 版本的可用模组加载器版本", "safe", true, ListLoaderVersions => mc_list_loader_versions;
+    "mc.list_versions", "拉取 Minecraft 版本目录清单", "safe", true, ListMcVersions => mc_list_versions;
     "mc.stop", "停止正在运行的游戏", "safe", true, RunId => stop;
     "mc.subdir", "定位实例内的快捷目录", "safe", true, Subdir => subdir;
     "mod.batch_update", "复核并应用所选模组更新", "safe", true, BatchUpdate => update_mods;
+    "mod.install", "校验下载单包模组并按事务安装至正式实例或副本", "safe", true, InstallModParams => install_mod;
     "mod.install_missing_deps", "复核并安装唯一匹配的缺失前置", "safe", true, InstallDeps => install_deps;
     "mod.list", "列出实例模组", "safe", true, InstanceId => list_mods / Target => list_clone_mods;
     "mod.plan_missing_deps", "规划缺失前置", "safe", true, InstanceId => plan_deps;
@@ -120,6 +141,9 @@ commands! {
     "snapshot.preflight", "检查快照回滚所需文件", "safe", true, SnapshotId => preflight_rollback;
     "snapshot.recover_pending_op", "恢复实例中断的写事务", "safe", true, InstanceId => recover_pending;
     "snapshot.rollback", "按指定快照回滚实例", "safe", true, Rollback => rollback_snapshot;
+    "system.disk_space", "查询宿主机挂载磁盘空间、双根目录与回收区占用", "safe", true, Empty => system_disk_space;
+    "trash.evict", "按容量与保留期清理回收区并保护绝版本地模组", "safe", true, TrashEvictParams => trash_evict;
+    "trash.list", "列出本地回收区条目与配额上限", "safe", true, Empty => trash_list;
     "workspace.delete", "删除沙盒内的玩家文件", "sandbox", true, WorkspacePath => workspace_delete / CloneWorkspace => clone_delete;
     "workspace.edit", "替换沙盒文件中的唯一匹配文本", "sandbox", true, WorkspaceEdit => workspace_edit / CloneWorkspaceEdit => clone_edit;
     "workspace.list", "列出沙盒目录内容", "sandbox", true, WorkspacePath => workspace_list / CloneWorkspace => clone_list;

@@ -10,7 +10,7 @@ status: locked
 
 # DeepMinecraft 设计文档总导航（README）
 
-> 欢迎来到 **DeepMinecraft** 的设计蓝图中心！这里共有 **12 份分工清晰的规格文档**，全部采用**「高中生一眼读懂的大白话 + 程序员直接照着写的精确参数」**风格。
+> 欢迎来到 **DeepMinecraft** 的设计蓝图中心！这里共有 **13 份分工清晰的规格文档**，全部采用**「高中生一眼读懂的大白话 + 程序员直接照着写的精确参数」**风格。
 > 🤖 **如果你是参与开发的 AI Agent**：请先阅读根目录的 **[AGENTS.md](../AGENTS.md)**（8 条硬红线 + 4-Crate 模块路由表），再按需加载本目录对应文档。
 
 ---
@@ -37,11 +37,11 @@ status: locked
 * **体检/中文搜/崩报（`dmc-core/content`）**：[INSPECTOR_CRASH_SPEC.md](./INSPECTOR_CRASH_SPEC.md) + [ECOSYSTEM.md](./ECOSYSTEM.md)
 * **轻量命令行（`dmc-cli`）**：[PROTOCOL.md](./PROTOCOL.md) + [STORAGE_SCHEMA.md](./STORAGE_SCHEMA.md)
 * **内置 AI（`dmc-ai`）**：[HARNESS_SPEC.md](./HARNESS_SPEC.md) + [WORKFLOWS.md](./WORKFLOWS.md)
-* **桌面界面（`apps/desktop`）**：[GUI_SPEC.md](./GUI_SPEC.md) + [PROTOCOL.md](./PROTOCOL.md)
+* **桌面界面（`apps/desktop`）**：[GUI_SPEC.md](./GUI_SPEC.md) + [PROTOCOL.md](./PROTOCOL.md) + [FRONTEND_BRIDGE.md](./FRONTEND_BRIDGE.md)
 
 ---
 
-## 3. 全部 12 份文档完整地图
+## 3. 全部 13 份文档完整地图
 
 | 序号 | 文档 | 一句话说清它讲什么 | 阶段 |
 | :--- | :--- | :--- | :--- |
@@ -57,6 +57,7 @@ status: locked
 | 10 | **[SERVER_SYNC_SPEC.md](./SERVER_SYNC_SPEC.md)** | 服务器整合包自动同步协议 + 配套服务端同步工具 `DeepMcServerSync` | P2 |
 | 11 | **[SAVE_GIT_SPEC.md](./SAVE_GIT_SPEC.md)** | 区块级类 Git 存档时光机（SaveGit）：`.mca` 零解压切片、64 MiB Packfile、平行分支与坏档单区块三件套手术 | P2 |
 | 12 | **[ROADMAP_PHASE1.md](./ROADMAP_PHASE1.md)** | Phase 1 施工图：M1 / M2 / M3 三个真机渐进里程碑与多 Agent 模块分工 | P1 |
+| 13 | **[FRONTEND_BRIDGE.md](./FRONTEND_BRIDGE.md)** | 前端联调对接手册：Tauri v2 最小胶水、82 条后端指令清单、7 个实时事件与 TypeScript 契约 | P1 |
 
 ---
 

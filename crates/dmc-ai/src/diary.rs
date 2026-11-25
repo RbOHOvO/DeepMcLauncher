@@ -9,13 +9,14 @@ use std::sync::{LazyLock, Mutex};
 use dmc_core::security::{resolve_in_sandbox, RedactionExit, Redactor};
 use dmc_core::storage::{validate_id, FsPaths};
 use dmc_core::{DmcError, DmcResult, SandboxAccessMode};
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{compaction::WorkingMemoryCard, llm::UsageStats, undo::TurnSnapshotRefRecord};
 
 /// 会话所属的存储作用域。
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SessionScope {
     /// 全局会话。

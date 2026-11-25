@@ -23,11 +23,23 @@ pub mod undo;
 
 /// 工作台交互卡片及反馈接口。
 pub mod cards;
+/// 桌面端 11 条 `ai.*` 指令实现。
+mod desktop_ai_ops;
+/// 桌面端 Tauri 进程内桥接门面与不可伪造审批中心。
+pub mod desktop_bridge;
+/// 桌面端 `ai.*` 指令参数 Schema 与全量指令契约聚合。
+pub mod desktop_schema;
 /// 只追加会话与流式智能体运行循环。
 pub mod runtime;
 /// 目标隔离的工具批次调度。
 pub mod scheduler;
 
+/// 桌面端总控门面、审批/反馈中心与全量 Schema 导出。
+pub use desktop_bridge::{
+    DesktopApprovalHub, DesktopBridge, DesktopFeedbackHub, DesktopL3ApprovalEvent,
+    TOPIC_AI_FEEDBACK_REQUESTED, TOPIC_DESKTOP_L3_APPROVAL_REQUESTED,
+};
+pub use desktop_schema::{export_ai_command_schemas, export_desktop_command_schemas};
 /// 内置 AI 工作台门面。
 pub use runtime::AiWorkbench;
 

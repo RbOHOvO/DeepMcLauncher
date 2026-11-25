@@ -3,15 +3,15 @@
 mod handlers;
 mod handlers_config;
 mod handlers_content;
+mod handlers_gui;
+mod handlers_install;
 mod handlers_m3;
 mod schema;
+mod schema_gui;
 #[cfg(test)]
 mod tests;
 
-use std::collections::BTreeMap;
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::Duration;
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use rand::{rngs::OsRng, RngCore};
@@ -78,12 +78,9 @@ pub trait L3ApprovalHandler: Send + Sync {
 /// 识别禁止经本机 HTTP 提交的内部审批决议命令。
 pub fn is_forbidden_http_command(command: &str) -> bool {
     let name = command.to_ascii_lowercase();
-    name.contains("approve")
-        || name.contains("approval")
-        || name.contains("confirm_l3")
-        || name.contains("confirm-l3")
-        || name.contains("confirm.l3")
-        || name.contains("l3.confirm")
+    "approve|approval|confirm_l3|confirm-l3|confirm.l3|l3.confirm"
+        .split('|')
+        .any(|pat| name.contains(pat))
 }
 
 /// 三端共用的核心指令调度器。
@@ -93,6 +90,7 @@ pub struct CommandDispatcher {
     channel: DispatchChannel,
     approval: Option<Arc<dyn L3ApprovalHandler>>,
     instance_config: Arc<Mutex<()>>,
+    device_sessions: Arc<handlers_gui::DeviceAuthSessions>,
 }
 
 impl CommandDispatcher {
@@ -103,6 +101,7 @@ impl CommandDispatcher {
             channel,
             approval: None,
             instance_config: Arc::new(Mutex::new(())),
+            device_sessions: Arc::default(),
         }
     }
 
@@ -183,14 +182,14 @@ impl CommandDispatcher {
             Some(token) => self.consume_confirmation(&req, token)?,
             None => false,
         };
-        let invocation = Invocation {
+        schema::execute(Invocation {
             dispatcher: self,
             request: &req,
             cancel,
             confirmed,
             session_id,
-        };
-        schema::execute(invocation).await
+        })
+        .await
     }
 
     fn consume_confirmation(&self, req: &CallRequest, token: &str) -> DmcResult<bool> {
@@ -357,11 +356,7 @@ fn cancelled() -> DmcError {
 }
 
 fn check_cancel(cancel: &CancellationToken) -> DmcResult<()> {
-    if cancel.is_cancelled() {
-        Err(cancelled())
-    } else {
-        Ok(())
-    }
+    (!cancel.is_cancelled()).then_some(()).ok_or_else(cancelled)
 }
 
 fn canonical_json(value: Value) -> Value {
@@ -369,7 +364,7 @@ fn canonical_json(value: Value) -> Value {
         Value::Object(entries) => {
             let ordered: BTreeMap<_, _> = entries
                 .into_iter()
-                .map(|(key, value)| (key, canonical_json(value)))
+                .map(|(k, v)| (k, canonical_json(v)))
                 .collect();
             Value::Object(ordered.into_iter().collect())
         }
@@ -385,13 +380,13 @@ fn redact_value(redactor: &Redactor, value: Value) -> Value {
         Value::Array(items) => Value::Array(
             items
                 .into_iter()
-                .map(|item| redact_value(redactor, item))
+                .map(|v| redact_value(redactor, v))
                 .collect(),
         ),
         Value::Object(fields) => Value::Object(
             fields
                 .into_iter()
-                .map(|(key, value)| (redact(&key), redact_value(redactor, value)))
+                .map(|(k, v)| (redact(&k), redact_value(redactor, v)))
                 .collect(),
         ),
         other => other,
