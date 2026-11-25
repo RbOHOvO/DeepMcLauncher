@@ -1,0 +1,154 @@
+//! 在同一实例写锁内验证回滚条件并提交快照事务。
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use super::{
+    current_sha, inspect_sources, instance_config, instance_id_at, load_snapshot, require_idle,
+    scan_files, target, DownloadStage, InstanceLockManager, SnapshotManager, TrashStore,
+    CONFIG_DIRS, CONFIG_FILES, INSTANCE, MAX_CONFIG_BYTES,
+};
+use crate::{DmcError, DmcResult};
+
+/// 带锁内前置守卫校验的快照回滚结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuardedRollbackOutcome {
+    /// 锁内守卫通过并已完成原子回滚。
+    RolledBack,
+    /// 锁内守卫拒绝，实例与回收区未写入。
+    GuardRejected,
+}
+
+impl SnapshotManager {
+    /// 检查快照会恢复的其他文件仍处于基线，避免撤回覆盖无关外部修改。
+    ///
+    /// 调用方须持有实例写锁。无法由轻快照恢复的目标将拒绝撤回。
+    pub fn untouched_snapshot_matches(
+        &self,
+        root: &Path,
+        instance_id: &str,
+        snapshot_id: &str,
+        targets: &BTreeMap<String, Option<String>>,
+    ) -> DmcResult<bool> {
+        if targets.keys().any(|path| {
+            !matches!(path.as_str(), "options.txt" | INSTANCE)
+                && !["mods/", "config/", "defaultconfigs/"]
+                    .iter()
+                    .any(|prefix| path.starts_with(prefix))
+        }) {
+            return Ok(false);
+        }
+        let (manifest, configs) = load_snapshot(root, snapshot_id)?;
+        let baseline: BTreeMap<_, _> = manifest
+            .configs
+            .iter()
+            .map(|entry| (&entry.rel_path, entry.sha256.as_str()))
+            .chain(
+                manifest
+                    .mods
+                    .iter()
+                    .map(|entry| (&entry.rel_path, entry.sha256.as_str())),
+            )
+            .collect();
+        let mut directories = CONFIG_DIRS.to_vec();
+        directories.push("mods");
+        let present = scan_files(root, &directories, CONFIG_FILES)?;
+        let paths: BTreeSet<_> = present.iter().chain(baseline.keys().copied()).collect();
+        for path in paths {
+            if path != INSTANCE
+                && !targets.contains_key(path)
+                && current_sha(root, path)?.as_deref() != baseline.get(path).copied()
+            {
+                return Ok(false);
+            }
+        }
+        if !targets.contains_key(INSTANCE) {
+            let current = target(root, INSTANCE, false)?.read(MAX_CONFIG_BYTES)?;
+            let (_, mut current) = instance_config(&current, instance_id)?;
+            let (_, mut baseline) = instance_config(&configs[INSTANCE], instance_id)?;
+            current.remove("mutation_rev");
+            baseline.remove("mutation_rev");
+            if current != baseline {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// 在同一写锁内检查前置条件，在提交前复核，并推进实例修订号。
+    ///
+    /// 守卫必须为只读操作，且不得尝试重新获取同一实例写锁。
+    pub async fn rollback_snapshot_guarded(
+        &self,
+        root: &Path,
+        instance_id: &str,
+        snapshot_id: &str,
+        trash: &TrashStore,
+        skip_missing: bool,
+        verify_under_lock: impl Fn(&Path) -> DmcResult<bool> + Send + 'static,
+    ) -> DmcResult<GuardedRollbackOutcome> {
+        let guard = InstanceLockManager
+            .acquire_for_write(instance_id, trash.db())
+            .await?;
+        let root = root.to_owned();
+        let id = instance_id.to_owned();
+        let snapshot_id = snapshot_id.to_owned();
+        let trash = trash.clone();
+        let (check_root, check_id, check_trash) = (root.clone(), id.clone(), trash.clone());
+        let prepared = tokio::task::spawn_blocking(move || {
+            require_idle(&check_root)?;
+            if check_id != instance_id_at(&check_root)? {
+                return Err(DmcError::invalid_params("Instance id mismatch"));
+            }
+            if !verify_under_lock(&check_root)? {
+                return Ok(None);
+            }
+            let (manifest, configs) = load_snapshot(&check_root, &snapshot_id)?;
+            let _trash = check_trash.lock()?;
+            let preflight = inspect_sources(&check_root, &manifest, &check_trash)?;
+            preflight.require_sources(skip_missing)?;
+            Ok(Some((
+                guard,
+                verify_under_lock,
+                manifest,
+                configs,
+                preflight,
+            )))
+        })
+        .await
+        .map_err(join_error)??;
+        let Some((guard, verify_under_lock, manifest, configs, preflight)) = prepared else {
+            return Ok(GuardedRollbackOutcome::GuardRejected);
+        };
+        let staged =
+            DownloadStage::download_sources(self.downloader.as_ref(), &root, &manifest, &preflight)
+                .await?;
+        let manager = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            let _trash = trash.lock()?;
+            require_idle(&root)?;
+            let preflight = inspect_sources(&root, &manifest, &trash)?;
+            if !verify_under_lock(&root)? {
+                return Ok(GuardedRollbackOutcome::GuardRejected);
+            }
+            preflight.require_sources(skip_missing)?;
+            manager.commit_rollback(
+                &root,
+                &id,
+                &manifest,
+                configs,
+                &preflight,
+                &trash,
+                staged.as_ref(),
+            )?;
+            Ok(GuardedRollbackOutcome::RolledBack)
+        })
+        .await
+        .map_err(join_error)?
+    }
+}
+
+fn join_error(error: tokio::task::JoinError) -> DmcError {
+    DmcError::internal(format!("Rollback task failed: {error}"))
+}

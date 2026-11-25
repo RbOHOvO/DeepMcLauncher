@@ -2,8 +2,8 @@
 
 mod handlers;
 mod handlers_content;
+mod handlers_m3;
 mod schema;
-
 #[cfg(test)]
 mod tests;
 
@@ -128,7 +128,26 @@ impl CommandDispatcher {
 
     /// 执行统一请求并在返回前脱敏结果与错误。
     pub async fn dispatch(&self, req: CallRequest, cancel: CancellationToken) -> DmcResult<Value> {
-        match self.execute(req, cancel).await {
+        self.dispatch_bound(req, cancel, None).await
+    }
+
+    /// 为可信宿主派发命令，并为产物分页绑定当前会话。
+    pub async fn dispatch_for_session(
+        &self,
+        req: CallRequest,
+        cancel: CancellationToken,
+        session_id: &str,
+    ) -> DmcResult<Value> {
+        self.dispatch_bound(req, cancel, Some(session_id)).await
+    }
+
+    async fn dispatch_bound(
+        &self,
+        req: CallRequest,
+        cancel: CancellationToken,
+        session_id: Option<&str>,
+    ) -> DmcResult<Value> {
+        match self.execute(req, cancel, session_id).await {
             Ok(value) => Ok(redact_value(self.core.redactor(), value)),
             Err(mut error) => {
                 error.message = self.redact(&error.message);
@@ -138,7 +157,12 @@ impl CommandDispatcher {
         }
     }
 
-    async fn execute(&self, mut req: CallRequest, cancel: CancellationToken) -> DmcResult<Value> {
+    async fn execute(
+        &self,
+        mut req: CallRequest,
+        cancel: CancellationToken,
+        session_id: Option<&str>,
+    ) -> DmcResult<Value> {
         if self.channel == DispatchChannel::LocalHttpApi && is_forbidden_http_command(&req.command)
         {
             return Err(DmcError::approval_denied("审批决议只能由桌面界面提交。"));
@@ -165,6 +189,7 @@ impl CommandDispatcher {
             request: &req,
             cancel,
             confirmed,
+            session_id,
         };
         schema::execute(invocation).await
     }
@@ -213,6 +238,7 @@ struct Invocation<'a> {
     request: &'a CallRequest,
     cancel: CancellationToken,
     confirmed: bool,
+    session_id: Option<&'a str>,
 }
 
 impl Invocation<'_> {

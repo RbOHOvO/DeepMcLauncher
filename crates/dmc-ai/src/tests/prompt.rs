@@ -1,0 +1,363 @@
+//! 验证冻结工具、提示拼装、思考回放和压缩熔断。
+
+use dmc_core::security::Redactor;
+use dmc_core::ReasoningReplayPolicy;
+use serde_json::{json, Value};
+
+use super::{call, card, instance, profile, reasoning, reply, result, user};
+use crate::compaction::{
+    build_compaction_plan, is_closed_tool_boundary, should_compact, LoopGuard, LoopStopReason,
+    ToolFailure, KEEP_RECENT_USER_TURNS,
+};
+use crate::diary::DiaryEvent;
+use crate::llm::{build_chat_request, ChatTurn};
+use crate::prompt::{resolve_reasoning_policy, HostSummary, Prompt, ResolvedReasoningPolicy};
+use crate::tools::{decode_tool_name, encode_tool_name, FrozenTools};
+
+pub(super) fn make_prompt(redactor: &Redactor) -> Prompt {
+    let mut initial = instance("inst-a");
+    initial.account.override_account_id = "account-private-ref".into();
+    initial.hooks.pre_launch = "private shell command".into();
+    initial.runtime.java_path = "private-java-location".into();
+    initial.runtime.extra_jvm_args = vec!["private-jvm-args".into()];
+    Prompt::new(
+        FrozenTools::build_default(),
+        &HostSummary {
+            os: "macOS".into(),
+            chip: "arm64".into(),
+            memory_mib: 16 * 1024,
+        },
+        Some(&initial),
+        Some("# 整合包目标"),
+        redactor,
+    )
+    .unwrap()
+}
+
+fn reasons(messages: &[Value]) -> Vec<&str> {
+    messages
+        .iter()
+        .filter_map(|message| message["reasoning_content"].as_str())
+        .collect()
+}
+
+#[test]
+fn frozen_tools_and_prefix_remain_byte_identical() {
+    let redactor = Redactor::with_home("");
+    let first = make_prompt(&redactor);
+    let second = Prompt::new(
+        FrozenTools::build_default(),
+        &HostSummary {
+            os: "Windows".into(),
+            chip: "x86_64".into(),
+            memory_mib: 64 * 1024,
+        },
+        None,
+        None,
+        &redactor,
+    )
+    .unwrap();
+    assert_eq!(first.layer1_prefix_bytes(), second.layer1_prefix_bytes());
+    assert_eq!(first.tools_json(), second.tools_json());
+    let tools = FrozenTools::build_default();
+    let array: Vec<Value> = serde_json::from_slice(&tools.tools_json).unwrap();
+    let artifact = array
+        .iter()
+        .find(|tool| tool["function"]["name"] == "artifact__read")
+        .unwrap();
+    assert_eq!(
+        artifact["function"]["parameters"]["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["artifact_id", "limit_lines", "offset_line"]
+    );
+    assert_eq!(
+        artifact["function"]["parameters"]["additionalProperties"],
+        false
+    );
+    assert_eq!(array.len(), 20);
+    let emitted_names: Vec<_> = array
+        .iter()
+        .map(|tool| tool["function"]["name"].as_str().unwrap())
+        .collect();
+    assert!(emitted_names.windows(2).all(|pair| pair[0] < pair[1]));
+    for (command, encoded) in &tools.cmd_to_tool {
+        assert_eq!(encode_tool_name(command), *encoded);
+        assert_eq!(decode_tool_name(encoded).as_ref(), Some(command));
+        assert_eq!(&tools.tool_to_cmd[encoded], command);
+        assert!(encoded
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'));
+    }
+    assert_eq!(
+        decode_tool_name("instance__clone").as_deref(),
+        Some("instance.clone")
+    );
+    assert!(decode_tool_name("instance.clone").is_none());
+    let built = first
+        .messages(&[], ResolvedReasoningPolicy::Omit, None, &redactor)
+        .unwrap();
+    let context = built.messages[1]["content"].as_str().unwrap();
+    assert!(
+        context.contains("macOS") && context.contains("16384") && context.contains("整合包目标")
+    );
+    for forbidden in [
+        "account-private-ref",
+        "private shell command",
+        "private-java-location",
+        "private-jvm-args",
+    ] {
+        assert!(!context.contains(forbidden));
+    }
+}
+
+#[test]
+fn reasoning_policies_preserve_cross_turn_current_turn_or_no_reasoning() {
+    use ReasoningReplayPolicy as Configured;
+    use ResolvedReasoningPolicy as Resolved;
+    let redactor = Redactor::with_home("");
+    let prompt = make_prompt(&redactor);
+    let history = [
+        user("one", "first goal"),
+        reasoning("one", "old thinking", false),
+        call("one", "a", 0),
+        result("one", "a", 0),
+        reply("one", "old answer"),
+        user("two", "new goal"),
+        reasoning("two", "current thinking", false),
+        call("two", "b", 0),
+        call("two", "c", 1),
+        result("two", "c", 1),
+        result("two", "b", 0),
+    ];
+    let auto = resolve_reasoning_policy(&profile(Configured::Auto), true);
+    assert_eq!(auto, Resolved::PreserveAcrossTurnsWithTools);
+    assert_eq!(
+        resolve_reasoning_policy(&profile(Configured::Auto), false),
+        Resolved::Omit
+    );
+    let mut openai = profile(Configured::Auto);
+    openai.model_id = "gpt-4.1".into();
+    assert_eq!(resolve_reasoning_policy(&openai, true), Resolved::Omit);
+    for (policy, expected) in [
+        (auto, vec!["old thinking", "current thinking"]),
+        (
+            resolve_reasoning_policy(&profile(Configured::CurrentUserTurnOnly), true),
+            vec!["current thinking"],
+        ),
+        (
+            resolve_reasoning_policy(&profile(Configured::Omit), true),
+            vec![],
+        ),
+    ] {
+        let messages = prompt
+            .messages(&history, policy, Some("9/10"), &redactor)
+            .unwrap();
+        assert!(!messages.reasoning_context_reset);
+        assert_eq!(reasons(&messages.messages), expected);
+        let n = messages.messages.len();
+        assert_eq!(
+            messages.messages[n - 4]["tool_calls"][0]["function"]["name"],
+            "instance__list"
+        );
+        assert_eq!(messages.messages[n - 3]["tool_call_id"], "b");
+        assert_eq!(messages.messages[n - 2]["tool_call_id"], "c");
+        assert_eq!(messages.messages[n - 1]["content"], "当前目标进度\n9/10");
+    }
+}
+
+#[test]
+fn redacted_reasoning_resets_context_without_sending_original_or_rewritten_thought() {
+    let redactor = Redactor::with_home("");
+    let secret = r#"fake"key\fragment"#;
+    redactor.register("secret", secret);
+    let prompt = make_prompt(&redactor);
+    for (thought, flagged) in [
+        (secret, false),
+        ("<REDACTED:secret>", true),
+        ("marked by storage", true),
+    ] {
+        let history = [
+            user("old", "older goal"),
+            reasoning("old", thought, flagged),
+            call("old", "a", 0),
+            result("old", "a", 0),
+            user("new", secret),
+            reasoning("new", "kept", false),
+            reply("new", "safe reply"),
+        ];
+        let request = build_chat_request(
+            &profile(ReasoningReplayPolicy::Auto),
+            &prompt,
+            &ChatTurn {
+                session_id: "s",
+                turn_id: "new",
+                diary_events: &history,
+                goal_progress: None,
+            },
+            &redactor,
+        )
+        .unwrap();
+        assert!(request.reasoning_context_reset);
+        let messages = request.body["messages"].as_array().unwrap();
+        assert_eq!(reasons(messages), ["kept"]);
+        let encoded = request.body.to_string();
+        assert!(encoded.contains("安全摘要") && encoded.contains("<REDACTED:secret>"));
+        assert!(!encoded.contains("marked by storage") && !encoded.contains("tool_call_id"));
+        assert!(!encoded.contains("fragment"));
+    }
+}
+
+#[test]
+fn outgoing_redaction_runs_before_serializing_nested_json_and_preserves_history() {
+    let redactor = Redactor::with_home(r"C:\Users\张三");
+    let prompt = make_prompt(&redactor);
+    let secret = r#"some"escaped\secret"#;
+    redactor.register("secret", secret);
+    let mut tool_call = call("a", "tool", 0);
+    if let DiaryEvent::ToolCall { arguments, .. } = &mut tool_call {
+        *arguments = json!({"nested": [{ (secret): secret }]});
+    }
+    let mut tool_result = result("a", "tool", 0);
+    if let DiaryEvent::ToolResult { content, .. } = &mut tool_result {
+        *content = json!({"path": r"C:\Users\张三\config", "value": secret});
+    }
+    let history = [user("a", "search"), tool_call, tool_result];
+    let request = build_chat_request(
+        &profile(ReasoningReplayPolicy::Omit),
+        &prompt,
+        &ChatTurn {
+            session_id: "s",
+            turn_id: "a",
+            diary_events: &history,
+            goal_progress: None,
+        },
+        &redactor,
+    )
+    .unwrap();
+    let messages = request.body["messages"].as_array().unwrap();
+    let arguments = messages[3]["tool_calls"][0]["function"]["arguments"]
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(arguments).unwrap(),
+        json!({"nested":[{"<REDACTED:secret>":"<REDACTED:secret>"}]})
+    );
+    let result = messages[4]["content"].as_str().unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(result).unwrap()["path"],
+        r"<USER_HOME>\config"
+    );
+    assert!(serde_json::to_string(&history).unwrap().contains("escaped"));
+}
+
+#[test]
+fn compaction_is_closed_keeps_four_turns_and_replays_six_field_card() {
+    let mut events = Vec::new();
+    for turn in ["1", "2", "3", "4", "5"] {
+        events.push(user(turn, turn));
+        events.push(reply(turn, turn));
+    }
+    events.push(call("5", "x", 0));
+    assert!(!is_closed_tool_boundary(&events));
+    assert!(build_compaction_plan(&events, card(), KEEP_RECENT_USER_TURNS).is_err());
+    events.push(result("5", "x", 0));
+    assert!(is_closed_tool_boundary(&events));
+    let summary = card();
+    let checkpoint = build_compaction_plan(&events, summary.clone(), KEEP_RECENT_USER_TURNS)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(&checkpoint, DiaryEvent::Compaction {
+        compacted_through_seq: 1, summary_card, ..
+    } if summary_card == &summary));
+    let encoded = serde_json::to_value(&summary).unwrap();
+    assert_eq!(encoded.as_object().unwrap().len(), 6);
+    let mut missing = encoded.as_object().unwrap().clone();
+    missing.remove("active_clone");
+    assert!(
+        serde_json::from_value::<crate::compaction::WorkingMemoryCard>(Value::Object(missing))
+            .is_err()
+    );
+    events.push(checkpoint);
+    assert!(
+        build_compaction_plan(&events, card(), KEEP_RECENT_USER_TURNS)
+            .unwrap()
+            .is_none()
+    );
+    events.push(user("6", "6"));
+    assert!(matches!(
+        build_compaction_plan(&events, card(), KEEP_RECENT_USER_TURNS).unwrap(),
+        Some(DiaryEvent::Compaction {
+            compacted_through_seq: 3,
+            ..
+        })
+    ));
+    let redactor = Redactor::with_home("");
+    let prompt = make_prompt(&redactor);
+    let messages = prompt
+        .messages(&events, ResolvedReasoningPolicy::Omit, None, &redactor)
+        .unwrap()
+        .messages;
+    assert!(messages[2]["content"]
+        .as_str()
+        .unwrap()
+        .contains("tried_and_failed"));
+    let kept: Vec<_> = messages
+        .iter()
+        .filter(|message| message["role"] == "user")
+        .map(|message| message["content"].as_str().unwrap())
+        .collect();
+    assert_eq!(kept, ["2", "3", "4", "5", "6"]);
+    events.push(result("5", "x", 0));
+    assert!(!is_closed_tool_boundary(&events));
+    assert!(!should_compact(77, 100));
+    assert!(should_compact(78, 100));
+    assert!(!should_compact(usize::MAX, 0));
+}
+
+#[test]
+fn loop_guard_soft_stops_at_sixty_extends_thirty_and_stops_on_four_equal_failures() {
+    let mut guard = LoopGuard::default();
+    for _ in 0..59 {
+        assert_eq!(guard.record_tool_turn(None), None);
+    }
+    assert_eq!(
+        guard.record_tool_turn(None),
+        Some(LoopStopReason::SoftTurnLimit)
+    );
+    guard.grant_extra_turns(30);
+    assert_eq!(guard.stop_reason(), None);
+    for _ in 0..29 {
+        assert_eq!(guard.record_tool_turn(None), None);
+    }
+    assert_eq!(
+        guard.record_tool_turn(None),
+        Some(LoopStopReason::SoftTurnLimit)
+    );
+
+    let mut guard = LoopGuard::default();
+    let failure = ToolFailure::new(
+        "mod.install",
+        json!({"b": 2, "a": {"y": 1, "x": true}}),
+        "INCOMPATIBLE",
+    )
+    .unwrap();
+    assert_eq!(guard.record_tool_turn(Some(failure.clone())), None);
+    assert_eq!(guard.record_tool_turn(None), None);
+    for _ in 0..3 {
+        assert_eq!(guard.record_tool_turn(Some(failure.clone())), None);
+    }
+    let equal = ToolFailure::new(
+        "mod.install",
+        json!({"a": {"x": true, "y": 1}, "b": 2}),
+        "INCOMPATIBLE",
+    )
+    .unwrap();
+    assert_eq!(
+        guard.record_tool_turn(Some(equal)),
+        Some(LoopStopReason::NoProgressEarlyStop)
+    );
+}

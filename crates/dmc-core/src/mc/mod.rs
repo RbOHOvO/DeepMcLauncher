@@ -9,6 +9,8 @@
 //! - [`launcher`]：跨平台 JVM 命令行拼装（`command`）、50ms 批脱敏日志流（`log_stream`）与进程生命周期管理
 //! - [`saves`]：存档列表、ZIP 备份与还原，以及实例子目录定位
 
+/// 物理隔离副本的创建、试跑标记与合并。
+pub mod clones;
 pub mod launcher;
 pub mod loaders;
 pub mod manifest;

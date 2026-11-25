@@ -46,6 +46,29 @@ pub enum Instance {
         #[arg(long, default_value = "")]
         loader_version: String,
     },
+    /// 创建物理隔离测试副本。
+    Clone {
+        /// 源实例标识。
+        instance_id: String,
+    },
+    /// 比较副本与正式实例的文件。
+    Diff {
+        /// 副本标识。
+        clone_id: String,
+    },
+    /// 将副本变更应用到正式实例。
+    Apply {
+        /// 副本标识。
+        clone_id: String,
+        /// 明确允许覆盖正式实例中的冲突文件。
+        #[arg(long)]
+        force: bool,
+    },
+    /// 销毁闲置的隔离副本。
+    Discard {
+        /// 副本标识。
+        clone_id: String,
+    },
     /// 请求通过桌面审批删除实例。
     Delete {
         /// 实例标识。
@@ -68,6 +91,19 @@ impl Instance {
                 "instance.create",
                 json!({"id": id, "name": name, "mc_version": mc_version, "loader": loader, "loader_version": loader_version}),
             ),
+            Self::Clone { instance_id } => {
+                request("instance.clone", json!({"instance_id": instance_id}))
+            }
+            Self::Diff { clone_id } => {
+                request("instance.diff_clone", json!({"clone_id": clone_id}))
+            }
+            Self::Apply { clone_id, force } => request(
+                "instance.apply_clone",
+                json!({"clone_id": clone_id, "force_overwrite_conflicts": force}),
+            ),
+            Self::Discard { clone_id } => {
+                request("instance.discard_clone", json!({"clone_id": clone_id}))
+            }
             Self::Delete { instance_id } => {
                 request("instance.delete", json!({"instance_id": instance_id}))
             }

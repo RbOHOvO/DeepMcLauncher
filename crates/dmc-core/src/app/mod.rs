@@ -16,6 +16,7 @@ mod java_tools;
 mod launch;
 mod m2_content;
 mod m2_storage;
+mod m3_clones;
 
 use std::fmt;
 use std::path::PathBuf;

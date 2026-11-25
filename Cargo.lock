@@ -511,11 +511,24 @@ dependencies = [
 name = "dmc-ai"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
+ "axum",
+ "chrono",
  "dmc-core",
+ "futures-util",
+ "hex",
+ "rand 0.8.8",
+ "reqwest",
+ "schemars",
  "serde",
  "serde_json",
+ "sha2",
+ "tempfile",
  "tokio",
+ "tokio-util",
  "tracing",
+ "ulid",
+ "url",
 ]
 
 [[package]]

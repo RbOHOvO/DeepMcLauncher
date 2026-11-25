@@ -73,25 +73,6 @@ impl AppCore {
         m2_blocking(move || manager.preflight_rollback(&root, &id, &trash)).await
     }
 
-    /// 由快照管理器持实例写锁回滚，并按调用方选择处理缺失文件。
-    pub async fn rollback_instance_snapshot(
-        &self,
-        instance_id: &str,
-        snapshot_id: &str,
-        skip_missing: bool,
-    ) -> DmcResult<()> {
-        let root = self.m2_root(instance_id)?;
-        self.snapshot_manager()
-            .rollback_snapshot(
-                &root,
-                instance_id,
-                snapshot_id,
-                &self.trash_store()?,
-                skip_missing,
-            )
-            .await
-    }
-
     /// 预检并恢复中断写入，兼容 Wave 1 的实例配置日志。
     pub async fn recover_instance_pending_op(
         &self,
@@ -395,3 +376,6 @@ fn instance_backup(root: &Path, input: &Path) -> DmcResult<PathBuf> {
     }
     Ok(path)
 }
+
+#[path = "../storage/snapshots_guard/app.rs"]
+mod guarded_rollback;

@@ -5,6 +5,9 @@
 
 /// 桌面本机 HTTP API 的私有端点文件。
 pub mod api_endpoint;
+
+/// 按会话隔离并分页读取脱敏产物。
+pub mod artifacts;
 pub mod config;
 pub mod db;
 pub mod hash;
@@ -21,6 +24,8 @@ pub mod trash;
 pub mod workspace;
 
 pub use api_endpoint::*;
+/// 脱敏产物存储、摘要与分页类型。
+pub use artifacts::*;
 pub use config::ConfigStore;
 pub use db::{AppDb, TrashEntryRecord, ZhModRecord, ZhModSearchHit};
 pub use hash::{
@@ -33,10 +38,146 @@ pub use instances::{
 pub use locks::{validate_id, AppLock, InstanceLockManager};
 pub use paths::FsPaths;
 
-pub use snapshots::*;
+pub use snapshots::{
+    clear_pending_op, write_pending_op, GuardedRollbackOutcome, PendingOpItem, PendingOpJournal,
+    PendingOpRecoveryOutcome, SnapshotConfigEntry, SnapshotManager, SnapshotManifest,
+    SnapshotModEntry, SnapshotSummary,
+};
 pub use trash::*;
 pub use workspace::*;
 
 #[cfg(test)]
 #[path = "tests/m2_storage.rs"]
 mod m2_storage;
+
+/// 隔离副本复用的句柄绑定 I/O 和回收区事务。
+pub(crate) mod clone_io {
+    use std::fs::{File, Metadata};
+    use std::path::Path;
+    use std::rc::Rc;
+
+    use super::{api_endpoint, metadata_dir::MetadataDir, paths, snapshots_io, workspace};
+    use super::{SnapshotModEntry, TrashStore};
+    use crate::{DmcError, DmcResult};
+
+    /// 校验副本或正式实例的完整目录链。
+    pub(crate) fn check_root(data_root: &Path, group: &str, id: &str) -> DmcResult<()> {
+        let data = Rc::new(MetadataDir::open(data_root)?);
+        let group = Rc::new(data.child(group)?);
+        group.child(id)?;
+        Ok(())
+    }
+
+    /// 判断软链或 Windows 重解析点。
+    pub(crate) fn is_link(meta: &Metadata) -> bool {
+        paths::is_link(meta)
+    }
+
+    /// 建立私有目录树。
+    pub(crate) fn ensure_tree(root: &Path, children: &[&str]) -> DmcResult<()> {
+        paths::ensure_tree(root, children)
+    }
+
+    /// 同步目录发布或删除。
+    pub(crate) fn sync_dir(path: &Path) -> DmcResult<()> {
+        paths::sync_dir(path)
+    }
+
+    /// 删除已校验的副本目录及其内容。
+    pub(crate) fn remove_dir(path: &Path) -> DmcResult<()> {
+        paths::remove_dir_all_resilient(path)?;
+        Ok(())
+    }
+
+    /// 使用实例沙盒和父目录句柄打开普通文件。
+    pub(crate) fn open(root: &Path, rel: &str) -> DmcResult<Option<(File, u64)>> {
+        workspace::open_target(root, rel)
+    }
+
+    /// 通过同一沙盒计算当前文件的指纹。
+    pub(crate) fn sha(root: &Path, rel: &str) -> DmcResult<Option<String>> {
+        workspace::current_sha(root, rel)
+    }
+
+    /// 读取版本配置的有界原始字节。
+    pub(crate) fn read_config(root: &Path) -> DmcResult<Vec<u8>> {
+        workspace::target(root, "instance.toml", false)?.read(snapshots_io::MAX_CONFIG_BYTES)
+    }
+
+    /// 原子写入副本元数据或版本配置。
+    pub(crate) fn replace_meta(root: &Path, name: &str, bytes: &[u8]) -> DmcResult<()> {
+        MetadataDir::open(root)?.replace(name, bytes)
+    }
+
+    /// 有界读取副本的独立生命周期元数据。
+    pub(crate) fn read_meta(root: &Path, name: &str, limit: u64) -> DmcResult<Vec<u8>> {
+        MetadataDir::open(root)?.read_bounded(name, limit)
+    }
+
+    /// 原子发布已完成的私有副本。
+    pub(crate) fn publish(parent: &Path, temporary: &str, name: &str) -> DmcResult<()> {
+        MetadataDir::open(parent)?.publish(temporary, name)
+    }
+
+    /// 保证回收记录的准备与正式实例提交期间无淘汰插入。
+    pub(crate) fn with_trash<T>(
+        trash: &TrashStore,
+        commit: impl FnOnce() -> DmcResult<T>,
+    ) -> DmcResult<T> {
+        let _guard = trash.lock()?;
+        commit()
+    }
+
+    /// 在改动正式目标前持久保存旧态供中断恢复。
+    pub(crate) fn backup(
+        trash: &TrashStore,
+        root: &Path,
+        id: &str,
+        rel: &str,
+        hash: String,
+        has_remote_source: bool,
+    ) -> DmcResult<String> {
+        let (mut file, size_bytes) =
+            open(root, rel)?.ok_or_else(|| DmcError::instance_busy("目标文件在备份前已变更。"))?;
+        let entry = SnapshotModEntry {
+            rel_path: rel.to_owned(),
+            sha256: hash,
+            size_bytes,
+            has_remote_source,
+            remote_url: None,
+        };
+        trash.backup(id, &entry, &mut file)
+    }
+
+    /// 经已验证的打开句柄复制，指纹吻合后才发布。
+    pub(crate) fn replace_file(
+        root: &Path,
+        rel: &str,
+        source: &mut File,
+        sha: &str,
+    ) -> DmcResult<()> {
+        api_endpoint::copy_verified(&workspace::target(root, rel, true)?, source, sha)
+    }
+
+    /// 在副本模组目录内原子改名，不覆盖已有模组。
+    pub(crate) fn rename_mod(root: &Path, from: &str, to: &str) -> DmcResult<()> {
+        let root = Rc::new(MetadataDir::open(root)?);
+        let mods = root.child("mods")?;
+        let (from, to) = (from.strip_prefix("mods/"), to.strip_prefix("mods/"));
+        match (from, to) {
+            (Some(from), Some(to)) if !from.contains('/') && !to.contains('/') => {
+                mods.publish(from, to)
+            }
+            _ => Err(DmcError::sandbox_violation("无效的副本模组路径。")),
+        }
+    }
+
+    /// 经已验证的父目录句柄删除玩家文件。
+    pub(crate) fn unlink(root: &Path, rel: &str) -> DmcResult<()> {
+        workspace::target(root, rel, false)?.unlink()
+    }
+}
+
+#[cfg(test)]
+#[path = "tests/m3_artifacts.rs"]
+mod m3_artifacts;

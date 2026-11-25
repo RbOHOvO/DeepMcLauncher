@@ -4,37 +4,32 @@
 //! M3 将在此落地只追加 JSONL 日记本、`BTreeMap` 冻结工具表、`ReasoningReplayPolicy`、
 //! `artifact.read` 大产物分页回读、闭合边界压缩与 60 轮软熔断。
 
-use std::sync::Arc;
+/// 闭合边界压缩与任务熔断。
+pub mod compaction;
+/// 会话 JSONL 事件与追加写入。
+pub mod diary;
+/// 会话恢复、合成结账与历史分叉。
+pub mod diary_resume;
+/// OpenAI 兼容模型请求与流式客户端。
+pub mod llm;
+/// 流式响应、思考标签及工具调用解析。
+pub mod llm_sse;
+/// 三段提示与思考回放策略。
+pub mod prompt;
+/// 冻结核心工具表与参数定义。
+pub mod tools;
+/// 连续修订段撤回与文件指纹复核。
+pub mod undo;
 
-use dmc_core::AppCore;
+/// 工作台交互卡片及反馈接口。
+pub mod cards;
+/// 只追加会话与流式智能体运行循环。
+pub mod runtime;
+/// 目标隔离的工具批次调度。
+pub mod scheduler;
 
-/// 内置 AI 工作台门面骨架（M3 补全会话循环、工具调度与隔离副本自愈闭环）。
-#[derive(Debug, Clone)]
-pub struct AiWorkbench {
-    core: Arc<AppCore>,
-}
-
-impl AiWorkbench {
-    /// 绑定底层 `AppCore` 实例创建 AI 工作台门面。
-    pub fn new(core: Arc<AppCore>) -> Self {
-        Self { core }
-    }
-
-    /// 获取底层 `AppCore` 共享句柄（用于通过核心能力读写实例与调度任务）。
-    pub fn core(&self) -> &Arc<AppCore> {
-        &self.core
-    }
-}
+/// 内置 AI 工作台门面。
+pub use runtime::AiWorkbench;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn workbench_wraps_app_core() {
-        let core = Arc::new(AppCore::with_defaults());
-        let workbench = AiWorkbench::new(Arc::clone(&core));
-        let cfg = workbench.core().config_snapshot().await;
-        assert_eq!(cfg.schema_version, 1);
-    }
-}
+mod tests;

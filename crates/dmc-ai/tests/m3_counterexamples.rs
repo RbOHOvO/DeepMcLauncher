@@ -1,0 +1,515 @@
+//! 离线发版反例、真实提交后取消、同目标屏障和五出口脱敏。
+
+mod common;
+#[path = "common/redaction.rs"]
+mod redaction;
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+use async_trait::async_trait;
+use dmc_ai::cards::{AiCard, FeedbackChannel, FeedbackReply, FeedbackRequest};
+use dmc_ai::diary::{DiaryEvent, FeedbackDecision, SessionScope, ToolResultStatus};
+use dmc_ai::diary_resume::{read_session, ResumedSession};
+use dmc_ai::llm_sse::StreamToolCall;
+use dmc_ai::scheduler::{ToolBatch, ToolBatchOutcome, ToolBatchScheduler};
+use dmc_ai::tools::FrozenTools;
+use dmc_ai::undo::{TurnUndoOutcome, TurnUndoTracker, EXTERNAL_WRITE_HINT};
+use dmc_ai::AiWorkbench;
+use dmc_core::mc::clones::CloneVerificationStatus;
+use dmc_core::{AppCore, DmcResult, ErrorCode};
+use serde_json::{json, Value};
+use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
+
+use common::{call, Fixture};
+
+const SETTINGS: &str = "config/settings.toml";
+const INSTANCE: &str = "fixture-instance";
+
+fn scheduler(core: &Arc<AppCore>) -> ToolBatchScheduler {
+    ToolBatchScheduler::new(Arc::clone(core), FrozenTools::build_default())
+}
+
+fn session(core: &Arc<AppCore>, id: &str) -> ResumedSession {
+    AiWorkbench::new(Arc::clone(core))
+        .open_or_create_session(&SessionScope::Global, id)
+        .unwrap()
+}
+
+async fn batch(
+    scheduler: &ToolBatchScheduler,
+    session: &mut ResumedSession,
+    id: &str,
+    turn: &str,
+    calls: &[StreamToolCall],
+    tracker: &mut TurnUndoTracker,
+    cancel: CancellationToken,
+) -> ToolBatchOutcome {
+    scheduler
+        .run_batch(
+            ToolBatch {
+                session_id: id,
+                turn_id: turn,
+                calls,
+            },
+            &mut session.diary,
+            tracker,
+            cancel,
+        )
+        .await
+        .unwrap()
+}
+
+fn edit(old: &str, new: &str) -> StreamToolCall {
+    call(
+        0,
+        "workspace.edit",
+        json!({"instance_id": INSTANCE, "rel_path": SETTINGS, "old": old, "new": new}),
+    )
+}
+
+fn tool(event: &DiaryEvent) -> (usize, ToolResultStatus, bool, &Value) {
+    let DiaryEvent::ToolResult {
+        call_index,
+        status,
+        synthetic,
+        content,
+        ..
+    } = event
+    else {
+        panic!("预期工具结账");
+    };
+    (*call_index, *status, *synthetic, content)
+}
+
+fn read(root: &Path, relative: &str) -> String {
+    fs::read_to_string(root.join(relative)).unwrap()
+}
+
+#[tokio::test]
+async fn counterexample_1_interleaved_three_writes_disable_undo_and_preserve_manual_edit() {
+    let f = Fixture::new();
+    let root = f.instance(INSTANCE).await;
+    let core = &f.core;
+    let sched = scheduler(core);
+    let mut session = session(core, "interleaved");
+    let mut tracker = TurnUndoTracker::new("turn");
+    let first = batch(
+        &sched,
+        &mut session,
+        "interleaved",
+        "turn",
+        &[edit("0", "1")],
+        &mut tracker,
+        CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(tool(&first.results[0]).1, ToolResultStatus::Ok);
+    let mut second = edit("1", "3");
+    second.id = "call_second".into();
+    core.workspace_write(INSTANCE, "config/player.toml", "player = true")
+        .await
+        .unwrap();
+    let later = batch(
+        &sched,
+        &mut session,
+        "interleaved",
+        "turn",
+        &[second],
+        &mut tracker,
+        CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(tool(&later.results[0]).1, ToolResultStatus::Ok);
+    let mut anchor = tracker.turn_ref(INSTANCE).unwrap().clone();
+    assert!(anchor.interrupted_by_external_write);
+    assert_eq!(
+        AiWorkbench::new(Arc::clone(core))
+            .undo_turn(&mut anchor)
+            .await
+            .unwrap(),
+        TurnUndoOutcome::InterruptedByExternalWrite {
+            message: EXTERNAL_WRITE_HINT.into()
+        }
+    );
+    assert_eq!(core.load_instance(INSTANCE).unwrap().mutation_rev, 3);
+    assert_eq!(read(&root, "config/player.toml"), "player = true");
+    assert_eq!(read(&root, SETTINGS), "value = 3");
+}
+
+#[tokio::test]
+async fn counterexample_2_external_notepad_edit_fingerprint_blocks_undo_and_clean_undo_succeeds() {
+    let f = Fixture::new();
+    let root = f.instance(INSTANCE).await;
+    let sched = scheduler(&f.core);
+    let mut session = session(&f.core, "fingerprint");
+    let wb = AiWorkbench::new(Arc::clone(&f.core));
+    let mut tracker = TurnUndoTracker::new("first");
+    let outcome = batch(
+        &sched,
+        &mut session,
+        "fingerprint",
+        "first",
+        &[edit("0", "1")],
+        &mut tracker,
+        CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(tool(&outcome.results[0]).1, ToolResultStatus::Ok);
+    let mut anchor = tracker.turn_ref(INSTANCE).unwrap().clone();
+    assert!(!anchor.interrupted_by_external_write);
+    let metadata = read(&root, "instance.toml");
+    fs::write(root.join(SETTINGS), "value = 2 # notepad").unwrap();
+    assert!(matches!(
+        wb.undo_turn(&mut anchor).await.unwrap(),
+        TurnUndoOutcome::InterruptedByExternalWrite { .. }
+    ));
+    assert_eq!(read(&root, SETTINGS), "value = 2 # notepad");
+    assert_eq!(read(&root, "instance.toml"), metadata);
+    assert!(!root.join(".dmc/pending_op.json").exists());
+    let mut tracker = TurnUndoTracker::new("second");
+    for (n, (old, new)) in [("2", "3"), ("3", "4")].into_iter().enumerate() {
+        let mut edit = edit(old, new);
+        edit.id = format!("clean_{n}");
+        let outcome = batch(
+            &sched,
+            &mut session,
+            "fingerprint",
+            "second",
+            &[edit],
+            &mut tracker,
+            CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(tool(&outcome.results[0]).1, ToolResultStatus::Ok);
+    }
+    let mut anchor = tracker.turn_ref(INSTANCE).unwrap().clone();
+    assert_eq!((anchor.base_rev, anchor.last_rev), (1, 3));
+    assert_eq!(
+        wb.undo_turn(&mut anchor).await.unwrap(),
+        TurnUndoOutcome::RolledBack
+    );
+    assert_eq!(read(&root, SETTINGS), "value = 2 # notepad");
+    assert_eq!(f.core.load_instance(INSTANCE).unwrap().mutation_rev, 4);
+}
+
+struct WaitForFeedback {
+    root: PathBuf,
+    reached: Arc<Notify>,
+}
+
+#[async_trait]
+impl FeedbackChannel for WaitForFeedback {
+    async fn request_feedback(
+        &self,
+        req: FeedbackRequest,
+        cancel: CancellationToken,
+    ) -> DmcResult<FeedbackReply> {
+        let AiCard::CloneDiff(card) = req.card else {
+            panic!("预期副本勾选卡")
+        };
+        assert_eq!(read(&self.root, SETTINGS), "value = 1");
+        assert_eq!(
+            card.selection.verification_status,
+            CloneVerificationStatus::VerifiedFull
+        );
+        assert_eq!(
+            card.evaluate_selection(Some(&[])).verification_status,
+            CloneVerificationStatus::UnverifiedPartialSelection
+        );
+        assert_eq!(
+            card.evaluate_selection(Some(&[])).warning_zh.as_deref(),
+            Some("当前部分选择未经试启动验证")
+        );
+        self.reached.notify_one();
+        cancel.cancelled().await;
+        Ok(FeedbackReply::new(FeedbackDecision::Cancelled))
+    }
+}
+
+#[tokio::test]
+async fn counterexample_3_partial_commit_then_cancel_preserves_ok_and_closes_pending_cancelled() {
+    let f = Fixture::new();
+    let root = f.instance(INSTANCE).await;
+    let clone = f.core.create_instance_clone(INSTANCE).await.unwrap();
+    f.core
+        .workspace_write_clone(INSTANCE, &clone.clone_id, "config/extra.toml", "extra = 1")
+        .await
+        .unwrap();
+    let db = f.core.db().unwrap();
+    db.insert_run_starting("verified_trial", INSTANCE, Some(&clone.clone_id))
+        .unwrap();
+    db.record_run_starting_pid("verified_trial", std::process::id())
+        .unwrap();
+    db.mark_run_exited("verified_trial").unwrap();
+    f.core
+        .mark_clone_trial_verified(&clone.clone_id, "verified_trial")
+        .await
+        .unwrap();
+    let reached = Arc::new(Notify::new());
+    let sched = scheduler(&f.core).with_feedback_channel(Arc::new(WaitForFeedback {
+        root: root.clone(),
+        reached: Arc::clone(&reached),
+    }));
+    let mut session = session(&f.core, "cancel");
+    let mut tracker = TurnUndoTracker::new("turn");
+    let cancel = CancellationToken::new();
+    let calls = [
+        edit("0", "1"),
+        call(
+            1,
+            "instance.apply_clone",
+            json!({"clone_id": clone.clone_id}),
+        ),
+        call(
+            2,
+            "workspace.read",
+            json!({"instance_id": INSTANCE, "rel_path": SETTINGS}),
+        ),
+    ];
+    let outcome = batch(
+        &sched,
+        &mut session,
+        "cancel",
+        "turn",
+        &calls,
+        &mut tracker,
+        cancel.clone(),
+    );
+    let cancel_when_waiting = async {
+        tokio::time::timeout(Duration::from_secs(8), reached.notified())
+            .await
+            .unwrap();
+        cancel.cancel();
+    };
+    let (outcome, ()) = tokio::join!(outcome, cancel_when_waiting);
+    assert_eq!(outcome.stopped, Some(FeedbackDecision::Cancelled));
+    assert_eq!(tool(&outcome.results[0]).1, ToolResultStatus::Ok);
+    assert!(!tool(&outcome.results[0]).2);
+    for event in &outcome.results[1..] {
+        assert_eq!(
+            (tool(event).1, tool(event).2),
+            (ToolResultStatus::Cancelled, true)
+        );
+    }
+    let events = read_session(session.diary.path()).unwrap();
+    let cancelled = events
+        .iter()
+        .position(|event| {
+            matches!(
+                event,
+                DiaryEvent::FeedbackResolved {
+                    decision: FeedbackDecision::Cancelled,
+                    ..
+                }
+            )
+        })
+        .unwrap();
+    let first_result = events
+        .iter()
+        .position(|event| matches!(event, DiaryEvent::ToolResult { .. }))
+        .unwrap();
+    assert!(cancelled < first_result);
+    assert!(events
+        .iter()
+        .any(|event| matches!(event, DiaryEvent::TurnSnapshotRef(anchor)
+        if anchor.last_rev == 1 && !anchor.interrupted_by_external_write)));
+    drop(session);
+    let resumed = AiWorkbench::new(Arc::clone(&f.core))
+        .resume_session(&SessionScope::Global, "cancel")
+        .unwrap();
+    assert_eq!(resumed.events, events);
+    assert_eq!(read(&root, SETTINGS), "value = 1");
+    assert!(!root.join("config/extra.toml").exists());
+    assert!(f.core.diff_instance_clone(&clone.clone_id).await.is_ok());
+}
+
+#[tokio::test]
+async fn counterexample_4_active_and_starting_runs_block_ai_writes_and_undo() {
+    let f = Fixture::new();
+    let root = f.instance(INSTANCE).await;
+    let sched = scheduler(&f.core);
+    let mut s = session(&f.core, "busy");
+    let mut tracker = TurnUndoTracker::new("before");
+    let out = batch(
+        &sched,
+        &mut s,
+        "busy",
+        "before",
+        &[edit("0", "1")],
+        &mut tracker,
+        CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(tool(&out.results[0]).1, ToolResultStatus::Ok);
+    let mut anchor = tracker.turn_ref(INSTANCE).unwrap().clone();
+    let db = f.core.db().unwrap();
+    db.insert_run_starting("running_jvm", INSTANCE, None)
+        .unwrap();
+    let pid = std::process::id();
+    let start = dmc_core::mc::launcher::query_proc_start_time_ns(pid).unwrap();
+    db.mark_run_running("running_jvm", pid, start).unwrap();
+    db.insert_run_starting("starting_jvm", INSTANCE, None)
+        .unwrap();
+    drop(s);
+    drop(sched);
+    let Fixture { temp, core } = f;
+    drop(core);
+    let core = Arc::new(AppCore::open(Fixture::paths(&temp)).unwrap());
+    let offline = dmc_core::commands::CommandDispatcher::new(
+        (*core).clone(),
+        dmc_core::commands::DispatchChannel::OfflineCli,
+    );
+    let wb = AiWorkbench::new(Arc::clone(&core));
+    let mut s = session(&core, "busy");
+    let sched = scheduler(&core);
+    for run in ["running_jvm", "starting_jvm"] {
+        let mut tracker = TurnUndoTracker::new(run);
+        let out = batch(
+            &sched,
+            &mut s,
+            "busy",
+            run,
+            &[edit("1", "2")],
+            &mut tracker,
+            CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(tool(&out.results[0]).3["error"]["code"], "INSTANCE_BUSY");
+        assert_eq!(
+            wb.undo_turn(&mut anchor).await.unwrap_err().code,
+            ErrorCode::InstanceBusy
+        );
+        for (command, params) in [
+            (
+                "workspace.edit",
+                json!({
+                    "instance_id": INSTANCE, "rel_path": SETTINGS, "old": "1", "new": "2",
+                }),
+            ),
+            (
+                "snapshot.rollback",
+                json!({
+                    "instance_id": INSTANCE, "snapshot_id": anchor.snapshot_id,
+                }),
+            ),
+        ] {
+            let error = offline
+                .dispatch(
+                    dmc_core::CallRequest {
+                        command: command.into(),
+                        params,
+                        confirm_token: None,
+                    },
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, ErrorCode::InstanceBusy);
+        }
+        assert_eq!(read(&root, SETTINGS), "value = 1");
+        assert_eq!(core.load_instance(INSTANCE).unwrap().mutation_rev, 1);
+        core.db().unwrap().mark_run_exited(run).unwrap();
+    }
+    assert_eq!(
+        wb.undo_turn(&mut anchor).await.unwrap(),
+        TurnUndoOutcome::RolledBack
+    );
+}
+
+#[tokio::test]
+async fn scheduler_parallel_reads_and_same_target_write_barrier_preserve_call_index_order() {
+    let f = Fixture::new();
+    let root = f.instance(INSTANCE).await;
+    let clone = f.core.create_instance_clone(INSTANCE).await.unwrap();
+    let gate = f
+        .core
+        .instance_locks()
+        .acquire_for_clone(&clone.clone_id, f.core.db().unwrap())
+        .await
+        .unwrap();
+    let mut signals = f.core.events().subscribe();
+    let calls = [
+        call(
+            0,
+            "instance.diff_clone",
+            json!({"clone_id": clone.clone_id}),
+        ),
+        call(
+            1,
+            "workspace.read",
+            json!({"instance_id": INSTANCE, "rel_path": SETTINGS}),
+        ),
+        call(
+            2,
+            "workspace.edit",
+            json!({"instance_id": INSTANCE, "rel_path": SETTINGS, "old": "0", "new": "1"}),
+        ),
+        call(
+            3,
+            "workspace.read",
+            json!({"instance_id": INSTANCE, "rel_path": SETTINGS}),
+        ),
+        call(4, "instance.list", json!({})),
+    ];
+    let mut session = session(&f.core, "barrier");
+    let sched = scheduler(&f.core);
+    let mut tracker = TurnUndoTracker::new("turn");
+    let future = batch(
+        &sched,
+        &mut session,
+        "barrier",
+        "turn",
+        &calls,
+        &mut tracker,
+        CancellationToken::new(),
+    );
+    let release = async {
+        let received = tokio::time::timeout(Duration::from_secs(8), async {
+            let mut received = Vec::new();
+            while received.len() < 2 {
+                let event = signals.recv().await.unwrap();
+                if event.topic == "ai.tool_settled" {
+                    received.push(event.payload["call_index"].as_u64().unwrap());
+                }
+            }
+            received
+        })
+        .await
+        .unwrap();
+        assert!(
+            received.contains(&1) && received.contains(&4),
+            "{received:?}"
+        );
+        assert_eq!(read(&root, SETTINGS), "value = 0");
+        drop(gate);
+    };
+    let (outcome, ()) = tokio::join!(future, release);
+    for (index, event) in outcome.results.iter().enumerate() {
+        assert_eq!(
+            (tool(event).0, tool(event).1),
+            (index, ToolResultStatus::Ok)
+        );
+    }
+    assert_eq!(tool(&outcome.results[1]).3, "value = 0");
+    assert_eq!(tool(&outcome.results[3]).3, "value = 1");
+    let events = read_session(session.diary.path()).unwrap();
+    let order: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            DiaryEvent::ToolResult { call_index, .. } => Some(*call_index),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(order, [0, 1, 2, 3, 4]);
+}
+
+#[tokio::test]
+async fn counterexample_6_five_exit_redaction_and_artifact_session_isolation() {
+    redaction::verify().await;
+}

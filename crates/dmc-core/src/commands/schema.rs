@@ -7,7 +7,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::content::search::ContentSearchRequest;
-use crate::mc::InstanceSubdirKind;
+use crate::mc::{clones::CloneApplyRequest, InstanceSubdirKind};
 use crate::{
     AppConfig, CommandSchemaMap, DmcError, DmcResult, GameSpec, HooksSpec, InstanceAccountSpec,
     InstanceConfig, LoaderKind, MirrorSettings, NetworkSettings, RuntimeSpec, UiSettings,
@@ -15,15 +15,16 @@ use crate::{
 
 use super::handlers::*;
 use super::handlers_content::*;
+use super::handlers_m3::*;
 use super::{canonical_json, Invocation};
 
 macro_rules! commands {
-    ($($id:literal, $description:literal, $risk:literal, $offline:literal, $params:ty => $handler:ident;)*) => {
+    ($($id:literal, $description:literal, $risk:literal, $offline:literal, $params:ty => $handler:ident $(/ $clone_params:ty => $clone_handler:ident)?;)*) => {
+        /// 从注册表解析参数并派发命令。
         pub(super) async fn execute(ctx: Invocation<'_>) -> DmcResult<Value> {
             match ctx.request.command.as_str() {
                 $($id => {
-                    let params: $params = decode(ctx.request.params.clone())?;
-                    $handler(ctx, params).await
+                    run!{ctx, $params => $handler $(/ $clone_params => $clone_handler)?}
                 })*
                 command => Err(unknown(command)),
             }
@@ -33,7 +34,7 @@ macro_rules! commands {
         pub fn export_command_schemas(filter: Option<&str>) -> DmcResult<CommandSchemaMap> {
             let mut schemas = CommandSchemaMap::new();
             $(if filter.is_none_or(|command| command == $id) {
-                schemas.insert($id.into(), entry::<$params>($id, $description, $risk, $offline));
+                schemas.insert($id.into(), entry::<schema_type!($params $(, $clone_params)?)>($id, $description, $risk, $offline));
             })*
             if let Some(command) = filter.filter(|_| schemas.is_empty()) {
                 return Err(unknown(command));
@@ -43,8 +44,39 @@ macro_rules! commands {
     };
 }
 
+// 保留原有正式实例处理器。显式的空副本标识与省略该字段等效。
+macro_rules! run {
+    ($ctx:ident, $params:ty => $handler:ident) => {{
+        let params = decode::<$params>($ctx.request.params.clone())?;
+        $handler($ctx, params).await
+    }};
+    ($ctx:ident, $params:ty => $handler:ident / $clone_params:ty => $clone_handler:ident) => {{
+        let mut args = $ctx.request.params.clone();
+        if args.get("clone_id").is_some_and(|id| !id.is_null()) {
+            let params = decode::<$clone_params>(args)?;
+            $clone_handler($ctx, params).await
+        } else {
+            args.as_object_mut()
+                .expect("已验证参数是对象")
+                .remove("clone_id");
+            let params = decode::<$params>(args)?;
+            $handler($ctx, params).await
+        }
+    }};
+}
+
+macro_rules! schema_type {
+    ($params:ty) => {
+        $params
+    };
+    ($params:ty, $clone_params:ty) => {
+        $clone_params
+    };
+}
+
 commands! {
     "app.status", "读取应用能力快照", "safe", true, Empty => status;
+    "artifact.read", "读取当前会话内的脱敏产物", "safe", true, ReadArtifact => read_artifact;
     "auth.create_offline", "创建离线账号", "safe", true, OfflineAccount => create_offline;
     "auth.list", "列出账号和默认账号", "safe", true, Empty => list_accounts;
     "auth.set_default", "设置默认账号", "safe", true, AccountId => set_default;
@@ -53,14 +85,18 @@ commands! {
     "config.update", "更新全局配置，切换数据根目录需要 L3 审批", "dynamic", true, ConfigUpdate => update_config;
     "content.search", "聚合搜索市场与中文词典", "safe", true, ContentSearchRequest => search;
     "content.search_zh", "搜索本地中文模组词典", "safe", true, SearchZh => search_zh;
-    "crash.analyze", "离线分析游戏崩溃", "safe", true, CrashAnalyze => analyze_crash;
+    "crash.analyze", "离线分析游戏崩溃", "safe", true, CrashAnalyze => analyze_crash / CloneCrash => analyze_clone_crash;
     "crash.export_bundle", "导出脱敏崩溃包到指定宿主机路径", "critical", false, CrashExport => export_crash;
+    "instance.apply_clone", "将所选副本变更应用到正式实例", "safe", true, CloneApplyRequest => apply_clone;
+    "instance.clone", "创建物理隔离测试副本", "safe", true, InstanceId => create_clone;
     "instance.create", "创建实例，配置钩子需要 L2 确认", "dynamic", true, CreateInstance => create_instance;
     "instance.delete", "永久删除正式实例", "critical", false, InstanceId => delete_instance;
+    "instance.diff_clone", "对比副本、基线和正式实例", "safe", true, CloneId => diff_clone;
+    "instance.discard_clone", "销毁闲置测试副本", "safe", true, CloneId => discard_clone;
     "instance.get", "读取实例配置", "safe", true, InstanceId => get_instance;
     "instance.list", "列出实例", "safe", true, Empty => list_instances;
     "instance.update", "更新实例配置，修改钩子需要 L2 确认", "dynamic", true, UpdateInstance => update_instance;
-    "jar.inspect", "体检实例的模组和嵌套 JAR", "safe", true, Inspect => inspect;
+    "jar.inspect", "体检实例的模组和嵌套 JAR", "safe", true, Inspect => inspect / CloneInspect => inspect_clone;
     "java.list", "列出本机可用的 Java 运行时", "safe", true, Empty => scan_java;
     "java.scan", "扫描本机 Java 运行时", "safe", true, Empty => scan_java;
     "log.read", "读取已脱敏的运行日志尾段", "safe", true, LogRead => read_log;
@@ -69,11 +105,11 @@ commands! {
     "mc.subdir", "定位实例内的快捷目录", "safe", true, Subdir => subdir;
     "mod.batch_update", "复核并应用所选模组更新", "safe", true, BatchUpdate => update_mods;
     "mod.install_missing_deps", "复核并安装唯一匹配的缺失前置", "safe", true, InstallDeps => install_deps;
-    "mod.list", "列出实例模组", "safe", true, InstanceId => list_mods;
+    "mod.list", "列出实例模组", "safe", true, InstanceId => list_mods / Target => list_clone_mods;
     "mod.plan_missing_deps", "规划缺失前置", "safe", true, InstanceId => plan_deps;
     "mod.plan_updates", "规划兼容的模组更新", "safe", true, InstanceId => plan_updates;
-    "mod.remove", "将模组移入回收区", "safe", true, RemoveMod => remove_mod;
-    "mod.toggle", "启用或停用模组", "safe", true, ToggleMod => toggle_mod;
+    "mod.remove", "将模组移入回收区", "safe", true, RemoveMod => remove_mod / CloneRemove => remove_clone_mod;
+    "mod.toggle", "启用或停用模组", "safe", true, ToggleMod => toggle_mod / CloneToggle => toggle_clone_mod;
     "saves.backup", "备份正式存档", "safe", true, SaveName => backup_save;
     "saves.delete", "永久删除正式存档", "critical", false, SaveName => delete_save;
     "saves.list", "列出实例存档", "safe", true, InstanceId => list_saves;
@@ -83,12 +119,12 @@ commands! {
     "snapshot.preflight", "检查快照回滚所需文件", "safe", true, SnapshotId => preflight_rollback;
     "snapshot.recover_pending_op", "恢复实例中断的写事务", "safe", true, InstanceId => recover_pending;
     "snapshot.rollback", "按指定快照回滚实例", "safe", true, Rollback => rollback_snapshot;
-    "workspace.delete", "删除沙盒内的玩家文件", "sandbox", true, WorkspacePath => workspace_delete;
-    "workspace.edit", "替换沙盒文件中的唯一匹配文本", "sandbox", true, WorkspaceEdit => workspace_edit;
-    "workspace.list", "列出沙盒目录内容", "sandbox", true, WorkspacePath => workspace_list;
-    "workspace.read", "分页读取沙盒文本", "sandbox", true, WorkspaceRead => workspace_read;
-    "workspace.search", "搜索沙盒文本", "sandbox", true, WorkspaceSearch => workspace_search;
-    "workspace.write", "写入沙盒文本", "sandbox", true, WorkspaceWrite => workspace_write;
+    "workspace.delete", "删除沙盒内的玩家文件", "sandbox", true, WorkspacePath => workspace_delete / CloneWorkspace => clone_delete;
+    "workspace.edit", "替换沙盒文件中的唯一匹配文本", "sandbox", true, WorkspaceEdit => workspace_edit / CloneWorkspaceEdit => clone_edit;
+    "workspace.list", "列出沙盒目录内容", "sandbox", true, WorkspacePath => workspace_list / CloneWorkspace => clone_list;
+    "workspace.read", "分页读取沙盒文本", "sandbox", true, WorkspaceRead => workspace_read / CloneWorkspaceRead => clone_read;
+    "workspace.search", "搜索沙盒文本", "sandbox", true, WorkspaceSearch => workspace_search / CloneWorkspaceSearch => clone_search;
+    "workspace.write", "写入沙盒文本", "sandbox", true, WorkspaceWrite => workspace_write / CloneWorkspaceWrite => clone_write;
 }
 
 fn entry<T: JsonSchema>(command: &str, description: &str, risk: &str, offline: bool) -> Value {

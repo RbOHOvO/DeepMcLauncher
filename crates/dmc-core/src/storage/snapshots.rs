@@ -19,6 +19,9 @@ use super::snapshots_io::{
 };
 pub use super::trash::RollbackPreflight;
 use super::trash::{public_download_url, DownloadStage};
+
+#[path = "snapshots_guard.rs"]
+mod snapshots_guard;
 use super::workspace::{
     current_sha, instance_id_at, mod_path, open_target, safe_path, scan_files, target,
 };
@@ -27,6 +30,7 @@ use crate::error::{DmcError, DmcResult, ErrorCode};
 use crate::net::MultiSourceDownloader;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+pub use snapshots_guard::GuardedRollbackOutcome;
 
 const INSTANCE: &str = "instance.toml";
 const CONFIG_DIRS: &[&str] = &["config", "defaultconfigs"];
@@ -140,43 +144,11 @@ impl SnapshotManager {
         trash: &TrashStore,
         skip_missing: bool,
     ) -> DmcResult<()> {
-        if instance_id != instance_id_at(root)? {
-            return Err(DmcError::invalid_params("Instance id mismatch"));
-        }
-        let guard = InstanceLockManager
-            .acquire_for_write(instance_id, trash.db())
-            .await?;
-        require_idle(root)?;
-        let (manifest, configs) = load_snapshot(root, snapshot_id)?;
-        let preflight = inspect_sources(root, &manifest, trash)?;
-        preflight.require_sources(skip_missing)?;
-        let staged =
-            DownloadStage::download_sources(self.downloader.as_ref(), root, &manifest, &preflight)
-                .await?;
-        let (manager, root, id, trash) = (
-            self.clone(),
-            root.to_owned(),
-            instance_id.to_owned(),
-            trash.clone(),
-        );
-        tokio::task::spawn_blocking(move || {
-            let _guard = guard;
-            let _trash = trash.lock()?;
-            require_idle(&root)?;
-            let preflight = inspect_sources(&root, &manifest, &trash)?;
-            preflight.require_sources(skip_missing)?;
-            manager.commit_rollback(
-                &root,
-                &id,
-                &manifest,
-                configs,
-                &preflight,
-                &trash,
-                staged.as_ref(),
-            )
+        self.rollback_snapshot_guarded(root, instance_id, snapshot_id, trash, skip_missing, |_| {
+            Ok(true)
         })
         .await
-        .map_err(|err| DmcError::internal(format!("Rollback task failed: {err}")))?
+        .map(|_| ())
     }
 
     /// 在同一实例写锁内预检并恢复未完成的操作。
