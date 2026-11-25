@@ -10,7 +10,7 @@ status: locked
 
 # DeepMinecraft 设计文档总导航（README）
 
-> 欢迎来到 **DeepMinecraft** 的设计蓝图中心！这里共有 **11 份分工清晰的规格文档**，全部采用**「高中生一眼读懂的大白话 + 程序员直接照着写的精确参数」**风格。
+> 欢迎来到 **DeepMinecraft** 的设计蓝图中心！这里共有 **12 份分工清晰的规格文档**，全部采用**「高中生一眼读懂的大白话 + 程序员直接照着写的精确参数」**风格。
 > 🤖 **如果你是参与开发的 AI Agent**：请先阅读根目录的 **[AGENTS.md](../AGENTS.md)**（8 条硬红线 + 4-Crate 模块路由表），再按需加载本目录对应文档。
 
 ---
@@ -41,7 +41,7 @@ status: locked
 
 ---
 
-## 3. 全部 11 份文档完整地图
+## 3. 全部 12 份文档完整地图
 
 | 序号 | 文档 | 一句话说清它讲什么 | 阶段 |
 | :--- | :--- | :--- | :--- |
@@ -55,7 +55,8 @@ status: locked
 | 08 | **[INSPECTOR_CRASH_SPEC.md](./INSPECTOR_CRASH_SPEC.md)** | 体检与崩报算法：3 层防炸弹套娃解析、0 AI 补前置、15 条离线崩溃规则与脱敏 ZIP | P1 |
 | 09 | **[ECOSYSTEM.md](./ECOSYSTEM.md)** | 国内与跨平台避坑：微软/外置登录、Java 25/Rosetta、BMCLAPI、双程序同包更新 | P1 |
 | 10 | **[SERVER_SYNC_SPEC.md](./SERVER_SYNC_SPEC.md)** | 服务器整合包自动同步协议 + 配套服务端同步工具 `DeepMcServerSync` | P2 |
-| 11 | **[ROADMAP_PHASE1.md](./ROADMAP_PHASE1.md)** | Phase 1 施工图：M1 / M2 / M3 三个真机渐进里程碑与多 Agent 模块分工 | P1 |
+| 11 | **[SAVE_GIT_SPEC.md](./SAVE_GIT_SPEC.md)** | 区块级类 Git 存档时光机（SaveGit）：`.mca` 零解压切片、64 MiB Packfile、平行分支与坏档单区块三件套手术 | P2 |
+| 12 | **[ROADMAP_PHASE1.md](./ROADMAP_PHASE1.md)** | Phase 1 施工图：M1 / M2 / M3 三个真机渐进里程碑与多 Agent 模块分工 | P1 |
 
 ---
 
@@ -76,3 +77,4 @@ status: locked
 | **SQLite FTS5 `trigram`** | 本地数据库自带的三字切分全文搜索引擎 | 像书末的**中文片段索引表**，搜“动力”不到 2 毫秒就能翻出“机械动力（Create）” |
 | **`artifact.read` 外置产物** | 把超 8–12 KB 的长日志存进独立文件，只给 AI 摘要和翻页钥匙 | 像**附件文件夹**：聊天里只递一页目录，AI 需要查第 500 行报错时自己按页翻看，不撑爆记忆 |
 | **双程序同包更新** | 把桌面端与 `dmc` CLI 打包在一起同步升级 | 像**两件套礼盒**：每次换新版本一起换，有游戏在玩时先静默下好，等退出本局再无缝切换 |
+| **SaveGit（区块级 Packfile 时光机）** | 把 `.mca` 按单个区块去重存进 64 MiB 大包文件的类 Git 存档系统 | 像**游戏存档的无限撤回相册**：只拍变化的那几十块，省下 95% 空间，还能开平行分支或精准救单个坏档区块 |
