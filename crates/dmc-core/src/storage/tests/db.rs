@@ -138,10 +138,14 @@ fn restart_preserves_starting_and_retires_a_dead_process() -> DmcResult<()> {
     let pid = child.id();
     child.wait()?;
     db.mark_run_running("detached", pid, 1_000_000_000)?;
+    assert!(db.list_active_for_instance("other")?.is_empty());
     assert_eq!(
-        db.list_active_for_instance("other")?[0].clone_id.as_deref(),
+        db.list_active_for_instance_including_clones("other")?[0]
+            .clone_id
+            .as_deref(),
         Some("clone")
     );
+    assert_eq!(db.list_active_for_clone("clone")?[0].run_id, "detached");
     drop(db);
     let reopened = AppDb::open(&path)?;
     let remaining = reopened.list_non_exited_runs()?;

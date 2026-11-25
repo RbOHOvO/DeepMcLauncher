@@ -305,3 +305,151 @@ fn disabling_mirror_cancels_only_its_own_token_and_reenabling_refreshes_it() {
     assert!(!refreshed_bmcl_token.is_cancelled());
     assert_eq!(registry.active_snapshots().len(), 2);
 }
+
+#[tokio::test]
+async fn bandwidth_limiter_drop_guard_refunds_unspent_quota_and_respects_epoch() {
+    // 16 KiB/s (burst = 16 KiB).
+    let limiter = Arc::new(BandwidthLimiter::new(Some(16 * 1024)));
+    let cancel = CancellationToken::new();
+
+    // Consume initial 16 KiB burst immediately.
+    limiter
+        .acquire(16 * 1024, &cancel)
+        .await
+        .expect("consume initial burst");
+
+    // 1. Drop an `acquire` future via outer timeout (without cancelling `cancel`) that reserved
+    // multi-second quota; `ReservationDropGuard` MUST refund the unspent reservation immediately!
+    let _timed_out = tokio::time::timeout(
+        Duration::from_millis(20),
+        limiter.acquire(160 * 1024, &cancel),
+    )
+    .await;
+    assert!(
+        _timed_out.is_err(),
+        "160 KiB at 16 KiB/s must still be sleeping at 20ms"
+    );
+
+    let start_after_drop = Instant::now();
+    tokio::time::timeout(
+        Duration::from_millis(800),
+        limiter.acquire(4 * 1024, &cancel),
+    )
+    .await
+    .expect("dropped acquire must refund quota instead of leaving phantom 10s debt")
+    .expect("acquire 4 KiB");
+    assert!(start_after_drop.elapsed() < Duration::from_millis(650));
+
+    // 2. Cross-epoch safety: hold a pinned sleeping future from epoch 0, advance to epoch 1 via
+    // `set_limit_bytes_per_sec`, reserve in epoch 1, then drop the stale epoch-0 future!
+    let mut stale_fut = Box::pin(limiter.acquire(160 * 1024, &cancel));
+    let _ = tokio::time::timeout(Duration::from_millis(15), &mut stale_fut).await;
+
+    // Switch rate to 32 KiB/s -> advances `epoch` and resets `tat` to `now`.
+    limiter.set_limit_bytes_per_sec(Some(32 * 1024));
+    // Exhaust epoch-1 burst (16 KiB) + reserve 16 KiB (~500ms ahead in epoch 1).
+    limiter
+        .acquire(32 * 1024, &cancel)
+        .await
+        .expect("epoch 1 acquire");
+
+    // Dropping `stale_fut` (epoch 0) MUST NOT subtract its unspent time from epoch 1's `tat`!
+    drop(stale_fut);
+
+    let epoch1_follow = Instant::now();
+    limiter
+        .acquire(16 * 1024, &cancel)
+        .await
+        .expect("epoch 1 follow-up acquire");
+    assert!(
+        epoch1_follow.elapsed() >= Duration::from_millis(350),
+        "dropping stale-epoch future must not refund against new epoch tat: {:?}",
+        epoch1_follow.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn doh_empty_a_records_errors_without_fallback_and_bypass_host_skips_doh() {
+    let doh_hits = Arc::new(AtomicUsize::new(0));
+    let doh_hits_srv = Arc::clone(&doh_hits);
+
+    let doh_app = Router::new().route(
+        "/empty-a",
+        get(move || {
+            let hits = Arc::clone(&doh_hits_srv);
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                Json(serde_json::json!({
+                    "Status": 0,
+                    "Answer": [
+                        { "name": "aaaa-only.example.", "type": 28, "TTL": 60, "data": "::1" }
+                    ]
+                }))
+            }
+        }),
+    );
+    let doh_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind DoH mock");
+    let doh_addr = doh_listener.local_addr().unwrap();
+    let doh_srv = tokio::spawn(async move {
+        let _ = axum::serve(doh_listener, doh_app).await;
+    });
+
+    let client = NetClient::default();
+    client.set_doh_config(DohConfig {
+        enabled: true,
+        endpoint_url: format!("http://{doh_addr}/empty-a"),
+        timeout_ms: 2_000,
+        fallback_to_system_dns: false,
+    });
+    let cancel = CancellationToken::new();
+
+    // 1. Empty IPv4 `A` answer with `fallback_to_system_dns = false` MUST return `Err` (no OS DNS leak).
+    let err = client
+        .resolve_via_doh("aaaa-only.example", &cancel)
+        .await
+        .expect_err("empty A records with fallback=false must fail");
+    assert_eq!(err.code, crate::error::ErrorCode::NetworkError);
+    assert_eq!(doh_hits.load(Ordering::SeqCst), 1);
+
+    let http_err = client
+        .get_bytes("http://aaaa-only.example/ping", &cancel)
+        .await
+        .expect_err("HTTP request must fail instead of falling back to OS DNS");
+    assert_eq!(http_err.code, crate::error::ErrorCode::NetworkError);
+    assert_eq!(doh_hits.load(Ordering::SeqCst), 2);
+
+    // 2. `bypass_host`: configured proxy hostname (and `localhost`) MUST skip DoH completely.
+    let proxied_settings = NetworkSettings {
+        proxy_kind: ProxyKind::Http,
+        proxy_host: Some("corp-proxy.internal".to_string()),
+        proxy_port: Some(8080),
+        doh_enabled: true,
+        doh_url: Some(format!("http://{doh_addr}/empty-a")),
+        ..NetworkSettings::default()
+    };
+    let rebuilt = client
+        .prepare_network_rebuild(&proxied_settings, None)
+        .expect("prepare network rebuild with proxy");
+    client.apply_network_rebuild(rebuilt);
+
+    let hits_before = doh_hits.load(Ordering::SeqCst);
+    let bypassed = client
+        .resolve_via_doh("corp-proxy.internal", &cancel)
+        .await
+        .expect("proxy bypass_host must skip DoH");
+    assert!(bypassed.is_empty());
+    let localhost_bypassed = client
+        .resolve_via_doh("localhost", &cancel)
+        .await
+        .expect("localhost must skip DoH");
+    assert!(localhost_bypassed.is_empty());
+    assert_eq!(
+        doh_hits.load(Ordering::SeqCst),
+        hits_before,
+        "DoH endpoint must never be queried for bypass_host or localhost"
+    );
+
+    doh_srv.abort();
+}

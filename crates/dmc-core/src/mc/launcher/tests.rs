@@ -475,3 +475,151 @@ async fn non_utf8_bytes_and_inherited_grandchild_fd_never_wedge_log_or_exit() {
     let recorded = hook.events.lock().await.clone();
     assert_eq!(recorded.last().map(String::as_str), Some("EXITED:Some(0)"));
 }
+
+struct ActiveCheckOnExitHook {
+    launcher: ProcessLauncher,
+    was_active_during_on_exited: Mutex<Option<bool>>,
+}
+
+#[async_trait]
+impl RunLifecycleHook for ActiveCheckOnExitHook {
+    async fn on_starting(&self, _record: &ActiveRunRecord) -> DmcResult<()> {
+        Ok(())
+    }
+
+    async fn on_running(
+        &self,
+        _run_id: &str,
+        _pid: u32,
+        _proc_start_time_ns: Option<i64>,
+    ) -> DmcResult<()> {
+        Ok(())
+    }
+
+    async fn on_exited(&self, run_id: &str, _exit_code: Option<i32>) -> DmcResult<()> {
+        let still_in_active_map = self
+            .launcher
+            .active_run_ids()
+            .await
+            .iter()
+            .any(|id| id == run_id);
+        *self.was_active_during_on_exited.lock().await = Some(still_in_active_map);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn oversized_64kib_line_redacts_straddling_secrets_and_on_exited_runs_before_active_removal()
+{
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let bus = EventBus::default();
+    let mut rx = bus.subscribe();
+    let launcher = ProcessLauncher::new(bus);
+
+    let vault_secret = "vault_straddle_LEFT12345_RIGHT67890";
+    let launch_token = "mctok_straddle_ALPHA11111_OMEGA99999";
+
+    // Build two >64 KiB lines: Line 1 straddles `vault_secret` across byte 65,536; Line 2 straddles
+    // `--accessToken {launch_token}` across byte 65,536; Line 3 is a normal clean line.
+    let line1_pad = "P".repeat(65_520);
+    let line2_pad = "R".repeat(65_520);
+    let tail_pad = "Q".repeat(2048);
+    let oversized_payload = format!(
+        "{line1_pad} key={vault_secret} {tail_pad}\n{line2_pad} --accessToken {launch_token} {tail_pad}\nCLEAN_AFTER_OVERSIZED\n"
+    );
+    assert!(oversized_payload.find('\n').unwrap() > 65_536);
+
+    let input_file = tmp.path().join("oversized_input.txt");
+    std::fs::write(&input_file, oversized_payload.as_bytes()).expect("write oversized input");
+
+    #[cfg(unix)]
+    let spec = LaunchCommandSpec {
+        program: PathBuf::from("/bin/cat"),
+        args: vec![input_file.to_string_lossy().into_owned()],
+        working_dir: tmp.path().to_path_buf(),
+        env: BTreeMap::new(),
+    };
+    #[cfg(windows)]
+    let spec = LaunchCommandSpec {
+        program: PathBuf::from("cmd"),
+        args: vec![
+            "/C".to_string(),
+            format!("type \"{}\"", input_file.display()),
+        ],
+        working_dir: tmp.path().to_path_buf(),
+        env: BTreeMap::new(),
+    };
+
+    let hook = Arc::new(ActiveCheckOnExitHook {
+        launcher: launcher.clone(),
+        was_active_during_on_exited: Mutex::new(None),
+    });
+    let vault_secret_owned = vault_secret.to_string();
+    let redactor: LogRedactorFn =
+        Arc::new(move |line: &str| line.replace(&vault_secret_owned, "<REDACTED:secret>"));
+
+    let handle = launcher
+        .spawn_process(
+            "inst_oversized",
+            None,
+            &spec,
+            vec![launch_token.to_string()],
+            redactor,
+            hook.clone(),
+        )
+        .await
+        .expect("spawn oversized log emitter");
+
+    let mut batch_lines: Vec<String> = Vec::new();
+    let mut saw_exited = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline && !saw_exited {
+        if let Ok(Ok(env)) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
+            if env.topic == TOPIC_MC_LOG_BATCH {
+                let batch: McLogBatch =
+                    serde_json::from_value(env.payload).expect("parse McLogBatch");
+                if batch.run_id == handle.run_id {
+                    batch_lines.extend(batch.lines);
+                }
+            } else if env.topic == TOPIC_MC_PROCESS_STATE {
+                let st: McProcessStateEvent =
+                    serde_json::from_value(env.payload).expect("parse McProcessStateEvent");
+                if st.run_id == handle.run_id && st.state == RunState::Exited {
+                    saw_exited = true;
+                }
+            }
+        }
+    }
+    assert!(saw_exited, "expected EXITED event");
+    assert!(launcher.active_run_ids().await.is_empty());
+
+    // Fix #5a: `hook.on_exited` MUST run BEFORE `active_map.remove(&run_id)`!
+    assert_eq!(
+        *hook.was_active_during_on_exited.lock().await,
+        Some(true),
+        "run_id must still be present in active_map while hook.on_exited persists EXITED"
+    );
+
+    // Fix #2: Neither half of any straddling secret may appear in EventBus batches or log_file!
+    let forbidden_fragments = [
+        "LEFT12345",
+        "RIGHT67890",
+        "ALPHA11111",
+        "OMEGA99999",
+        vault_secret,
+        launch_token,
+    ];
+    let joined_batches = batch_lines.join("\n");
+    let persisted_log = std::fs::read_to_string(&handle.log_file).expect("read log file");
+
+    for sink in [&joined_batches, &persisted_log] {
+        for frag in forbidden_fragments {
+            assert!(
+                !sink.contains(frag),
+                "straddling secret fragment `{frag}` leaked into log sink!"
+            );
+        }
+        assert!(sink.contains("<REDACTED:oversized_line>"));
+        assert!(sink.contains("CLEAN_AFTER_OVERSIZED"));
+    }
+}

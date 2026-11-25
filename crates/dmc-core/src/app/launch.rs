@@ -1,5 +1,5 @@
-//! Trusted instance/clone launch orchestration, in-lock baseline verification, and verified stop.
-//! 启动与运行时编排：受信实例/副本目录解析、`pending_op` 与快照指纹复核、全链路取消保护及精确停机终态核验。
+//! Trusted instance/clone launch orchestration, per-clone lock isolation, and verified stop.
+//! 启动与运行时编排：受信实例/副本目录解析、`acquire_for_clone` 独立锁、`pending_op` 拦截与停机重对账兜底。
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -63,8 +63,8 @@ impl AppCore {
     }
 
     /// Launches a custom command bound to a validated instance or registered clone under
-    /// `InstanceLockManager`, enforcing `require_no_pending_op` (A2) and confining `working_dir`
-    /// strictly to the trusted resolved target directory (A1).
+    /// `InstanceLockManager` (`acquire_for_clone` for clones, `acquire_for_write` for formal instances),
+    /// enforcing `require_no_pending_op` (A2) and confining `working_dir` strictly to the resolved target (A1).
     pub async fn launch_custom_command_for_instance(
         &self,
         instance_id: &str,
@@ -75,20 +75,17 @@ impl AppCore {
     ) -> DmcResult<LaunchHandle> {
         let p = self.persistent()?;
         validate_id(instance_id)?;
-        if let Some(cid) = clone_id {
-            validate_id(cid)?;
-        }
-
-        let _guard = if clone_id.is_none() && !force_multi_launch {
-            self.instance_locks
-                .acquire_for_write(instance_id, &p.db)
-                .await?
-        } else {
-            self.instance_locks.acquire(instance_id).await?
+        let _guard = match clone_id {
+            Some(cid) => self.instance_locks.acquire_for_clone(cid, &p.db).await?,
+            None if !force_multi_launch => {
+                self.instance_locks
+                    .acquire_for_write(instance_id, &p.db)
+                    .await?
+            }
+            None => self.instance_locks.acquire(instance_id).await?,
         };
 
         if clone_id.is_none() {
-            // A2: Block launching any formal instance (even force_multi_launch) that holds a residual pending_op.json!
             p.instance_store.require_no_pending_op(instance_id)?;
         }
 
@@ -120,10 +117,8 @@ impl AppCore {
             .await
     }
 
-    /// Full Minecraft launch pipeline:
-    /// 1. Reads a single consistent `(InstanceConfig, toml_sha256, game_dir)` snapshot from the target (A1, A6);
-    /// 2. Prepares auth tokens (verifying `authlib-injector.jar` for Yggdrasil, A19) and matches Java with full `CancellationToken` checks (A7);
-    /// 3. Acquires the instance lock cancellably, verifies `require_no_pending_op` (A2) and unchanged `(mutation_rev, toml_sha256)` (A6), and spawns!
+    /// Full Minecraft launch pipeline with consistent snapshot CAS, full cancellation checks,
+    /// `authlib-injector.jar` verification, and independent per-clone locking (`acquire_for_clone`).
     pub async fn launch_instance(
         &self,
         request: &LaunchRequest,
@@ -211,12 +206,14 @@ impl AppCore {
         };
 
         let lock_fut = async {
-            if clone_id.is_none() && !request.force_multi_launch {
-                self.instance_locks
-                    .acquire_for_write(&request.instance_id, &p.db)
-                    .await
-            } else {
-                self.instance_locks.acquire(&request.instance_id).await
+            match clone_id {
+                Some(cid) => self.instance_locks.acquire_for_clone(cid, &p.db).await,
+                None if !request.force_multi_launch => {
+                    self.instance_locks
+                        .acquire_for_write(&request.instance_id, &p.db)
+                        .await
+                }
+                None => self.instance_locks.acquire(&request.instance_id).await,
             }
         };
         let _guard = tokio::select! {
@@ -227,7 +224,6 @@ impl AppCore {
             res = lock_fut => res?,
         };
 
-        // Final cancellation check before STARTING registration (A7).
         if cancel.is_cancelled() {
             return Err(DmcError::cancelled("Launch cancelled before process spawn"));
         }
@@ -237,7 +233,6 @@ impl AppCore {
                 .require_no_pending_op(&request.instance_id)?;
         }
 
-        // Re-verify baseline `(mutation_rev, toml_sha256)` under the instance lock (A6).
         let (latest_cfg, latest_fp, _) = resolve_trusted_target(p, &request.instance_id, clone_id)?;
         if latest_cfg.mutation_rev != target_instance.mutation_rev || latest_fp != baseline_fp {
             return Err(DmcError::new(
@@ -259,15 +254,13 @@ impl AppCore {
             .await
     }
 
-    /// Gracefully stops a running process and waits until logs are flushed and `active_runs`
-    /// transitions to `EXITED`.
     pub async fn stop_run(&self, run_id: &str) -> DmcResult<()> {
         self.stop_run_with_timeout(run_id, DEFAULT_STOP_GRACE_TIMEOUT)
             .await
     }
 
     /// Gracefully stops a running process, using event broadcasts strictly as wakeups while
-    /// propagating DB errors and verifying terminal `EXITED` persistence before returning (A8).
+    /// propagating DB errors and reconciling if needed before returning (A8, Fix #5b).
     pub async fn stop_run_with_timeout(
         &self,
         run_id: &str,
@@ -312,10 +305,17 @@ impl AppCore {
         if let Some(p) = &self.persistent {
             let db = Arc::clone(&p.db);
             let rid = run_id.to_owned();
-            let record = tokio::task::spawn_blocking(move || db.get_run(&rid))
-                .await
-                .map_err(|err| DmcError::internal(format!("DB get_run task failed: {err}")))??;
-            if record.is_some_and(|r| r.state != RunState::Exited) {
+            let exited = tokio::task::spawn_blocking(move || -> DmcResult<bool> {
+                let mut record = db.get_run(&rid)?;
+                if record.as_ref().is_some_and(|r| r.state != RunState::Exited) {
+                    db.reconcile_active_runs()?;
+                    record = db.get_run(&rid)?;
+                }
+                Ok(!record.is_some_and(|r| r.state != RunState::Exited))
+            })
+            .await
+            .map_err(|err| DmcError::internal(format!("DB get_run task failed: {err}")))??;
+            if !exited {
                 return Ok(false);
             }
         }

@@ -19,7 +19,9 @@ pub mod proxy;
 #[cfg(test)]
 mod tests;
 
-pub use client::{NetClient, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT};
+pub use client::{
+    NetClient, PreparedNetworkRebuild, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT,
+};
 pub use doh::{DohConfig, DEFAULT_DOH_JSON_ENDPOINT};
 pub use downloader::{
     part_path_for, verify_file_hash, DownloaderConfig, MultiSourceDownloader,

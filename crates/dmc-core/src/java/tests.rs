@@ -401,3 +401,151 @@ async fn mojang_runtime_manifest_blocks_symlink_escape_and_installs_concurrently
 
     srv.abort();
 }
+
+fn append_tar_file(
+    builder: &mut tar::Builder<flate2::write::GzEncoder<File>>,
+    path: &str,
+    data: &[u8],
+) {
+    let mut header = tar::Header::new_gnu();
+    header.set_entry_type(tar::EntryType::Regular);
+    header.set_size(data.len() as u64);
+    header.set_mode(0o755);
+    header.set_cksum();
+    builder
+        .append_data(&mut header, path, data)
+        .expect("append regular tar entry");
+}
+
+fn append_tar_link(
+    builder: &mut tar::Builder<flate2::write::GzEncoder<File>>,
+    entry_type: tar::EntryType,
+    path: &str,
+    target: &str,
+) {
+    let mut header = tar::Header::new_gnu();
+    header.set_entry_type(entry_type);
+    header.set_size(0);
+    header.set_mode(0o777);
+    header.set_cksum();
+    builder
+        .append_link(&mut header, path, target)
+        .expect("append link tar entry");
+}
+
+#[test]
+fn targz_blocks_two_hop_symlink_escape_chained_symlinks_and_hardlinks() {
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let sandbox_root = tmp.path().join("sandbox");
+    let nested_dest = sandbox_root.join("deep").join("runtime");
+
+    // 1. Two-hop symlink escape (`sub/loop -> ..`, `sub/loop/out -> ../..`, `out/pwned`).
+    let two_hop_tgz = tmp.path().join("evil_two_hop.tar.gz");
+    {
+        let enc = GzEncoder::new(File::create(&two_hop_tgz).unwrap(), Compression::fast());
+        let mut tar = tar::Builder::new(enc);
+        append_tar_link(&mut tar, tar::EntryType::Symlink, "sub/loop", "..");
+        append_tar_link(&mut tar, tar::EntryType::Symlink, "sub/loop/out", "../..");
+        append_tar_file(&mut tar, "out/pwned", b"HOST_PWNED");
+        append_tar_file(&mut tar, "bin/java", b"#!/bin/sh\necho java\n");
+        tar.into_inner().unwrap().finish().unwrap();
+    }
+
+    let err_two_hop = extract_verified_runtime_archive(
+        &two_hop_tgz,
+        None,
+        ArchiveFormat::TarGz,
+        &nested_dest,
+        HostOs::Linux,
+    )
+    .expect_err("two-hop tar symlink escape must fail");
+    assert_eq!(err_two_hop.code, ErrorCode::SandboxViolation);
+    assert!(
+        !nested_dest.exists(),
+        "failed extraction must not leave dest_dir"
+    );
+    assert!(
+        !sandbox_root.join("pwned").exists(),
+        "must never write outside staging"
+    );
+    assert!(
+        !sandbox_root.join("deep/pwned").exists(),
+        "must never write into parent"
+    );
+    assert!(
+        !tmp.path().join("pwned").exists(),
+        "must never write into tmp root"
+    );
+
+    // 2. Reverse-ordered two-hop symlink (`sub/loop/out -> ../..` BEFORE `sub/loop -> ..`).
+    let rev_tgz = tmp.path().join("evil_rev_two_hop.tar.gz");
+    {
+        let enc = GzEncoder::new(File::create(&rev_tgz).unwrap(), Compression::fast());
+        let mut tar = tar::Builder::new(enc);
+        append_tar_link(&mut tar, tar::EntryType::Symlink, "sub/loop/out", "../..");
+        append_tar_link(&mut tar, tar::EntryType::Symlink, "sub/loop", "..");
+        append_tar_file(&mut tar, "bin/java", b"#!/bin/sh\necho java\n");
+        tar.into_inner().unwrap().finish().unwrap();
+    }
+    let err_rev = extract_verified_runtime_archive(
+        &rev_tgz,
+        None,
+        ArchiveFormat::TarGz,
+        &nested_dest,
+        HostOs::Linux,
+    )
+    .expect_err("reverse two-hop symlink must fail");
+    assert_eq!(err_rev.code, ErrorCode::SandboxViolation);
+    assert!(!nested_dest.exists());
+
+    // 3. Hard-link entry (`EntryType::Link`) must be rejected immediately with SandboxViolation.
+    let hardlink_tgz = tmp.path().join("evil_hardlink.tar.gz");
+    {
+        let enc = GzEncoder::new(File::create(&hardlink_tgz).unwrap(), Compression::fast());
+        let mut tar = tar::Builder::new(enc);
+        append_tar_file(&mut tar, "bin/java", b"#!/bin/sh\necho java\n");
+        append_tar_link(&mut tar, tar::EntryType::Link, "bin/hard_java", "bin/java");
+        tar.into_inner().unwrap().finish().unwrap();
+    }
+    let err_hard = extract_verified_runtime_archive(
+        &hardlink_tgz,
+        None,
+        ArchiveFormat::TarGz,
+        &nested_dest,
+        HostOs::Linux,
+    )
+    .expect_err("hard-link tar entry must fail");
+    assert_eq!(err_hard.code, ErrorCode::SandboxViolation);
+    assert!(!nested_dest.exists());
+
+    // 4. Legitimate `.tar.gz` with internal relative symlink still extracts cleanly.
+    let good_tgz = tmp.path().join("good_jdk25.tar.gz");
+    {
+        let enc = GzEncoder::new(File::create(&good_tgz).unwrap(), Compression::fast());
+        let mut tar = tar::Builder::new(enc);
+        append_tar_file(
+            &mut tar,
+            "jdk-25/Contents/Home/bin/java",
+            b"#!/bin/sh\necho ok\n",
+        );
+        append_tar_link(
+            &mut tar,
+            tar::EntryType::Symlink,
+            "jdk-25/Contents/MacOS/libjli.dylib",
+            "../Home/bin/java",
+        );
+        tar.into_inner().unwrap().finish().unwrap();
+    }
+    let ok_java = extract_verified_runtime_archive(
+        &good_tgz,
+        None,
+        ArchiveFormat::TarGz,
+        &nested_dest,
+        HostOs::MacOs,
+    )
+    .expect("legitimate .tar.gz with confined symlink must extract");
+    assert!(ok_java.is_file());
+}

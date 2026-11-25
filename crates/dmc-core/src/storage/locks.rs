@@ -62,22 +62,7 @@ pub struct InstanceLockManager;
 impl InstanceLockManager {
     pub async fn acquire(&self, instance_id: &str) -> DmcResult<OwnedMutexGuard<()>> {
         validate_id(instance_id)?;
-        let mutex = {
-            let mut locks = LOCKS
-                .lock()
-                .map_err(|_| DmcError::internal("Instance lock registry poisoned"))?;
-            locks.retain(|_, m| m.strong_count() > 0);
-            let slot = locks.entry(instance_id.to_ascii_lowercase()).or_default();
-            match slot.upgrade() {
-                Some(m) => m,
-                None => {
-                    let m = Arc::new(AsyncMutex::new(()));
-                    *slot = Arc::downgrade(&m);
-                    m
-                }
-            }
-        };
-        Ok(mutex.lock_owned().await)
+        acquire_lock_key(instance_id.to_ascii_lowercase()).await
     }
 
     pub async fn acquire_for_write(
@@ -98,6 +83,72 @@ impl InstanceLockManager {
         }
         Ok(guard)
     }
+
+    /// Acquires the per-clone mutex (`clone:<clone_id>`) and verifies no live/unverified run exists
+    /// for `clone_id`, preventing concurrent double-launch of the same isolated clone while keeping
+    /// the parent formal instance unlocked.
+    pub async fn acquire_for_clone(
+        &self,
+        clone_id: &str,
+        db: &AppDb,
+    ) -> DmcResult<OwnedMutexGuard<()>> {
+        validate_id(clone_id)?;
+        let guard = acquire_lock_key(format!("clone:{}", clone_id.to_ascii_lowercase())).await?;
+        let active = db.list_active_for_clone(clone_id)?;
+        if active.is_empty() {
+            return Ok(guard);
+        }
+        db.reconcile(active)?;
+        if !db.list_active_for_clone(clone_id)?.is_empty() {
+            return Err(DmcError::instance_busy(
+                "Clone has an active or unverified game process",
+            ));
+        }
+        Ok(guard)
+    }
+
+    /// Acquires the formal instance mutex and blocks L3 deletion if either the formal instance
+    /// or any associated isolated clone has an active/unverified game process.
+    pub async fn acquire_for_delete(
+        &self,
+        instance_id: &str,
+        db: &AppDb,
+    ) -> DmcResult<OwnedMutexGuard<()>> {
+        let guard = self.acquire(instance_id).await?;
+        let active = db.list_active_for_instance_including_clones(instance_id)?;
+        if active.is_empty() {
+            return Ok(guard);
+        }
+        db.reconcile(active)?;
+        if !db
+            .list_active_for_instance_including_clones(instance_id)?
+            .is_empty()
+        {
+            return Err(DmcError::instance_busy(
+                "Instance or an associated clone has an active or unverified game process",
+            ));
+        }
+        Ok(guard)
+    }
+}
+
+async fn acquire_lock_key(key: String) -> DmcResult<OwnedMutexGuard<()>> {
+    let mutex = {
+        let mut locks = LOCKS
+            .lock()
+            .map_err(|_| DmcError::internal("Instance lock registry poisoned"))?;
+        locks.retain(|_, m| m.strong_count() > 0);
+        let slot = locks.entry(key).or_default();
+        match slot.upgrade() {
+            Some(m) => m,
+            None => {
+                let m = Arc::new(AsyncMutex::new(()));
+                *slot = Arc::downgrade(&m);
+                m
+            }
+        }
+    };
+    Ok(mutex.lock_owned().await)
 }
 
 /// IDs are single portable path components. Names for display live in `InstanceConfig::name`.

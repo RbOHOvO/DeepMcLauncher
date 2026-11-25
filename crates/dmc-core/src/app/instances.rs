@@ -1,15 +1,16 @@
-//! Serialized global `config.toml` commit, mirror hot-toggling, proxy credential redaction,
+//! Serialized global `config.toml` commit, zero-split-brain transport hot-reload, proxy redaction,
 //! and single-instance-locked CRUD operations on `AppCore`.
-//! 实例与全局配置编排：串行化配置落盘/热切换/广播，双字段注册代理凭据脱敏，提供带指纹与诊断的实例读写。
+//! 实例与全局配置编排：落盘前预构建全部 HTTP/Auth 客户端，落盘后无失败原子切换与能力广播。
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use serde::Deserialize;
 
 use crate::auth::auth_client_builder_for_network;
 use crate::error::{DmcError, DmcResult};
 use crate::events::{AppCapabilitiesEvent, UiSlotItem, TOPIC_APP_CAPABILITIES};
-use crate::net::{DohConfig, NetClient, ProxyCredentials};
+use crate::net::ProxyCredentials;
 use crate::security::{CredentialVault, Redactor};
 use crate::storage::InstanceListOutcome;
 use crate::types::{AppConfig, InstanceConfig, NetworkSettings, RedactedSecret};
@@ -17,7 +18,7 @@ use crate::types::{AppConfig, InstanceConfig, NetworkSettings, RedactedSecret};
 use super::AppCore;
 
 impl AppCore {
-    // ── Serialized Config, Mirrors & Capabilities (A14, A15, A16, A17) ───────
+    // ── Serialized Config, Transport Hot-Reload & Capabilities ───────────────
 
     pub async fn config_snapshot(&self) -> AppConfig {
         self.config.read().await.clone()
@@ -28,9 +29,9 @@ impl AppCore {
         self.save_config(next).await
     }
 
-    /// Validates `next` (rejecting plaintext proxy userinfo and out-of-range `max_concurrency`),
-    /// persists to `config.toml` on Tokio's blocking pool, updates mirrors/network/auth clients,
-    /// and broadcasts `TOPIC_APP_CAPABILITIES` in serialized order.
+    /// Pre-builds & validates all HTTP/DoH/Auth clients *before* persisting `config.toml`, then
+    /// infallibly hot-swaps `NetClient`, `MultiSourceDownloader` concurrency, `MirrorRegistry`,
+    /// and Auth clients, and broadcasts `TOPIC_APP_CAPABILITIES`.
     pub async fn save_config(&self, next: AppConfig) -> DmcResult<()> {
         self.commit_config_mutation(
             move |cfg| {
@@ -44,7 +45,7 @@ impl AppCore {
 
     /// Hot-toggles a download mirror (`"bmclapi"` / `"mojang"`):
     /// atomically persists `config.toml`, cancels in-flight connections on that mirror when disabled,
-    /// and broadcasts `TOPIC_APP_CAPABILITIES` under the serialized config commit lock (A14).
+    /// and broadcasts `TOPIC_APP_CAPABILITIES` under the serialized config commit lock.
     pub async fn set_mirror_enabled(&self, mirror_id: &str, enabled: bool) -> DmcResult<()> {
         if self.mirrors.mirror_cancel_token(mirror_id).is_none() {
             return Err(DmcError::not_found(format!(
@@ -78,24 +79,38 @@ impl AppCore {
         mutate(&mut candidate)?;
         candidate.validate()?;
 
-        let prepared_auth_builders = if let Some(p) = &self.persistent {
+        // Phase 1 (Pre-Persist): Pre-build ALL network & auth clients so 100% of failure modes
+        // happen BEFORE writing `config.toml` to disk (zero post-save split-brain!).
+        let (prepared_net, prepared_auth) = if let Some(p) = &self.persistent {
             let proxy_creds =
                 load_proxy_credentials_async(&p.vault, &self.redactor, &candidate.network).await?;
-            // Validate full proxy & transport construction BEFORE touching `config.toml` (A15).
-            let _validated_net = NetClient::new(&candidate.network, proxy_creds.as_ref())?;
+            let prepared_net = self
+                .net_client
+                .prepare_network_rebuild(&candidate.network, proxy_creds.as_ref())?;
+
             let auth_pair = proxy_creds
                 .as_ref()
                 .map(|c| (c.username.as_str(), &c.password));
             let ms_builder = auth_client_builder_for_network(&candidate.network, auth_pair)?;
             let ygg_builder = auth_client_builder_for_network(&candidate.network, auth_pair)?;
+            // Pre-flight verify exact auth client construction (`redirect(none)` + `timeout(30s)`).
+            let _preflight_auth = auth_client_builder_for_network(&candidate.network, auth_pair)?
+                .redirect(reqwest::redirect::Policy::none())
+                .referer(false)
+                .timeout(Duration::from_secs(30))
+                .build()
+                .map_err(|_| DmcError::network("无法初始化登录网络客户端。"))?;
 
             p.config_store.save_async(candidate.clone()).await?;
-            Some((ms_builder, ygg_builder))
+            (prepared_net, Some((proxy_creds, ms_builder, ygg_builder)))
         } else {
-            let _validated_net = NetClient::new(&candidate.network, None)?;
-            None
+            let prepared_net = self
+                .net_client
+                .prepare_network_rebuild(&candidate.network, None)?;
+            (prepared_net, None)
         };
 
+        // Phase 2 (Post-Persist): Infallible in-memory commit & capabilities broadcast!
         {
             let mut guard = self.config.write().await;
             *guard = candidate.clone();
@@ -105,17 +120,22 @@ impl AppCore {
         if let Some((mid, en)) = mirror_override {
             self.mirrors.set_mirror_enabled(mid, en);
         }
-        self.net_client
-            .limiter()
-            .set_limit_bytes_per_sec(candidate.network.speed_limit_bytes_per_sec);
-        self.net_client
-            .set_doh_config(DohConfig::from_network_settings(&candidate.network));
+        self.net_client.apply_network_rebuild(prepared_net);
+        self.downloader
+            .set_max_concurrency(candidate.network.max_concurrency);
 
-        if let (Some(p), Some((ms_builder, ygg_builder))) =
-            (&self.persistent, prepared_auth_builders)
+        if let (Some(p), Some((proxy_creds, ms_builder, ygg_builder))) =
+            (&self.persistent, prepared_auth)
         {
-            p.microsoft_auth.set_http_client(ms_builder)?;
-            p.yggdrasil_auth.set_http_client(ygg_builder)?;
+            *p.live_auth_network
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = (candidate.network.clone(), proxy_creds);
+            if let Err(err) = p.microsoft_auth.set_http_client(ms_builder) {
+                tracing::warn!(error = %err, "Unexpected Microsoft auth client swap error after preflight");
+            }
+            if let Err(err) = p.yggdrasil_auth.set_http_client(ygg_builder) {
+                tracing::warn!(error = %err, "Unexpected Yggdrasil auth client swap error after preflight");
+            }
         }
 
         let caps = Self::build_capabilities(&candidate);
@@ -176,9 +196,6 @@ impl AppCore {
             .load_instance_with_fingerprint(id)
     }
 
-    /// Saves `instance.toml` under `InstanceLockManager::acquire_for_write(id, &db)`:
-    /// rejects writes with `INSTANCE_BUSY` while any live or unverified `STARTING` process exists,
-    /// verifies optimistic `mutation_rev`, writes pre-snapshot + `pending_op.json`, and increments `mutation_rev`.
     pub async fn save_instance(&self, config: &mut InstanceConfig) -> DmcResult<()> {
         self.persistent()?
             .instance_store
@@ -186,7 +203,6 @@ impl AppCore {
             .await
     }
 
-    /// Saves `instance.toml` while verifying both `mutation_rev` and optional baseline raw TOML SHA-256 (A9).
     pub async fn save_instance_with_fingerprint(
         &self,
         config: &mut InstanceConfig,
@@ -269,7 +285,6 @@ fn parse_proxy_bundle(
     let pass_key = format!("{key}:password");
 
     if let (Some(u), Some(p)) = (bundle.get(&user_key), bundle.get(&pass_key)) {
-        // A23: Register both proxy username and password in a single batch!
         redactor.register_batch(&[
             ("proxy_user", u.expose_secret()),
             ("proxy_auth", p.expose_secret()),

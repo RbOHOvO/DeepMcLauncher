@@ -302,7 +302,7 @@ impl InstanceStore {
 
     /// Destructive primitive for the trusted desktop dispatcher **after** human L3 approval.
     pub async fn delete_instance_dir(&self, id: &str) -> DmcResult<()> {
-        let guard = InstanceLockManager.acquire_for_write(id, &self.db).await?;
+        let guard = InstanceLockManager.acquire_for_delete(id, &self.db).await?;
         let store = self.clone();
         let id = id.to_owned();
         tokio::task::spawn_blocking(move || {

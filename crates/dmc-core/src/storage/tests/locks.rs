@@ -96,5 +96,52 @@ async fn independent_managers_serialize_the_same_id_only() {
     drop(waiter.await.unwrap());
     for invalid in ["", "..", "../x", "NUL", "lpt2", "x:y"] {
         assert!(InstanceLockManager.acquire(invalid).await.is_err());
+        assert!(InstanceLockManager
+            .acquire_for_clone(
+                invalid,
+                &AppDb::open(tempfile::tempdir().unwrap().path().join("db")).unwrap()
+            )
+            .await
+            .is_err());
     }
+}
+
+#[tokio::test]
+async fn clone_runs_do_not_block_formal_writes_but_block_same_clone_and_parent_delete() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = AppDb::open(temp.path().join("app.db")).unwrap();
+    let mgr = InstanceLockManager;
+
+    // Register an active unverified STARTING run on clone_alpha of inst_main.
+    db.insert_run_starting("run_clone_alpha", "inst_main", Some("clone_alpha"))
+        .unwrap();
+
+    // 1. Running clone MUST NOT block formal instance `acquire_for_write`.
+    let formal_guard = mgr.acquire_for_write("inst_main", &db).await.unwrap();
+    drop(formal_guard);
+
+    // 2. Same `clone_id` (`clone_alpha`, case-insensitive) MUST be rejected with INSTANCE_BUSY,
+    //    whereas a sibling clone (`clone_beta`) succeeds independently.
+    assert_eq!(
+        mgr.acquire_for_clone("CLONE_ALPHA", &db)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::InstanceBusy
+    );
+    drop(mgr.acquire_for_clone("clone_beta", &db).await.unwrap());
+
+    // 3. Parent L3 deletion (`acquire_for_delete`) MUST be rejected with INSTANCE_BUSY while clone runs.
+    assert_eq!(
+        mgr.acquire_for_delete("inst_main", &db)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::InstanceBusy
+    );
+
+    // Once clone exits, both `acquire_for_clone` and `acquire_for_delete` succeed cleanly.
+    db.mark_run_exited("run_clone_alpha").unwrap();
+    drop(mgr.acquire_for_clone("clone_alpha", &db).await.unwrap());
+    drop(mgr.acquire_for_delete("inst_main", &db).await.unwrap());
 }

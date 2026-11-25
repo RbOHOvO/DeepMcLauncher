@@ -717,3 +717,193 @@ async fn e2e_5_app_lock_pending_op_clone_and_working_dir_guards() {
     let reopened = AppCore::open(paths).expect("reopen after dropping AppCore");
     assert_eq!(reopened.list_instances().expect("list").len(), 1);
 }
+
+#[tokio::test]
+async fn e2e_6_hot_reload_network_config_zero_split_brain_and_clone_lock_isolation() {
+    use dmc_core::ProxyKind;
+    use std::sync::atomic::AtomicUsize;
+
+    let tmp = tempfile::tempdir().expect("create tempdir");
+    let paths = test_paths(&tmp);
+    let core = AppCore::open(paths.clone()).expect("open AppCore");
+
+    // ── Part A: Runtime proxy/concurrency/UA hot-reload + pre-persist failure atomicity (Fix #3) ──
+    let proxy_hits = Arc::new(AtomicUsize::new(0));
+    let proxy_hits_srv = Arc::clone(&proxy_hits);
+    let seen_ua = Arc::new(std::sync::Mutex::new(String::new()));
+    let seen_ua_srv = Arc::clone(&seen_ua);
+
+    let proxy_payload = b"hot-swapped-proxy-response-v2".to_vec();
+    let proxy_payload_sha256 = hex::encode(Sha256::digest(&proxy_payload));
+    let proxy_payload_srv = proxy_payload.clone();
+
+    let proxy_app = Router::new().fallback(move |headers: HeaderMap| {
+        let hits = Arc::clone(&proxy_hits_srv);
+        let ua_slot = Arc::clone(&seen_ua_srv);
+        let body = proxy_payload_srv.clone();
+        async move {
+            hits.fetch_add(1, Ordering::SeqCst);
+            if let Some(ua) = headers
+                .get(header::USER_AGENT)
+                .and_then(|v| v.to_str().ok())
+            {
+                *ua_slot.lock().unwrap() = ua.to_string();
+            }
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_LENGTH, body.len())
+                .body(Body::from(body))
+                .unwrap()
+        }
+    });
+    let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock HTTP proxy");
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let proxy_srv = tokio::spawn(async move {
+        let _ = axum::serve(proxy_listener, proxy_app).await;
+    });
+
+    assert_eq!(core.downloader().max_concurrency(), 16);
+
+    let mut hot_cfg = core.config_snapshot().await;
+    hot_cfg.network.max_concurrency = 3;
+    hot_cfg.network.user_agent = "HotSwapBench/2.0".to_string();
+    hot_cfg.network.proxy_kind = ProxyKind::Http;
+    hot_cfg.network.proxy_host = Some("127.0.0.1".to_string());
+    hot_cfg.network.proxy_port = Some(proxy_addr.port());
+    core.save_config(hot_cfg)
+        .await
+        .expect("hot-reload network config");
+
+    assert_eq!(core.downloader().max_concurrency(), 3);
+    assert!(core.net_client().user_agent().contains("HotSwapBench/2.0"));
+
+    // Verify `NetClient::get_bytes` AND `MultiSourceDownloader::download_one` immediately route via
+    // the hot-swapped HTTP proxy (`.invalid` host would fail without the proxy!).
+    let cancel = CancellationToken::new();
+    let got_bytes = core
+        .net_client()
+        .get_bytes("http://routed-through-proxy.invalid/meta.bin", &cancel)
+        .await
+        .expect("NetClient must route via hot-swapped HTTP proxy");
+    assert_eq!(&got_bytes[..], &proxy_payload[..]);
+    assert!(seen_ua.lock().unwrap().contains("HotSwapBench/2.0"));
+
+    let dl_dest = paths.data_root.join("cache/downloads/e2e6_proxied.bin");
+    core.downloader()
+        .download_one(
+            "e2e6_proxied",
+            DownloadItem {
+                url: "http://routed-through-proxy.invalid/file.bin".to_string(),
+                asset_kind: AssetKind::Mod,
+                dest_path: dl_dest.clone(),
+                hash: Some(HashSpec::Sha256(proxy_payload_sha256)),
+                expected_size: Some(proxy_payload.len() as u64),
+                allow_mirrors: false,
+            },
+            cancel,
+        )
+        .await
+        .expect("MultiSourceDownloader must use hot-swapped HTTP proxy");
+    assert_eq!(std::fs::read(&dl_dest).unwrap(), proxy_payload);
+    assert!(proxy_hits.load(Ordering::SeqCst) >= 2);
+
+    // Pre-persist validation failure MUST leave both `config.toml` on disk and live memory untouched.
+    let mut broken_cfg = core.config_snapshot().await;
+    broken_cfg.network.max_concurrency = 7;
+    broken_cfg.network.proxy_kind = ProxyKind::Http;
+    broken_cfg.network.proxy_host = None;
+    assert!(core.save_config(broken_cfg).await.is_err());
+    assert_eq!(core.downloader().max_concurrency(), 3);
+    let disk_cfg = ConfigStore::new(&paths.app_dir)
+        .load()
+        .expect("load disk config");
+    assert_eq!(disk_cfg.network.max_concurrency, 3);
+
+    // ── Part B: `acquire_for_clone` E2E isolation vs formal instance & delete guard (Fix #5b/#6) ──
+    let mut host_cfg = sample_instance("inst_e2e6", "Clone Host Pack");
+    core.create_instance(&host_cfg)
+        .await
+        .expect("create inst_e2e6");
+
+    let host_toml = paths.instances_dir().join("inst_e2e6/instance.toml");
+    for cid in ["cln_e2e6_a", "cln_e2e6_b"] {
+        let cdir = paths.data_root.join("clones").join(cid);
+        std::fs::create_dir_all(&cdir).expect("create clone dir");
+        std::fs::copy(&host_toml, cdir.join("instance.toml")).expect("copy clone instance.toml");
+    }
+
+    #[cfg(unix)]
+    let sleep_spec = LaunchCommandSpec {
+        program: PathBuf::from("/bin/sleep"),
+        args: vec!["20".to_string()],
+        working_dir: PathBuf::new(),
+        env: BTreeMap::new(),
+    };
+    #[cfg(windows)]
+    let sleep_spec = LaunchCommandSpec {
+        program: PathBuf::from("ping"),
+        args: vec!["-n".to_string(), "20".to_string(), "127.0.0.1".to_string()],
+        working_dir: PathBuf::new(),
+        env: BTreeMap::new(),
+    };
+
+    let clone_a = core
+        .launch_custom_command_for_instance(
+            "inst_e2e6",
+            Some("cln_e2e6_a"),
+            &sleep_spec,
+            vec![],
+            false,
+        )
+        .await
+        .expect("launch clone A");
+
+    // 1. Launching the SAME `clone_id` again must be rejected with `InstanceBusy`.
+    let dup_clone_err = core
+        .launch_custom_command_for_instance(
+            "inst_e2e6",
+            Some("cln_e2e6_a"),
+            &sleep_spec,
+            vec![],
+            false,
+        )
+        .await
+        .expect_err("duplicate launch on same clone_id must fail");
+    assert_eq!(dup_clone_err.code, ErrorCode::InstanceBusy);
+
+    // 2. Launching a DIFFERENT `clone_id` AND mutating the formal instance MUST succeed!
+    let clone_b = core
+        .launch_custom_command_for_instance(
+            "inst_e2e6",
+            Some("cln_e2e6_b"),
+            &sleep_spec,
+            vec![],
+            false,
+        )
+        .await
+        .expect("launch independent clone B concurrently");
+
+    host_cfg.name = "Mutated While Clones Running".to_string();
+    core.save_instance(&mut host_cfg)
+        .await
+        .expect("running clones must NOT block formal instance save_instance");
+    assert_eq!(host_cfg.mutation_rev, 1);
+
+    // 3. Deleting the parent formal instance while clones are running MUST fail with `InstanceBusy`.
+    let del_busy = core
+        .delete_instance_after_approval("inst_e2e6")
+        .await
+        .expect_err("deleting parent instance with active clones must fail");
+    assert_eq!(del_busy.code, ErrorCode::InstanceBusy);
+
+    // 4. Stop both clones cleanly, then parent deletion succeeds.
+    core.stop_run(&clone_a.run_id).await.expect("stop clone A");
+    core.stop_run(&clone_b.run_id).await.expect("stop clone B");
+    core.delete_instance_after_approval("inst_e2e6")
+        .await
+        .expect("delete parent instance after clones exit");
+
+    proxy_srv.abort();
+}

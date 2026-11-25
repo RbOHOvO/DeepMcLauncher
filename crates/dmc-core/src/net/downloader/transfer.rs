@@ -47,12 +47,13 @@ impl MultiSourceDownloader {
         let mut retried_after_416 = false;
 
         loop {
+            let global_sem = self.current_global_semaphore();
             let global_permit = tokio::select! {
                 biased;
                 _ = global_cancel.cancelled() => return AttemptOutcome::GlobalCancelled,
                 _ = batch_stop.cancelled() => return AttemptOutcome::BatchStopped,
                 _ = mirror_snap.cancel_token.cancelled() => return AttemptOutcome::MirrorDisabled,
-                p = self.global_semaphore.acquire() => match p {
+                p = global_sem.acquire_owned() => match p {
                     Ok(guard) => guard,
                     Err(_) => return AttemptOutcome::BatchStopped,
                 },
@@ -85,7 +86,8 @@ impl MultiSourceDownloader {
                 *accounted_bytes = resume_offset;
             }
 
-            let mut req = self.client.http().get(target_url);
+            let http_client = self.client.current_http();
+            let mut req = http_client.get(target_url);
             if resume_offset > 0 {
                 req = req.header(RANGE, format!("bytes={resume_offset}-"));
             }

@@ -1,5 +1,5 @@
-//! 多源并发下载器门面（`MultiSourceDownloader`）与批量任务并发调度。
-//! Multi-source concurrent downloader facade and batch task orchestration.
+//! 多源并发下载器门面（`MultiSourceDownloader`），支持运行时并发信号量热替换与 100ms 进度聚合。
+//! Multi-source concurrent downloader facade with hot-swappable concurrency semaphore.
 
 mod failover;
 mod progress;
@@ -9,8 +9,8 @@ pub mod verify;
 #[cfg(test)]
 mod tests;
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use futures_util::stream::{self, StreamExt};
@@ -24,7 +24,7 @@ use crate::net::downloader::progress::{
     publish_progress_frame, spawn_progress_ticker, SharedBatchMetrics,
 };
 use crate::net::mirrors::{MirrorRegistry, DEFAULT_BMCLAPI_429_BASE_BACKOFF};
-use crate::types::{DownloadItem, DownloadReport};
+use crate::types::{DownloadItem, DownloadReport, NetworkSettings};
 
 pub use verify::{part_path_for, verify_file_hash};
 
@@ -64,7 +64,8 @@ pub struct MultiSourceDownloader {
     pub(crate) mirrors: Arc<MirrorRegistry>,
     pub(crate) events: Option<EventBus>,
     pub(crate) config: DownloaderConfig,
-    pub(crate) global_semaphore: Arc<Semaphore>,
+    global_max_concurrency: Arc<AtomicUsize>,
+    pub(crate) global_semaphore: Arc<RwLock<Arc<Semaphore>>>,
 }
 
 impl MultiSourceDownloader {
@@ -74,13 +75,17 @@ impl MultiSourceDownloader {
         events: Option<EventBus>,
         config: DownloaderConfig,
     ) -> Self {
-        let max_conc = config.global_max_concurrency.max(1);
+        let max_conc = config.global_max_concurrency.clamp(
+            NetworkSettings::MIN_CONCURRENCY,
+            NetworkSettings::MAX_CONCURRENCY,
+        );
         Self {
             client,
             mirrors,
             events,
             config,
-            global_semaphore: Arc::new(Semaphore::new(max_conc)),
+            global_max_concurrency: Arc::new(AtomicUsize::new(max_conc)),
+            global_semaphore: Arc::new(RwLock::new(Arc::new(Semaphore::new(max_conc)))),
         }
     }
 
@@ -98,6 +103,32 @@ impl MultiSourceDownloader {
 
     pub fn client(&self) -> &NetClient {
         &self.client
+    }
+
+    /// Returns the currently configured maximum global concurrency (`1..=128`).
+    pub fn max_concurrency(&self) -> usize {
+        self.global_max_concurrency.load(Ordering::Relaxed)
+    }
+
+    /// Infallibly hot-updates global concurrency for subsequent HTTP transfer attempts.
+    pub fn set_max_concurrency(&self, max_concurrency: usize) {
+        let clamped = max_concurrency.clamp(
+            NetworkSettings::MIN_CONCURRENCY,
+            NetworkSettings::MAX_CONCURRENCY,
+        );
+        self.global_max_concurrency
+            .store(clamped, Ordering::Relaxed);
+        *self
+            .global_semaphore
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Arc::new(Semaphore::new(clamped));
+    }
+
+    pub(crate) fn current_global_semaphore(&self) -> Arc<Semaphore> {
+        self.global_semaphore
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Hot-toggles a mirror (`"bmclapi"` / `"mojang"`). Disabling immediately cancels in-flight
@@ -173,14 +204,7 @@ impl MultiSourceDownloader {
         let paused_flag = Arc::new(AtomicBool::new(false));
         let first_error: Arc<Mutex<Option<DmcError>>> = Arc::new(Mutex::new(None));
 
-        // Active HTTP transfers are strictly bounded by `self.global_semaphore`; allowing slightly
-        // more task futures lets queued items immediately use permits freed during 429 sleeps.
-        let task_fanout = self
-            .config
-            .global_max_concurrency
-            .max(1)
-            .saturating_mul(2)
-            .max(4);
+        let task_fanout = self.max_concurrency().max(1).saturating_mul(2).max(4);
         stream::iter(items)
             .for_each_concurrent(task_fanout, |item| {
                 let downloader = self.clone();

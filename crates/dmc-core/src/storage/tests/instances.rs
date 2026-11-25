@@ -257,4 +257,23 @@ async fn fault_tolerant_listing_future_schema_and_interrupted_deletion_recovery(
     assert_eq!(cleaned, 1);
     assert!(!tomb_path.exists());
     assert!(!instances_dir.join(&marker_name).exists());
+
+    // Running clone (`is_clone = 1`) allows formal `save_instance_atomic` but blocks `delete_instance_dir`.
+    let mut live_formal = store.load_instance(&cfg.id).unwrap();
+    store
+        .db
+        .insert_run_starting("run_clone_guard", &cfg.id, Some("clone_guard_01"))
+        .unwrap();
+    live_formal.name = "Saved While Clone Running".into();
+    store.save_instance_atomic(&mut live_formal).await.unwrap();
+    assert_eq!(live_formal.mutation_rev, 1);
+    assert_eq!(
+        store.delete_instance_dir(&cfg.id).await.unwrap_err().code,
+        ErrorCode::InstanceBusy
+    );
+    assert!(instances_dir.join(&cfg.id).is_dir());
+
+    store.db.mark_run_exited("run_clone_guard").unwrap();
+    store.delete_instance_dir(&cfg.id).await.unwrap();
+    assert!(!instances_dir.join(&cfg.id).exists());
 }

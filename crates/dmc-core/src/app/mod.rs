@@ -3,9 +3,10 @@
 //!
 //! Submodule layout / 子模块导览:
 //! - `adapters`: internal glue bridging `CredentialVault` -> `AuthCredentialStore` and `AppDb` -> `RunLifecycleHook`.
-//! - `instances`: serialized `config.toml` commit, mirror hot-toggle, capabilities broadcast, and locked instance CRUD.
+//! - `instances`: serialized `config.toml` commit, zero-split-brain hot-reload, and locked instance CRUD.
 //! - `accounts`: offline, Microsoft, and Yggdrasil account registration, canonical `cred_key` sync, and launch auth.
-//! - `launch`: metadata-driven Java discovery/matching, trusted target resolution, locked launch, and verified stop.
+//! - `java_tools`: metadata-driven Java probing/matching and `authlib-injector.jar` preparation.
+//! - `launch`: trusted target resolution, `acquire_for_clone` / `acquire_for_write` launch, and verified stop.
 
 mod accounts;
 mod adapters;
@@ -15,7 +16,7 @@ mod launch;
 
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock as StdRwLock};
 
 use tokio::sync::{Mutex as AsyncMutex, RwLock};
 
@@ -40,6 +41,8 @@ pub use adapters::{DbRunLifecycleHook, VaultAuthCredentialStore};
 /// Ergonomic alias for the core detached game process manager.
 pub type ProcessManager = ProcessLauncher;
 
+pub(super) type LiveAuthNetworkState = Arc<StdRwLock<(NetworkSettings, Option<ProxyCredentials>)>>;
+
 pub(super) struct PersistentState {
     /// Held for the entire lifetime of persistent `AppCore` clones (A4).
     pub(super) _app_lock: AppLock,
@@ -52,6 +55,7 @@ pub(super) struct PersistentState {
     pub(super) auth_manager: Arc<AuthManager>,
     pub(super) microsoft_auth: Arc<MicrosoftAuthProvider>,
     pub(super) yggdrasil_auth: Arc<YggdrasilAuthProvider>,
+    pub(super) live_auth_network: LiveAuthNetworkState,
     pub(super) run_hook: Arc<DbRunLifecycleHook>,
 }
 
@@ -86,8 +90,8 @@ impl AppCore {
     /// 2. Loads & validates `config.toml`;
     /// 3. Opens WAL `app.db` (reconciling `active_runs`) and `InstanceStore` (initializing `<DataRoot>` once, C1);
     /// 4. Sweeps any interrupted `.deleting-*` instance tombstones (`recover_pending_deletions`, A11);
-    /// 5. Opens `CredentialVault` (batch-registering secrets into `Redactor`) and wires proxy-aware
-    ///    `NetClient`, `MultiSourceDownloader`, `MicrosoftAuthProvider`, and `YggdrasilAuthProvider` (A17).
+    /// 5. Opens `CredentialVault` and wires hot-swappable proxy-aware `NetClient`, `MultiSourceDownloader`,
+    ///    `MicrosoftAuthProvider`, and `YggdrasilAuthProvider` (A17).
     pub fn open(paths: FsPaths) -> DmcResult<Self> {
         paths.ensure_app_dirs()?;
         let app_lock = AppLock::acquire(&paths.app_dir)?;
@@ -119,7 +123,9 @@ impl AppCore {
         let auth_store_dyn: Arc<dyn AuthCredentialStore> =
             Arc::clone(&auth_store) as Arc<dyn AuthCredentialStore>;
 
-        let auth_factory = build_auth_client_factory(config.network.clone(), proxy_creds);
+        let live_auth_network: LiveAuthNetworkState =
+            Arc::new(StdRwLock::new((config.network.clone(), proxy_creds)));
+        let auth_factory = build_auth_client_factory(Arc::clone(&live_auth_network));
         let microsoft_auth = Arc::new(MicrosoftAuthProvider::with_client_factory(
             None,
             MicrosoftEndpoints::default(),
@@ -161,6 +167,7 @@ impl AppCore {
                 auth_manager,
                 microsoft_auth,
                 yggdrasil_auth,
+                live_auth_network,
                 run_hook,
             })),
         })
@@ -275,15 +282,14 @@ impl AppCore {
     }
 }
 
-pub(super) fn build_auth_client_factory(
-    network: NetworkSettings,
-    proxy_creds: Option<ProxyCredentials>,
-) -> AuthClientBuilderFactory {
+fn build_auth_client_factory(state: LiveAuthNetworkState) -> AuthClientBuilderFactory {
     Arc::new(move || {
+        let guard = state.read().unwrap_or_else(|e| e.into_inner());
+        let (ref network, ref proxy_creds) = *guard;
         let auth_pair = proxy_creds
             .as_ref()
             .map(|c| (c.username.as_str(), &c.password));
-        auth_client_builder_for_network(&network, auth_pair)
+        auth_client_builder_for_network(network, auth_pair)
     })
 }
 

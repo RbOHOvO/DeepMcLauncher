@@ -1,5 +1,5 @@
-//! 可选 JSON DoH（DNS-over-HTTPS）解析、`reqwest::dns::Resolve` 传输层集成、有界 TTL 缓存与系统 DNS 回退。
-//! Optional DNS-over-HTTPS (DoH) JSON resolver wired into `reqwest::dns::Resolve` with bounded TTL cache.
+//! 可选 JSON DoH 解析、`reqwest::dns::Resolve` 热替换集成、代理主机名绕过与严格空 `A` 记录策略。
+//! Optional JSON DoH resolver wired into `reqwest::dns::Resolve` with `bypass_host` and hot-swap.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::{DmcError, DmcResult};
 use crate::net::proxy::{redact_url_userinfo, sanitize_reqwest_error};
-use crate::types::NetworkSettings;
+use crate::types::{NetworkSettings, ProxyKind};
 
 /// Default Mainland-friendly JSON DNS-over-HTTPS endpoint (RFC 8427 JSON format).
 pub const DEFAULT_DOH_JSON_ENDPOINT: &str = "https://dns.alidns.com/resolve";
@@ -58,6 +58,19 @@ impl DohConfig {
     }
 }
 
+pub(crate) fn proxy_bypass_host(settings: &NetworkSettings) -> Option<String> {
+    if !matches!(settings.proxy_kind, ProxyKind::Http | ProxyKind::Socks5) {
+        return None;
+    }
+    settings
+        .proxy_host
+        .as_deref()
+        .map(str::trim)
+        .map(|h| h.trim_start_matches('[').trim_end_matches(']'))
+        .filter(|h| !h.is_empty())
+        .map(str::to_ascii_lowercase)
+}
+
 #[derive(Debug, Deserialize)]
 struct DohJsonResponse {
     #[serde(rename = "Status", default)]
@@ -85,29 +98,33 @@ struct CachedDohEntry {
     expires_at: Instant,
 }
 
-/// Shared stateful DoH configuration, bootstrap HTTP client, and bounded TTL cache.
-///
-/// Implements [`reqwest::dns::Resolve`] so enabling `doh_enabled` routes actual `NetClient`
-/// HTTP connections through JSON DoH while using an OS-DNS `bootstrap_http` client to reach
-/// the DoH endpoint itself without self-recursion.
+/// Shared stateful DoH configuration, hot-swappable bootstrap client, proxy bypass host, and TTL cache.
 #[derive(Clone)]
 pub(crate) struct DohResolverState {
-    bootstrap_http: Client,
+    bootstrap_http: Arc<RwLock<Client>>,
     config: Arc<RwLock<DohConfig>>,
+    bypass_host: Arc<RwLock<Option<String>>>,
     cache: Arc<Mutex<HashMap<String, CachedDohEntry>>>,
 }
 
 impl Default for DohResolverState {
     fn default() -> Self {
-        Self::new(DohConfig::default(), Client::new())
+        Self::new(DohConfig::default(), Client::new(), None)
     }
 }
 
 impl DohResolverState {
-    pub(crate) fn new(config: DohConfig, bootstrap_http: Client) -> Self {
+    pub(crate) fn new(
+        config: DohConfig,
+        bootstrap_http: Client,
+        bypass_host: Option<String>,
+    ) -> Self {
         Self {
-            bootstrap_http,
+            bootstrap_http: Arc::new(RwLock::new(bootstrap_http)),
             config: Arc::new(RwLock::new(config)),
+            bypass_host: Arc::new(RwLock::new(
+                bypass_host.map(|h| h.trim().to_ascii_lowercase()),
+            )),
             cache: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -129,6 +146,33 @@ impl DohResolverState {
         }
     }
 
+    pub(crate) fn reconfigure(
+        &self,
+        config: DohConfig,
+        bootstrap_http: Client,
+        bypass_host: Option<String>,
+    ) {
+        *self
+            .bootstrap_http
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = bootstrap_http;
+        *self.bypass_host.write().unwrap_or_else(|e| e.into_inner()) =
+            bypass_host.map(|h| h.trim().to_ascii_lowercase());
+        *self.config.write().unwrap_or_else(|e| e.into_inner()) = config;
+        self.clear_cache();
+    }
+
+    pub(crate) fn is_bypass_host(&self, domain: &str) -> bool {
+        if domain.eq_ignore_ascii_case("localhost") {
+            return true;
+        }
+        self.bypass_host
+            .read()
+            .ok()
+            .and_then(|g| g.as_deref().map(|b| b.eq_ignore_ascii_case(domain)))
+            .unwrap_or(false)
+    }
+
     pub(crate) fn clear_cache(&self) {
         if let Ok(mut cache) = self.cache.lock() {
             cache.clear();
@@ -148,7 +192,7 @@ impl DohResolverState {
         cancel: &CancellationToken,
     ) -> DmcResult<Vec<Ipv4Addr>> {
         let cfg = self.config();
-        if !cfg.enabled {
+        if !cfg.enabled || self.is_bypass_host(domain) {
             return Ok(Vec::new());
         }
         if let Ok(ip) = domain.parse::<Ipv4Addr>() {
@@ -184,8 +228,12 @@ impl DohResolverState {
             .append_pair("name", domain)
             .append_pair("type", "A");
 
-        let req_fut = self
+        let bootstrap = self
             .bootstrap_http
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let req_fut = bootstrap
             .get(endpoint)
             .header(reqwest::header::ACCEPT, "application/dns-json")
             .timeout(Duration::from_millis(cfg.timeout_ms.max(200)))
@@ -263,27 +311,34 @@ impl DohResolverState {
             }
         }
 
-        if !addrs.is_empty() {
-            let now = Instant::now();
-            if let Ok(mut cache) = self.cache.lock() {
-                cache.retain(|_, v| now < v.expires_at);
-                if cache.len() >= MAX_DOH_CACHE_ENTRIES && !cache.contains_key(domain) {
-                    if let Some(oldest_key) = cache
-                        .iter()
-                        .min_by_key(|(_, v)| v.expires_at)
-                        .map(|(k, _)| k.clone())
-                    {
-                        cache.remove(&oldest_key);
-                    }
-                }
-                cache.insert(
-                    domain.to_string(),
-                    CachedDohEntry {
-                        addrs: addrs.clone(),
-                        expires_at: now + Duration::from_secs(min_ttl),
-                    },
-                );
+        if addrs.is_empty() {
+            if cfg.fallback_to_system_dns {
+                return Ok(Vec::new());
             }
+            return Err(DmcError::network(format!(
+                "DoH returned no IPv4 A records for {domain} and fallback_to_system_dns is disabled"
+            )));
+        }
+
+        let now = Instant::now();
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.retain(|_, v| now < v.expires_at);
+            if cache.len() >= MAX_DOH_CACHE_ENTRIES && !cache.contains_key(domain) {
+                if let Some(oldest_key) = cache
+                    .iter()
+                    .min_by_key(|(_, v)| v.expires_at)
+                    .map(|(k, _)| k.clone())
+                {
+                    cache.remove(&oldest_key);
+                }
+            }
+            cache.insert(
+                domain.to_string(),
+                CachedDohEntry {
+                    addrs: addrs.clone(),
+                    expires_at: now + Duration::from_secs(min_ttl),
+                },
+            );
         }
 
         Ok(addrs)
@@ -295,7 +350,7 @@ impl Resolve for DohResolverState {
         let state = self.clone();
         let domain = name.as_str().to_string();
         Box::pin(async move {
-            if !domain.eq_ignore_ascii_case("localhost") && state.config().enabled {
+            if !state.is_bypass_host(&domain) && state.config().enabled {
                 match state.resolve_ipv4(&domain, &CancellationToken::new()).await {
                     Ok(ips) if !ips.is_empty() => {
                         let addrs: Vec<SocketAddr> = ips

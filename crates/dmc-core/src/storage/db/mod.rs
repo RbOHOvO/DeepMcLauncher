@@ -116,23 +116,47 @@ impl AppDb {
     }
 
     pub fn list_non_exited_runs(&self) -> DmcResult<Vec<ActiveRunRecord>> {
-        self.list_active(None)
+        self.query_active_runs("", &[])
     }
 
+    /// Lists active/unverified runs for the formal instance only (`is_clone = 0`),
+    /// ensuring an isolated clone test-run never locks formal instance edits or launches.
     pub fn list_active_for_instance(&self, id: &str) -> DmcResult<Vec<ActiveRunRecord>> {
-        self.list_active(Some(id))
+        self.query_active_runs(
+            " AND is_clone = 0 AND instance_id = ?1 COLLATE NOCASE",
+            &[id],
+        )
     }
 
-    fn list_active(&self, id: Option<&str>) -> DmcResult<Vec<ActiveRunRecord>> {
+    /// Lists active/unverified runs for `instance_id` including any associated isolated clones (`is_clone IN (0, 1)`),
+    /// used by L3 `delete_instance_dir` to prevent deleting a parent instance while a clone is running.
+    pub fn list_active_for_instance_including_clones(
+        &self,
+        id: &str,
+    ) -> DmcResult<Vec<ActiveRunRecord>> {
+        self.query_active_runs(" AND instance_id = ?1 COLLATE NOCASE", &[id])
+    }
+
+    /// Lists active/unverified runs for a specific isolated clone (`is_clone = 1 AND clone_id = ?1`).
+    pub fn list_active_for_clone(&self, clone_id: &str) -> DmcResult<Vec<ActiveRunRecord>> {
+        self.query_active_runs(
+            " AND is_clone = 1 AND clone_id = ?1 COLLATE NOCASE",
+            &[clone_id],
+        )
+    }
+
+    fn query_active_runs(
+        &self,
+        extra_clause: &str,
+        bind_params: &[&str],
+    ) -> DmcResult<Vec<ActiveRunRecord>> {
         let conn = self.conn()?;
-        let mut sql = String::from("SELECT run_id, instance_id, is_clone, clone_id, state, pid, proc_start_time_ns, started_at, updated_at
-                                    FROM active_runs WHERE state != 'EXITED'");
-        if id.is_some() {
-            sql.push_str(" AND instance_id = ?1 COLLATE NOCASE");
-        }
-        sql.push_str(" ORDER BY started_at, run_id");
+        let sql = format!(
+            "SELECT run_id, instance_id, is_clone, clone_id, state, pid, proc_start_time_ns, started_at, updated_at
+             FROM active_runs WHERE state != 'EXITED'{extra_clause} ORDER BY started_at, run_id"
+        );
         let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(id), read_run)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(bind_params), read_run)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 

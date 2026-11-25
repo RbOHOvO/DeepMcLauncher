@@ -1,5 +1,5 @@
-//! 游戏子进程非 UTF-8 容错日志流读取、50ms / 200 行缓冲刷盘与无死锁优雅停机看门狗。
-//! Lossy byte-line stdout/stderr reader, 50ms / 200-line `BufWriter` batching, and deadlock-free exit supervisor.
+//! 游戏子进程非 UTF-8 容错日志流读取、超 64 KiB 整行脱敏截断、50ms 批刷盘与无竞态退出看门狗。
+//! Lossy byte-line reader with 64 KiB oversized-line redaction, `BufWriter` batching, and ordered exit hook.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -21,8 +21,10 @@ use crate::types::RunState;
 
 const LOG_BATCH_INTERVAL: Duration = Duration::from_millis(50);
 const LOG_BATCH_MAX_LINES: usize = 200;
-/// Cap individual raw log lines at 64 KiB so pathological single-line dumps cannot OOM.
+/// Cap individual raw log lines at 64 KiB; lines exceeding this without `\n` are drained and
+/// replaced as `<REDACTED:oversized_line>` so boundary-straddling secrets never leak (INV-04).
 const MAX_LOG_LINE_BYTES: usize = 64 * 1024;
+const OVERSIZED_LINE_PLACEHOLDER: &str = "<REDACTED:oversized_line>";
 /// Post-exit pipe drain ceiling so a grandchild inheriting stdout/stderr never wedges `active_runs`.
 const POST_EXIT_PIPE_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 
@@ -45,8 +47,8 @@ pub(super) struct LogSupervisorParams {
     pub kill_rx: oneshot::Receiver<Duration>,
 }
 
-/// Reads raw byte lines (bounded to 64 KiB each) and decodes via `String::from_utf8_lossy`
-/// so GBK / CP936 or arbitrary non-UTF-8 bytes never kill the log reader or block the JVM pipe.
+/// Reads raw byte lines up to 64 KiB (`String::from_utf8_lossy`). Any line exceeding 64 KiB without
+/// `\n` is zero-allocation drained until `\n`/EOF and emitted as `<REDACTED:oversized_line>`.
 async fn pipe_reader_lossy<R: AsyncRead + Unpin>(reader: R, tx: mpsc::Sender<String>) {
     let mut buf_reader = BufReader::with_capacity(16 * 1024, reader);
     let mut line_buf: Vec<u8> = Vec::with_capacity(512);
@@ -55,8 +57,9 @@ async fn pipe_reader_lossy<R: AsyncRead + Unpin>(reader: R, tx: mpsc::Sender<Str
         line_buf.clear();
         let mut hit_newline = false;
         let mut eof = false;
+        let mut oversized = false;
 
-        while line_buf.len() < MAX_LOG_LINE_BYTES {
+        loop {
             let available = match buf_reader.fill_buf().await {
                 Ok([]) => {
                     eof = true;
@@ -70,30 +73,46 @@ async fn pipe_reader_lossy<R: AsyncRead + Unpin>(reader: R, tx: mpsc::Sender<Str
                 }
             };
 
-            let remaining_cap = MAX_LOG_LINE_BYTES - line_buf.len();
             if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
-                let copy_len = nl_pos.min(remaining_cap);
-                line_buf.extend_from_slice(&available[..copy_len]);
+                if !oversized && line_buf.len() + nl_pos <= MAX_LOG_LINE_BYTES {
+                    line_buf.extend_from_slice(&available[..nl_pos]);
+                } else {
+                    line_buf.clear();
+                    oversized = true;
+                }
                 buf_reader.consume(nl_pos + 1);
                 hit_newline = true;
                 break;
             } else {
-                let consume_len = available.len().min(remaining_cap);
-                line_buf.extend_from_slice(&available[..consume_len]);
-                buf_reader.consume(consume_len);
-                if line_buf.len() >= MAX_LOG_LINE_BYTES {
-                    break;
+                let avail_len = available.len();
+                if !oversized && line_buf.len() + avail_len <= MAX_LOG_LINE_BYTES {
+                    line_buf.extend_from_slice(available);
+                } else {
+                    line_buf.clear();
+                    oversized = true;
                 }
+                buf_reader.consume(avail_len);
             }
+        }
+
+        if oversized {
+            if tx
+                .send(OVERSIZED_LINE_PLACEHOLDER.to_string())
+                .await
+                .is_err()
+            {
+                break;
+            }
+            if eof {
+                break;
+            }
+            continue;
         }
 
         if eof && line_buf.is_empty() {
             break;
         }
 
-        if line_buf.last() == Some(&b'\n') {
-            line_buf.pop();
-        }
         if line_buf.last() == Some(&b'\r') {
             line_buf.pop();
         }
@@ -131,7 +150,7 @@ fn build_unregistered_secret_matcher(
 }
 
 /// Spawns background tasks that read stdout/stderr, scrub credentials, buffer-append to `log_file`,
-/// publish 50ms `McLogBatch` events, and observe exit / non-blocking graceful termination.
+/// publish 50ms `McLogBatch` events, and persist `EXITED` before clearing `active_map`.
 pub(super) fn spawn_log_and_exit_supervisor(params: LogSupervisorParams) {
     let LogSupervisorParams {
         run_id,
@@ -193,7 +212,11 @@ pub(super) fn spawn_log_and_exit_supervisor(params: LogSupervisorParams) {
                 maybe_line = line_rx.recv(), if !log_closed => {
                     match maybe_line {
                         Some(raw_line) => {
-                            let scrubbed = scrub_line(&raw_line, extra_matcher.as_ref(), &redactor);
+                            let scrubbed = if raw_line == OVERSIZED_LINE_PLACEHOLDER {
+                                raw_line
+                            } else {
+                                scrub_line(&raw_line, extra_matcher.as_ref(), &redactor)
+                            };
                             if let Some(ref mut writer) = file {
                                 let _ = writer.write_all(scrubbed.as_bytes()).await;
                                 let _ = writer.write_all(b"\n").await;
@@ -238,12 +261,20 @@ pub(super) fn spawn_log_and_exit_supervisor(params: LogSupervisorParams) {
 
         flush_log_batch(&events, &run_id, &mut seq, &mut batch, &mut file).await;
         drop(line_rx);
+
+        // Fix #5a: Persist EXITED in DB BEFORE removing `run_id` from `active_map`!
+        if let Err(err) = hook.on_exited(&run_id, exit_code).await {
+            tracing::warn!(
+                run_id = %run_id,
+                error = %err,
+                "RunLifecycleHook::on_exited failed while finalizing exited process"
+            );
+        }
         {
             let mut active = active_map.lock().await;
             active.remove(&run_id);
         }
 
-        let _ = hook.on_exited(&run_id, exit_code).await;
         events.publish_typed(
             TOPIC_MC_PROCESS_STATE,
             &McProcessStateEvent {
