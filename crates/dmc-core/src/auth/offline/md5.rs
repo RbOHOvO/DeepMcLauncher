@@ -1,5 +1,5 @@
-// RFC 1321 MD5 for Minecraft's legacy offline UUID. UUID v3's namespace-based
-// constructor hashes an extra 16 bytes, so it cannot implement Java's raw digest.
+//! RFC 1321 MD5 for Minecraft's legacy offline UUID. UUID v3's namespace-based
+//! constructor hashes an extra 16 bytes, so it cannot implement Java's raw digest.
 
 const SHIFTS: [[u32; 4]; 4] = [
     [7, 12, 17, 22],

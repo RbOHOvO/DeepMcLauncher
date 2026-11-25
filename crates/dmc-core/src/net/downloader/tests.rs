@@ -1,0 +1,711 @@
+//! Axum local mock HTTP server tests for `MultiSourceDownloader`.
+
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use axum::body::Body;
+use axum::extract::{Path as AxumPath, State};
+use axum::http::{header, HeaderMap, StatusCode as AxumStatus};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::Router;
+use bytes::Bytes;
+use futures_util::stream;
+use sha1::Sha1;
+use sha2::{Digest, Sha256};
+use tokio::fs;
+use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
+
+use super::*;
+use crate::events::{TaskProgressBatch, TOPIC_TASK_PROGRESS_BATCH};
+use crate::net::mirrors::{BmclapiMirror, MojangOfficialMirror};
+use crate::types::{AssetKind, HashSpec, NetworkSettings};
+
+fn sha1_hex(data: &[u8]) -> String {
+    let mut h = Sha1::new();
+    h.update(data);
+    hex::encode(h.finalize())
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(data);
+    hex::encode(h.finalize())
+}
+
+async fn spawn_router(router: Router) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind local mock server");
+    let addr = listener.local_addr().expect("local addr");
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    (addr, handle)
+}
+
+fn serve_range_bytes(full: &[u8], headers: &HeaderMap) -> Response {
+    if let Some(raw_range) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+        if let Some(rest) = raw_range.strip_prefix("bytes=") {
+            if let Some(start_str) = rest.strip_suffix('-') {
+                if let Ok(start) = start_str.parse::<usize>() {
+                    if start < full.len() {
+                        let slice = Bytes::copy_from_slice(&full[start..]);
+                        return (
+                            AxumStatus::PARTIAL_CONTENT,
+                            [
+                                (
+                                    header::CONTENT_RANGE,
+                                    format!("bytes {}-{}/{}", start, full.len() - 1, full.len()),
+                                ),
+                                (header::CONTENT_LENGTH, slice.len().to_string()),
+                            ],
+                            slice,
+                        )
+                            .into_response();
+                    }
+                    return AxumStatus::RANGE_NOT_SATISFIABLE.into_response();
+                }
+            }
+        }
+    }
+
+    (
+        AxumStatus::OK,
+        [(header::CONTENT_LENGTH, full.len().to_string())],
+        Bytes::copy_from_slice(full),
+    )
+        .into_response()
+}
+
+#[tokio::test]
+async fn concurrent_batch_download_verifies_sha1_sha256_and_polite_user_agent() {
+    let payload_a = Arc::new(b"fabric-loader-binary-payload-alpha-1234567890".repeat(64));
+    let payload_b = Arc::new(b"minecraft-client-asset-payload-bravo-0987654321".repeat(64));
+    let seen_ua_ok = Arc::new(AtomicBool::new(false));
+
+    #[derive(Clone)]
+    struct MockState {
+        a: Arc<Vec<u8>>,
+        b: Arc<Vec<u8>>,
+        ua_ok: Arc<AtomicBool>,
+    }
+
+    let state = MockState {
+        a: Arc::clone(&payload_a),
+        b: Arc::clone(&payload_b),
+        ua_ok: Arc::clone(&seen_ua_ok),
+    };
+
+    let app = Router::new()
+        .route(
+            "/files/:name",
+            get(
+                |AxumPath(name): AxumPath<String>,
+                 headers: HeaderMap,
+                 State(st): State<MockState>| async move {
+                    if let Some(ua) = headers
+                        .get(header::USER_AGENT)
+                        .and_then(|v| v.to_str().ok())
+                    {
+                        if ua.starts_with("DeepMinecraft/") {
+                            st.ua_ok.store(true, Ordering::SeqCst);
+                        }
+                    }
+                    match name.as_str() {
+                        "a.jar" => serve_range_bytes(&st.a, &headers),
+                        "b.jar" => serve_range_bytes(&st.b, &headers),
+                        _ => AxumStatus::NOT_FOUND.into_response(),
+                    }
+                },
+            ),
+        )
+        .with_state(state);
+
+    let (addr, server_handle) = spawn_router(app).await;
+    let base_url = format!("http://{addr}");
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dest_a = tmp.path().join("mods/a.jar");
+    let dest_b = tmp.path().join("mods/b.jar");
+
+    let registry = Arc::new(MirrorRegistry::empty());
+    registry.register(Arc::new(MojangOfficialMirror::default()), true);
+
+    let client = NetClient::new(&NetworkSettings::default(), None).expect("client");
+    let downloader = MultiSourceDownloader::with_defaults(client, registry, None);
+
+    let items = vec![
+        DownloadItem {
+            url: format!("{base_url}/files/a.jar"),
+            asset_kind: AssetKind::Library,
+            dest_path: dest_a.clone(),
+            hash: Some(HashSpec::Sha1(sha1_hex(&payload_a))),
+            expected_size: Some(payload_a.len() as u64),
+            allow_mirrors: true,
+        },
+        DownloadItem {
+            url: format!("{base_url}/files/b.jar"),
+            asset_kind: AssetKind::Asset,
+            dest_path: dest_b.clone(),
+            hash: Some(HashSpec::Sha256(sha256_hex(&payload_b))),
+            expected_size: Some(payload_b.len() as u64),
+            allow_mirrors: true,
+        },
+    ];
+
+    let report = downloader
+        .download_batch(
+            "task_batch_1",
+            "Install Libraries",
+            items.clone(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("batch download succeeds");
+
+    assert_eq!(report.completed_files, 2);
+    assert_eq!(report.skipped_existing, 0);
+    assert_eq!(
+        report.total_bytes,
+        (payload_a.len() + payload_b.len()) as u64
+    );
+    assert!(seen_ua_ok.load(Ordering::SeqCst));
+    assert_eq!(fs::read(&dest_a).await.unwrap(), *payload_a);
+    assert_eq!(fs::read(&dest_b).await.unwrap(), *payload_b);
+    assert!(!part_path_for(&dest_a).exists());
+    assert!(!part_path_for(&dest_b).exists());
+
+    let second = downloader
+        .download_batch(
+            "task_batch_2",
+            "Verify Existing",
+            items,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("skip existing");
+    assert_eq!(second.completed_files, 2);
+    assert_eq!(second.skipped_existing, 2);
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn mirror_404_500_429_and_corrupt_hash_automatically_fail_over_to_official() {
+    let f_404 = Arc::new(b"fresh-release-manifest-not-synced-yet".to_vec());
+    let f_500 = Arc::new(b"library-with-mirror-500-glitch".to_vec());
+    let f_bad_hash = Arc::new(b"authentic-official-client-bytes".to_vec());
+    let f_429 = Arc::new(b"rate-limited-asset-payload".to_vec());
+
+    let bmcl_hits = Arc::new(AtomicUsize::new(0));
+    let bmcl_hits_clone = Arc::clone(&bmcl_hits);
+
+    let bmcl_router = Router::new().route(
+        "/files/:name",
+        get(move |AxumPath(name): AxumPath<String>| {
+            let hits = Arc::clone(&bmcl_hits_clone);
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                match name.as_str() {
+                    "unsynced.json" => AxumStatus::NOT_FOUND.into_response(),
+                    "broken.jar" => AxumStatus::INTERNAL_SERVER_ERROR.into_response(),
+                    "tampered.jar" => (
+                        AxumStatus::OK,
+                        Bytes::from_static(b"corrupted-wrong-bytes!"),
+                    )
+                        .into_response(),
+                    "throttled.bin" => AxumStatus::TOO_MANY_REQUESTS.into_response(),
+                    _ => AxumStatus::NOT_FOUND.into_response(),
+                }
+            }
+        }),
+    );
+
+    #[derive(Clone)]
+    struct OfficialData {
+        f_404: Arc<Vec<u8>>,
+        f_500: Arc<Vec<u8>>,
+        f_bad_hash: Arc<Vec<u8>>,
+        f_429: Arc<Vec<u8>>,
+    }
+
+    let official_state = OfficialData {
+        f_404: Arc::clone(&f_404),
+        f_500: Arc::clone(&f_500),
+        f_bad_hash: Arc::clone(&f_bad_hash),
+        f_429: Arc::clone(&f_429),
+    };
+
+    let official_router = Router::new()
+        .route(
+            "/files/:name",
+            get(
+                |AxumPath(name): AxumPath<String>,
+                 headers: HeaderMap,
+                 State(st): State<OfficialData>| async move {
+                    match name.as_str() {
+                        "unsynced.json" => serve_range_bytes(&st.f_404, &headers),
+                        "broken.jar" => serve_range_bytes(&st.f_500, &headers),
+                        "tampered.jar" => serve_range_bytes(&st.f_bad_hash, &headers),
+                        "throttled.bin" => serve_range_bytes(&st.f_429, &headers),
+                        _ => AxumStatus::NOT_FOUND.into_response(),
+                    }
+                },
+            ),
+        )
+        .with_state(official_state);
+
+    let (bmcl_addr, bmcl_srv) = spawn_router(bmcl_router).await;
+    let (off_addr, off_srv) = spawn_router(official_router).await;
+
+    let off_base = format!("http://{off_addr}");
+    let bmcl_base = format!("http://{bmcl_addr}");
+
+    let registry = Arc::new(MirrorRegistry::empty());
+    registry.register(
+        Arc::new(
+            BmclapiMirror::new(100, 8)
+                .with_base_url(&bmcl_base)
+                .with_custom_rewrite(&off_base, &bmcl_base),
+        ),
+        true,
+    );
+    registry.register(Arc::new(MojangOfficialMirror::new(10, 8)), true);
+
+    let cfg = DownloaderConfig {
+        max_rate_limit_retries: 1,
+        rate_limit_base_backoff: Duration::from_millis(15),
+        ..DownloaderConfig::default()
+    };
+    let downloader = MultiSourceDownloader::new(NetClient::default(), registry, None, cfg);
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let make_item = |name: &str, data: &[u8]| DownloadItem {
+        url: format!("{off_base}/files/{name}"),
+        asset_kind: AssetKind::Library,
+        dest_path: tmp.path().join(name),
+        hash: Some(HashSpec::Sha256(sha256_hex(data))),
+        expected_size: None,
+        allow_mirrors: true,
+    };
+
+    let items = vec![
+        make_item("unsynced.json", &f_404),
+        make_item("broken.jar", &f_500),
+        make_item("tampered.jar", &f_bad_hash),
+        make_item("throttled.bin", &f_429),
+    ];
+
+    let report = downloader
+        .download_batch(
+            "task_failover",
+            "Failover Test",
+            items,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("all 4 items fail over cleanly to official source");
+
+    assert_eq!(report.completed_files, 4);
+    assert_eq!(report.fallback_to_official_count, 4);
+    assert_eq!(bmcl_hits.load(Ordering::SeqCst), 5);
+    assert_eq!(
+        fs::read(tmp.path().join("tampered.jar")).await.unwrap(),
+        *f_bad_hash
+    );
+
+    bmcl_srv.abort();
+    off_srv.abort();
+}
+
+#[tokio::test]
+async fn part_file_resumes_with_http_206_partial_content() {
+    let full_data: Arc<Vec<u8>> = Arc::new((0_u32..10_000).flat_map(|n| n.to_le_bytes()).collect());
+    let split_offset = 16_000_usize;
+
+    let saw_206_range = Arc::new(AtomicBool::new(false));
+    let saw_206_clone = Arc::clone(&saw_206_range);
+    let data_clone = Arc::clone(&full_data);
+
+    let router = Router::new().route(
+        "/resume.bin",
+        get(move |headers: HeaderMap| {
+            let data = Arc::clone(&data_clone);
+            let flag = Arc::clone(&saw_206_clone);
+            async move {
+                if let Some(r) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+                    if r == format!("bytes={split_offset}-") {
+                        flag.store(true, Ordering::SeqCst);
+                    }
+                }
+                serve_range_bytes(&data, &headers)
+            }
+        }),
+    );
+
+    let (addr, srv) = spawn_router(router).await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dest = tmp.path().join("resume.bin");
+    let part = part_path_for(&dest);
+
+    fs::write(&part, &full_data[..split_offset])
+        .await
+        .expect("write initial .part");
+
+    let registry = Arc::new(MirrorRegistry::empty());
+    registry.register(Arc::new(MojangOfficialMirror::default()), true);
+    let downloader = MultiSourceDownloader::with_defaults(NetClient::default(), registry, None);
+
+    let item = DownloadItem {
+        url: format!("http://{addr}/resume.bin"),
+        asset_kind: AssetKind::ClientJar,
+        dest_path: dest.clone(),
+        hash: Some(HashSpec::Sha256(sha256_hex(&full_data))),
+        expected_size: Some(full_data.len() as u64),
+        allow_mirrors: true,
+    };
+
+    let report = downloader
+        .download_one("task_resume", item, CancellationToken::new())
+        .await
+        .expect("resume succeeds");
+
+    assert!(saw_206_range.load(Ordering::SeqCst));
+    assert_eq!(report.completed_files, 1);
+    assert_eq!(report.total_bytes, full_data.len() as u64);
+    assert!(!part.exists());
+    assert_eq!(fs::read(&dest).await.unwrap(), *full_data);
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn hot_disabling_bmclapi_mid_download_switches_to_official_without_dropping_task() {
+    let chunk_size = 8 * 1024;
+    let total_chunks = 8;
+    let full_data: Arc<Vec<u8>> = Arc::new(
+        (0..(chunk_size * total_chunks))
+            .map(|i| ((i * 31 + 7) % 251) as u8)
+            .collect(),
+    );
+
+    let (entered_bmcl_tx, entered_bmcl_rx) = tokio::sync::oneshot::channel::<()>();
+    let entered_bmcl_tx = Arc::new(Mutex::new(Some(entered_bmcl_tx)));
+    let bmcl_data = Arc::clone(&full_data);
+
+    let bmcl_router = Router::new().route(
+        "/stream.jar",
+        get(move |_headers: HeaderMap| {
+            let data = Arc::clone(&bmcl_data);
+            let notify = Arc::clone(&entered_bmcl_tx);
+            async move {
+                let body_stream = async_stream_chunks(data, chunk_size, notify);
+                Response::builder()
+                    .status(AxumStatus::OK)
+                    .body(Body::from_stream(body_stream))
+                    .unwrap()
+            }
+        }),
+    );
+
+    let official_range_hit = Arc::new(AtomicBool::new(false));
+    let official_range_clone = Arc::clone(&official_range_hit);
+    let official_data = Arc::clone(&full_data);
+
+    let official_router = Router::new().route(
+        "/stream.jar",
+        get(move |headers: HeaderMap| {
+            let data = Arc::clone(&official_data);
+            let range_flag = Arc::clone(&official_range_clone);
+            async move {
+                if headers.contains_key(header::RANGE) {
+                    range_flag.store(true, Ordering::SeqCst);
+                }
+                serve_range_bytes(&data, &headers)
+            }
+        }),
+    );
+
+    let (bmcl_addr, bmcl_srv) = spawn_router(bmcl_router).await;
+    let (off_addr, off_srv) = spawn_router(official_router).await;
+    let off_base = format!("http://{off_addr}");
+    let bmcl_base = format!("http://{bmcl_addr}");
+
+    let registry = Arc::new(MirrorRegistry::empty());
+    registry.register(
+        Arc::new(
+            BmclapiMirror::new(100, 4)
+                .with_base_url(&bmcl_base)
+                .with_custom_rewrite(&off_base, &bmcl_base),
+        ),
+        true,
+    );
+    registry.register(Arc::new(MojangOfficialMirror::new(10, 4)), true);
+
+    let downloader =
+        MultiSourceDownloader::with_defaults(NetClient::default(), Arc::clone(&registry), None);
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dest = tmp.path().join("stream.jar");
+    let part = part_path_for(&dest);
+    let item = DownloadItem {
+        url: format!("{off_base}/stream.jar"),
+        asset_kind: AssetKind::Library,
+        dest_path: dest.clone(),
+        hash: Some(HashSpec::Sha256(sha256_hex(&full_data))),
+        expected_size: Some(full_data.len() as u64),
+        allow_mirrors: true,
+    };
+
+    let dl_clone = downloader.clone();
+    let dl_task = tokio::spawn(async move {
+        dl_clone
+            .download_one("task_hot_switch", item, CancellationToken::new())
+            .await
+    });
+
+    entered_bmcl_rx.await.expect("BMCLAPI stream started");
+    wait_for_part_bytes(&part, chunk_size as u64).await;
+    assert!(downloader.set_mirror_enabled("bmclapi", false));
+
+    let report = dl_task
+        .await
+        .expect("join download task")
+        .expect("download seamlessly switches to official and completes");
+
+    assert_eq!(report.completed_files, 1);
+    assert_eq!(report.fallback_to_official_count, 1);
+    assert!(official_range_hit.load(Ordering::SeqCst));
+    assert_eq!(fs::read(&dest).await.unwrap(), *full_data);
+
+    bmcl_srv.abort();
+    off_srv.abort();
+}
+
+#[tokio::test]
+async fn disabling_all_mirrors_pauses_with_part_preserved_and_reenabling_resumes() {
+    let chunk_size = 8 * 1024;
+    let full_data: Arc<Vec<u8>> = Arc::new(vec![0x5A_u8; chunk_size * 6]);
+
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+    let started_tx = Arc::new(Mutex::new(Some(started_tx)));
+    let srv_data = Arc::clone(&full_data);
+
+    let router = Router::new().route(
+        "/pack.zip",
+        get(move |headers: HeaderMap| {
+            let data = Arc::clone(&srv_data);
+            let notify = Arc::clone(&started_tx);
+            async move {
+                if headers.contains_key(header::RANGE) {
+                    return serve_range_bytes(&data, &headers);
+                }
+                let body_stream = async_stream_chunks(data, chunk_size, notify);
+                Response::builder()
+                    .status(AxumStatus::OK)
+                    .body(Body::from_stream(body_stream))
+                    .unwrap()
+            }
+        }),
+    );
+
+    let (addr, srv) = spawn_router(router).await;
+    let registry = Arc::new(MirrorRegistry::empty());
+    registry.register(Arc::new(MojangOfficialMirror::default()), true);
+
+    let bus = EventBus::default();
+    let downloader = MultiSourceDownloader::with_defaults(
+        NetClient::default(),
+        Arc::clone(&registry),
+        Some(bus),
+    );
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dest = tmp.path().join("pack.zip");
+    let part = part_path_for(&dest);
+    let item = DownloadItem {
+        url: format!("http://{addr}/pack.zip"),
+        asset_kind: AssetKind::Mod,
+        dest_path: dest.clone(),
+        hash: Some(HashSpec::Sha256(sha256_hex(&full_data))),
+        expected_size: Some(full_data.len() as u64),
+        allow_mirrors: true,
+    };
+
+    let dl_clone = downloader.clone();
+    let item_clone = item.clone();
+    let first_run = tokio::spawn(async move {
+        dl_clone
+            .download_one("task_pause_zero", item_clone, CancellationToken::new())
+            .await
+    });
+
+    started_rx.await.expect("initial chunks written");
+    wait_for_part_bytes(&part, chunk_size as u64).await;
+    assert!(downloader.set_mirror_enabled("mojang", false));
+
+    let err = first_run
+        .await
+        .expect("join")
+        .expect_err("must pause with PausedNoMirror");
+    assert_eq!(err.code, ErrorCode::PausedNoMirror);
+    assert!(!dest.exists());
+    let saved_part_len = fs::metadata(&part)
+        .await
+        .expect(".part file must be preserved")
+        .len();
+    assert!(saved_part_len >= (chunk_size * 2) as u64);
+    assert!(saved_part_len < full_data.len() as u64);
+
+    assert!(downloader.set_mirror_enabled("mojang", true));
+    let report = downloader
+        .download_one("task_resume_after_pause", item, CancellationToken::new())
+        .await
+        .expect("resumes cleanly after re-enabling mirror");
+
+    assert_eq!(report.completed_files, 1);
+    assert!(!part.exists());
+    assert_eq!(fs::read(&dest).await.unwrap(), *full_data);
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn progress_events_are_throttled_at_100ms_intervals_without_chunk_flooding() {
+    let payload = Arc::new(vec![0xAB_u8; 25 * 1024]);
+    let payload_srv = Arc::clone(&payload);
+
+    let router = Router::new().route(
+        "/paced.jar",
+        get(move || {
+            let data = Arc::clone(&payload_srv);
+            async move {
+                let stream = stream::unfold(0_usize, move |idx| {
+                    let data = Arc::clone(&data);
+                    async move {
+                        if idx >= 25 {
+                            return None;
+                        }
+                        tokio::time::sleep(Duration::from_millis(12)).await;
+                        let start = idx * 1024;
+                        let slice = Bytes::copy_from_slice(&data[start..start + 1024]);
+                        Some((Ok::<Bytes, std::io::Error>(slice), idx + 1))
+                    }
+                });
+                Response::builder()
+                    .status(AxumStatus::OK)
+                    .body(Body::from_stream(stream))
+                    .unwrap()
+            }
+        }),
+    );
+
+    let (addr, srv) = spawn_router(router).await;
+    let bus = EventBus::default();
+    let mut rx = bus.subscribe();
+
+    let registry = Arc::new(MirrorRegistry::empty());
+    registry.register(Arc::new(MojangOfficialMirror::default()), true);
+    let downloader =
+        MultiSourceDownloader::with_defaults(NetClient::default(), registry, Some(bus));
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let item = DownloadItem {
+        url: format!("http://{addr}/paced.jar"),
+        asset_kind: AssetKind::ClientJar,
+        dest_path: tmp.path().join("paced.jar"),
+        hash: Some(HashSpec::Sha1(sha1_hex(&payload))),
+        expected_size: Some(payload.len() as u64),
+        allow_mirrors: true,
+    };
+
+    let report = downloader
+        .download_batch(
+            "task_progress_throttle",
+            "Download Client",
+            vec![item],
+            CancellationToken::new(),
+        )
+        .await
+        .expect("paced download succeeds");
+    assert_eq!(report.completed_files, 1);
+
+    let mut received_batches: Vec<TaskProgressBatch> = Vec::new();
+    while let Ok(env) = rx.try_recv() {
+        if env.topic == TOPIC_TASK_PROGRESS_BATCH {
+            let parsed: TaskProgressBatch =
+                serde_json::from_value(env.payload).expect("valid TaskProgressBatch");
+            received_batches.push(parsed);
+        }
+    }
+
+    assert!(
+        received_batches
+            .iter()
+            .any(|b| b.tasks[0].status == "running"),
+        "expected at least one 100ms periodic running progress batch, got: {received_batches:?}"
+    );
+    assert_eq!(
+        received_batches.last().unwrap().tasks[0].status,
+        "completed"
+    );
+    assert!(
+        received_batches.len() <= 8,
+        "expected 100ms throttled batches (<=8), got {}",
+        received_batches.len()
+    );
+
+    srv.abort();
+}
+
+async fn wait_for_part_bytes(part_path: &Path, min_bytes: u64) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if let Ok(meta) = fs::metadata(part_path).await {
+            if meta.len() >= min_bytes {
+                return;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!(
+        "timed out waiting for {} to reach {} bytes",
+        part_path.display(),
+        min_bytes
+    );
+}
+
+fn async_stream_chunks(
+    data: Arc<Vec<u8>>,
+    chunk_size: usize,
+    started_notify: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
+) -> impl futures_util::Stream<Item = Result<Bytes, std::io::Error>> + Send {
+    stream::unfold(0_usize, move |idx| {
+        let data = Arc::clone(&data);
+        let notify = Arc::clone(&started_notify);
+        async move {
+            let start = idx * chunk_size;
+            if start >= data.len() {
+                return None;
+            }
+            if idx == 2 {
+                if let Some(tx) = notify.lock().await.take() {
+                    let _ = tx.send(());
+                }
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            } else if idx > 2 {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            let end = (start + chunk_size).min(data.len());
+            Some((
+                Ok::<Bytes, std::io::Error>(Bytes::copy_from_slice(&data[start..end])),
+                idx + 1,
+            ))
+        }
+    })
+}

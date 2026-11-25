@@ -1,7 +1,7 @@
 //! Security descriptors are supplied at CREATE_NEW time, before a single secret byte is written.
 //! Permission checks operate on the same handle used for reading.
 use std::ffi::{c_void, CStr};
-use std::fs::File;
+use std::fs::{self, File};
 use std::io;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
@@ -121,6 +121,19 @@ impl CurrentUser {
             Ok(LocalAllocation(descriptor))
         }
     }
+}
+
+pub(super) fn prepare_app_dir(path: &Path) -> DmcResult<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    builder.create(path)?;
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_dir() || meta.file_attributes() & 0x400 != 0 {
+        return Err(DmcError::credentials_insecure(
+            "Invalid credential directory",
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn create_private(path: &Path) -> io::Result<File> {

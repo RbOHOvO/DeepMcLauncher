@@ -3,6 +3,7 @@ pub mod config;
 pub mod db;
 pub mod instances;
 pub mod locks;
+mod metadata_dir;
 pub mod paths;
 
 pub use config::ConfigStore;

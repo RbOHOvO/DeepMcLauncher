@@ -1,0 +1,252 @@
+//! Java 探测、动态版本匹配（Java 8..25+ 与 Rosetta 2）及安全解压校验单元测试集（共 8 项）。
+//! Unit tests for Java probing, version/arch matching, and verified archive extraction.
+
+use std::fs::File;
+use std::io::Write;
+use std::path::PathBuf;
+
+use super::archive::compute_file_sha256;
+use super::*;
+use crate::error::ErrorCode;
+use crate::types::{JavaInstallSource, JavaRuntimeInfo, TargetArch};
+
+fn sample_java(major: u32, arch: TargetArch, managed: bool) -> JavaRuntimeInfo {
+    JavaRuntimeInfo {
+        path: PathBuf::from(format!("/opt/jdk-{major}-{arch:?}/bin/java")),
+        major_version: major,
+        full_version: format!("{major}.0.1"),
+        arch,
+        vendor: "Eclipse Adoptium".to_string(),
+        managed_by_dmc: managed,
+    }
+}
+
+#[test]
+fn mc_26_1_matches_java_25_and_arm64_on_apple_silicon() {
+    let req = JavaMatchRequest {
+        mc_version: "26.1".to_string(),
+        required_java_major: 25,
+        mojang_component: Some("java-runtime-epsilon".to_string()),
+        host: HostPlatform::new(HostOs::MacOs, TargetArch::Arm64),
+    };
+    let plan = plan_java_runtime(&req, &[]).expect("plan java 25");
+    assert_eq!(plan.required_major, 25);
+    assert_eq!(plan.target_arch, TargetArch::Arm64);
+    assert!(!plan.requires_rosetta);
+    assert!(plan.existing_match.is_none());
+    assert_eq!(plan.download_source, Some(JavaInstallSource::MojangRuntime));
+    assert_eq!(plan.component_name.as_deref(), Some("java-runtime-epsilon"));
+}
+
+#[test]
+fn apple_silicon_selects_arm64_for_1_21_1_and_x86_64_rosetta_for_1_18_2() {
+    let apple_silicon = HostPlatform::new(HostOs::MacOs, TargetArch::Arm64);
+    let installed = vec![
+        sample_java(21, TargetArch::Arm64, true),
+        sample_java(17, TargetArch::X86_64, false),
+        sample_java(17, TargetArch::Arm64, true),
+    ];
+
+    let req_121 = JavaMatchRequest {
+        mc_version: "1.21.1".to_string(),
+        required_java_major: 21,
+        mojang_component: Some("java-runtime-delta".to_string()),
+        host: apple_silicon,
+    };
+    let plan_121 = plan_java_runtime(&req_121, &installed).expect("plan 1.21.1");
+    assert_eq!(plan_121.target_arch, TargetArch::Arm64);
+    assert!(!plan_121.requires_rosetta);
+    assert_eq!(
+        plan_121.existing_match.as_ref().map(|j| j.arch),
+        Some(TargetArch::Arm64)
+    );
+    assert!(plan_121.download_source.is_none());
+
+    let req_118 = JavaMatchRequest {
+        mc_version: "1.18.2".to_string(),
+        required_java_major: 17,
+        mojang_component: Some("java-runtime-beta".to_string()),
+        host: apple_silicon,
+    };
+    let plan_118 = plan_java_runtime(&req_118, &installed).expect("plan 1.18.2");
+    assert_eq!(plan_118.target_arch, TargetArch::X86_64);
+    assert!(plan_118.requires_rosetta);
+    assert_eq!(
+        plan_118.existing_match.as_ref().map(|j| j.arch),
+        Some(TargetArch::X86_64)
+    );
+
+    let missing_rosetta = RosettaStatus::Missing {
+        install_command: ROSETTA_INSTALL_CMD.to_string(),
+    };
+    let err = ensure_rosetta_ready(&plan_118, &missing_rosetta)
+        .expect_err("missing rosetta must return install hint");
+    assert!(err
+        .hint
+        .as_deref()
+        .unwrap_or_default()
+        .contains("softwareupdate --install-rosetta"));
+}
+
+#[test]
+fn mc_1_12_2_matches_java_8_and_prefers_managed_runtime() {
+    let win = HostPlatform::new(HostOs::Windows, TargetArch::X86_64);
+    let installed = vec![
+        sample_java(8, TargetArch::X86_64, false),
+        sample_java(8, TargetArch::X86_64, true),
+    ];
+    let req = JavaMatchRequest {
+        mc_version: "1.12.2".to_string(),
+        required_java_major: 8,
+        mojang_component: Some("jre-legacy".to_string()),
+        host: win,
+    };
+    let plan = plan_java_runtime(&req, &installed).expect("plan 1.12.2");
+    assert_eq!(plan.required_major, 8);
+    assert_eq!(plan.target_arch, TargetArch::X86_64);
+    assert!(!plan.requires_rosetta);
+    assert!(
+        plan.existing_match
+            .expect("should match java 8")
+            .managed_by_dmc
+    );
+}
+
+#[test]
+fn parses_legacy_and_modern_java_versions() {
+    assert_eq!(parse_java_major_from_version_str("1.8.0_412"), Some(8));
+    assert_eq!(parse_java_major_from_version_str("1.7.0_80"), Some(7));
+    assert_eq!(parse_java_major_from_version_str("17.0.12"), Some(17));
+    assert_eq!(parse_java_major_from_version_str("21.0.5"), Some(21));
+    assert_eq!(parse_java_major_from_version_str("25.0.1"), Some(25));
+    assert_eq!(parse_java_major_from_version_str("25-ea"), Some(25));
+    assert_eq!(parse_java_major_from_version_str("29.0.1+10"), Some(29));
+    assert_eq!(parse_java_major_from_version_str(""), None);
+}
+
+#[test]
+fn parses_java_version_command_outputs() {
+    let java8 = r#"java version "1.8.0_412"
+Java(TM) SE Runtime Environment (build 1.8.0_412-b08)
+Java HotSpot(TM) 64-Bit Server VM (build 25.412-b08, mixed mode)"#;
+    let p8 = parse_java_version_output(java8).expect("parse java 8");
+    assert_eq!(p8.major_version, 8);
+    assert_eq!(p8.full_version, "1.8.0_412");
+    assert_eq!(p8.vendor, "Oracle");
+
+    let java21 = r#"Property settings:
+    java.vendor = Eclipse Adoptium
+    java.version = 21.0.5
+    os.arch = aarch64
+openjdk version "21.0.5" 2024-10-15 LTS
+OpenJDK Runtime Environment Temurin-21.0.5+11 (build 21.0.5+11-LTS)"#;
+    let p21 = parse_java_version_output(java21).expect("parse java 21");
+    assert_eq!(p21.major_version, 21);
+    assert_eq!(p21.full_version, "21.0.5");
+    assert_eq!(p21.arch, Some(TargetArch::Arm64));
+    assert_eq!(p21.vendor, "Eclipse Adoptium");
+
+    let java25 = r#"Property settings:
+    java.vendor = Eclipse Adoptium
+    java.version = 25.0.1
+    os.arch = x86_64
+openjdk version "25.0.1" 2025-10-21 LTS"#;
+    let p25 = parse_java_version_output(java25).expect("parse java 25");
+    assert_eq!(p25.major_version, 25);
+    assert_eq!(p25.full_version, "25.0.1");
+    assert_eq!(p25.arch, Some(TargetArch::X86_64));
+}
+
+#[test]
+fn rosetta_status_not_applicable_off_apple_silicon() {
+    let win = HostPlatform::new(HostOs::Windows, TargetArch::X86_64);
+    assert_eq!(detect_rosetta_status(win), RosettaStatus::NotApplicable);
+
+    let intel_mac = HostPlatform::new(HostOs::MacOs, TargetArch::X86_64);
+    assert_eq!(
+        detect_rosetta_status(intel_mac),
+        RosettaStatus::NotApplicable
+    );
+}
+
+#[test]
+fn resolves_mojang_catalog_and_builds_adoptium_urls() {
+    let json = r#"{
+        "mac-os-arm64": {
+            "java-runtime-delta": [
+                {
+                    "manifest": { "sha1": "abc123", "size": 100, "url": "https://example.test/delta.json" },
+                    "version": { "name": "21.0.5", "released": "2024-10-15T00:00:00+00:00" }
+                }
+            ],
+            "java-runtime-epsilon": [
+                {
+                    "manifest": { "sha1": "def456", "size": 200, "url": "https://example.test/epsilon.json" },
+                    "version": { "name": "25.0.1", "released": "2025-10-21T00:00:00+00:00" }
+                }
+            ]
+        }
+    }"#;
+    let catalog: MojangRuntimeCatalog = serde_json::from_str(json).expect("parse catalog");
+
+    let (comp, entry) = catalog
+        .resolve_entry(HostOs::MacOs, TargetArch::Arm64, None, 25)
+        .expect("resolve java 25 by version");
+    assert_eq!(comp, "java-runtime-epsilon");
+    assert_eq!(entry.manifest.url, "https://example.test/epsilon.json");
+
+    let url = adoptium_binary_url(25, HostOs::MacOs, TargetArch::Arm64);
+    assert!(url.contains("/25/ga/mac/aarch64/jre/hotspot/normal/eclipse"));
+}
+
+#[test]
+fn extracts_verified_zip_runtime_and_sets_permissions() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let zip_path = tmp.path().join("jre25.zip");
+    {
+        let file = File::create(&zip_path).expect("create zip");
+        let mut writer = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default();
+        writer
+            .start_file("jdk-25/bin/java", options)
+            .expect("start entry");
+        writer
+            .write_all(b"#!/bin/sh\necho java 25\n")
+            .expect("write");
+        writer.finish().expect("finish zip");
+    }
+
+    let sha256 = compute_file_sha256(&zip_path).expect("hash zip");
+    let dest = runtime_install_dir(tmp.path(), "java-runtime-epsilon", TargetArch::Arm64);
+
+    let java_bin = extract_verified_runtime_archive(
+        &zip_path,
+        Some(&sha256),
+        ArchiveFormat::Zip,
+        &dest,
+        HostOs::MacOs,
+    )
+    .expect("extract verified zip");
+    assert!(java_bin.is_file());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&java_bin)
+            .expect("meta")
+            .permissions()
+            .mode();
+        assert_ne!(mode & 0o111, 0, "java binary must be executable on Unix");
+    }
+
+    // Bad SHA-256 must be rejected.
+    let bad = extract_verified_runtime_archive(
+        &zip_path,
+        Some("0000000000000000000000000000000000000000000000000000000000000000"),
+        ArchiveFormat::Zip,
+        &dest,
+        HostOs::MacOs,
+    )
+    .expect_err("bad sha256 must fail");
+    assert_eq!(bad.code, ErrorCode::HashMismatch);
+}

@@ -1,3 +1,6 @@
+//! 本机与 `<DataRoot>/pool/runtimes/` 公共池 Java 可执行文件扫描及 `java -version` 输出解析。
+//! Local and managed Java binary discovery and version output parsing.
+
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -7,128 +10,9 @@ use tokio::process::Command;
 use crate::error::{DmcError, DmcResult};
 use crate::types::{JavaRuntimeInfo, TargetArch};
 
-/// Host operating system classification for Java and Minecraft runtime matching.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum HostOs {
-    MacOs,
-    Windows,
-    Linux,
-}
-
-impl HostOs {
-    pub const fn current() -> Self {
-        #[cfg(target_os = "macos")]
-        {
-            Self::MacOs
-        }
-        #[cfg(target_os = "windows")]
-        {
-            Self::Windows
-        }
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        {
-            Self::Linux
-        }
-    }
-
-    pub const fn mojang_os_name(self) -> &'static str {
-        match self {
-            Self::MacOs => "osx",
-            Self::Windows => "windows",
-            Self::Linux => "linux",
-        }
-    }
-
-    pub const fn adoptium_os_name(self) -> &'static str {
-        match self {
-            Self::MacOs => "mac",
-            Self::Windows => "windows",
-            Self::Linux => "linux",
-        }
-    }
-
-    pub const fn java_executable_name(self) -> &'static str {
-        match self {
-            Self::Windows => "java.exe",
-            Self::MacOs | Self::Linux => "java",
-        }
-    }
-}
-
-/// Host OS + CPU architecture descriptor.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct HostPlatform {
-    pub os: HostOs,
-    pub arch: TargetArch,
-}
-
-impl HostPlatform {
-    pub const fn new(os: HostOs, arch: TargetArch) -> Self {
-        Self { os, arch }
-    }
-
-    pub const fn current() -> Self {
-        let arch = if cfg!(target_arch = "aarch64") {
-            TargetArch::Arm64
-        } else {
-            TargetArch::X86_64
-        };
-        Self {
-            os: HostOs::current(),
-            arch,
-        }
-    }
-
-    pub const fn is_apple_silicon(self) -> bool {
-        matches!(self.os, HostOs::MacOs) && matches!(self.arch, TargetArch::Arm64)
-    }
-}
-
-/// Rosetta 2 availability on Apple Silicon macOS hosts.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RosettaStatus {
-    NotApplicable,
-    Installed,
-    Missing { install_command: String },
-}
-
-pub const ROSETTA_INSTALL_CMD: &str = "softwareupdate --install-rosetta";
-
-/// Detects whether Rosetta 2 is installed when running on macOS Apple Silicon.
-pub fn detect_rosetta_status(platform: HostPlatform) -> RosettaStatus {
-    if !platform.is_apple_silicon() {
-        return RosettaStatus::NotApplicable;
-    }
-
-    // Apple installs Rosetta 2 runtime binaries under /Library/Apple/usr/share/rosetta/rosetta
-    // or /Library/Apple/System/Library/LaunchDaemons/com.apple.oahd.plist.
-    let rosetta_paths = [
-        "/Library/Apple/usr/share/rosetta/rosetta",
-        "/Library/Apple/System/Library/LaunchDaemons/com.apple.oahd.plist",
-    ];
-    if rosetta_paths.iter().any(|p| Path::new(p).exists()) {
-        return RosettaStatus::Installed;
-    }
-
-    // Fallback probe via `arch -x86_64 /usr/bin/true` on macOS.
-    #[cfg(target_os = "macos")]
-    {
-        if let Ok(status) = std::process::Command::new("/usr/bin/arch")
-            .args(["-x86_64", "/usr/bin/true"])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-        {
-            if status.success() {
-                return RosettaStatus::Installed;
-            }
-        }
-    }
-
-    RosettaStatus::Missing {
-        install_command: ROSETTA_INSTALL_CMD.to_string(),
-    }
-}
+pub use super::platform::{
+    detect_rosetta_status, HostOs, HostPlatform, RosettaStatus, ROSETTA_INSTALL_CMD,
+};
 
 /// Parsed fields from `java -version` or `java -XshowSettings:properties -version`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -448,66 +332,4 @@ pub async fn scan_local_javas(data_root: Option<&Path>) -> Vec<JavaRuntimeInfo> 
             .then_with(|| a.path.cmp(&b.path))
     });
     runtimes
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_legacy_and_modern_java_versions() {
-        assert_eq!(parse_java_major_from_version_str("1.8.0_412"), Some(8));
-        assert_eq!(parse_java_major_from_version_str("1.7.0_80"), Some(7));
-        assert_eq!(parse_java_major_from_version_str("17.0.12"), Some(17));
-        assert_eq!(parse_java_major_from_version_str("21.0.5"), Some(21));
-        assert_eq!(parse_java_major_from_version_str("25.0.1"), Some(25));
-        assert_eq!(parse_java_major_from_version_str("25-ea"), Some(25));
-        assert_eq!(parse_java_major_from_version_str("29.0.1+10"), Some(29));
-        assert_eq!(parse_java_major_from_version_str(""), None);
-    }
-
-    #[test]
-    fn parses_java_version_command_outputs() {
-        let java8 = r#"java version "1.8.0_412"
-Java(TM) SE Runtime Environment (build 1.8.0_412-b08)
-Java HotSpot(TM) 64-Bit Server VM (build 25.412-b08, mixed mode)"#;
-        let p8 = parse_java_version_output(java8).expect("parse java 8");
-        assert_eq!(p8.major_version, 8);
-        assert_eq!(p8.full_version, "1.8.0_412");
-        assert_eq!(p8.vendor, "Oracle");
-
-        let java21 = r#"Property settings:
-    java.vendor = Eclipse Adoptium
-    java.version = 21.0.5
-    os.arch = aarch64
-openjdk version "21.0.5" 2024-10-15 LTS
-OpenJDK Runtime Environment Temurin-21.0.5+11 (build 21.0.5+11-LTS)"#;
-        let p21 = parse_java_version_output(java21).expect("parse java 21");
-        assert_eq!(p21.major_version, 21);
-        assert_eq!(p21.full_version, "21.0.5");
-        assert_eq!(p21.arch, Some(TargetArch::Arm64));
-        assert_eq!(p21.vendor, "Eclipse Adoptium");
-
-        let java25 = r#"Property settings:
-    java.vendor = Eclipse Adoptium
-    java.version = 25.0.1
-    os.arch = x86_64
-openjdk version "25.0.1" 2025-10-21 LTS"#;
-        let p25 = parse_java_version_output(java25).expect("parse java 25");
-        assert_eq!(p25.major_version, 25);
-        assert_eq!(p25.full_version, "25.0.1");
-        assert_eq!(p25.arch, Some(TargetArch::X86_64));
-    }
-
-    #[test]
-    fn rosetta_status_not_applicable_off_apple_silicon() {
-        let win = HostPlatform::new(HostOs::Windows, TargetArch::X86_64);
-        assert_eq!(detect_rosetta_status(win), RosettaStatus::NotApplicable);
-
-        let intel_mac = HostPlatform::new(HostOs::MacOs, TargetArch::X86_64);
-        assert_eq!(
-            detect_rosetta_status(intel_mac),
-            RosettaStatus::NotApplicable
-        );
-    }
 }

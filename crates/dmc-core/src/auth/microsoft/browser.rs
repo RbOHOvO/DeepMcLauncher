@@ -1,4 +1,4 @@
-//! One-shot OAuth loopback session for the system browser.
+//! One-shot browser login with a loopback callback, PKCE S256 and state validation.
 
 use std::time::Duration;
 
@@ -12,8 +12,9 @@ use tokio_util::sync::CancellationToken;
 use url::{form_urlencoded, Url};
 use zeroize::Zeroizing;
 
-use super::super::cancellable;
-use super::{MicrosoftAuthProvider, MicrosoftLoginOutcome, OAuthError, SCOPE};
+use super::token_chain::OAuthError;
+use super::{MicrosoftAuthProvider, MicrosoftLoginOutcome, SCOPE};
+use crate::auth::cancellable;
 use crate::error::{DmcError, DmcResult};
 use crate::types::RedactedSecret;
 

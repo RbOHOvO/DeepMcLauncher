@@ -1,0 +1,159 @@
+//! Database migration, cache and process reconciliation tests.
+
+use super::*;
+use std::sync::{Arc, Barrier};
+use tempfile::tempdir;
+
+#[test]
+fn migration_creates_all_tables_pragmas_and_search_triggers() -> DmcResult<()> {
+    let root = tempdir()?;
+    let path = root.path().join("app.db");
+    let db = AppDb::open(&path)?;
+    let conn = db.conn()?;
+    let tables = conn
+        .prepare(
+            "SELECT name FROM pragma_table_list WHERE schema = 'main' AND name NOT LIKE 'sqlite_%'
+         AND type IN ('table','virtual') ORDER BY name",
+        )?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(
+        tables,
+        [
+            "active_runs",
+            "cache_kv",
+            "trash_entries",
+            "zh_mod_fts",
+            "zh_mod_index"
+        ]
+    );
+    let settings = conn.query_row(
+        "SELECT (SELECT * FROM pragma_journal_mode), (SELECT * FROM pragma_synchronous),
+         (SELECT * FROM pragma_foreign_keys), (SELECT * FROM pragma_busy_timeout), (SELECT * FROM pragma_user_version)",
+         [], |r| Ok((r.get::<_,String>(0)?,r.get::<_,i32>(1)?,r.get::<_,bool>(2)?,r.get::<_,i32>(3)?,r.get::<_,i32>(4)?)),
+    )?;
+    assert_eq!(settings, ("wal".into(), 2, true, 5000, 1));
+    let search = |term| {
+        conn.query_row(
+            "SELECT count(*) FROM zh_mod_fts WHERE zh_mod_fts MATCH ?1",
+            [term],
+            |r| r.get::<_, i32>(0),
+        )
+    };
+    conn.execute("INSERT INTO zh_mod_index(zh_name, en_name, updated_at) VALUES('机械动力', 'Create', 'today')", [])?;
+    assert_eq!(search("械动力")?, 1);
+    conn.execute("UPDATE zh_mod_index SET zh_name = '工业时代'", [])?;
+    assert_eq!(search("械动力")?, 0);
+    assert_eq!(search("业时代")?, 1);
+    conn.execute("DELETE FROM zh_mod_index", [])?;
+    assert_eq!(search("业时代")?, 0);
+    drop(conn);
+    drop(db);
+    let newer = Connection::open(&path)?;
+    newer.pragma_update(None, "user_version", 2)?;
+    drop(newer);
+    assert!(AppDb::open(&path).is_err());
+    Ok(())
+}
+
+#[test]
+fn cache_expires_and_only_one_connection_can_spend_a_token() -> DmcResult<()> {
+    let root = tempdir()?;
+    let path = root.path().join("app.db");
+    let first = AppDb::open(&path)?;
+    first.set_with_ttl("manifest:mc", "old", Some(0))?;
+    assert_eq!(first.get("manifest:mc")?, None);
+    first.set_with_ttl("manifest:mc", "updated", None)?;
+    assert_eq!(first.get("manifest:mc")?.as_deref(), Some("updated"));
+    first.set_with_ttl("confirm:expired", "opaque payload", Some(0))?;
+    assert_eq!(first.consume_once("confirm:expired")?, None);
+    assert_eq!(first.cleanup_expired()?, 0);
+    first.set_with_ttl("old", "v", Some(0))?;
+    assert_eq!(first.cleanup_expired()?, 1);
+    first.set_with_ttl("old", "v", Some(0))?;
+    let second = AppDb::open(&path)?;
+    assert_eq!(first.cleanup_expired()?, 0);
+    assert_eq!(second.get("manifest:mc")?.as_deref(), Some("updated"));
+    first.set_with_ttl("confirm:token", "bound parameters", Some(300))?;
+    let barrier = Arc::new(Barrier::new(2));
+    let attempts = [first, second].map(|db| {
+        let barrier = Arc::clone(&barrier);
+        std::thread::spawn(move || {
+            barrier.wait();
+            db.consume_once("confirm:token").unwrap()
+        })
+    });
+    let values = attempts.map(|t| t.join().unwrap());
+    assert_eq!(
+        values.iter().flatten().collect::<Vec<_>>(),
+        [&"bound parameters"]
+    );
+    Ok(())
+}
+
+#[test]
+fn reconciliation_distinguishes_live_reused_and_unverifiable_identities() -> DmcResult<()> {
+    let root = tempdir()?;
+    let db = AppDb::open(root.path().join("app.db"))?;
+    for (id, pid) in [("live", 11), ("reused", 12), ("inaccessible", 13)] {
+        db.insert_run_starting(id, id, None)?;
+        db.mark_run_running(id, pid, 100_000_000_000)?;
+    }
+    db.reconcile_observations(db.list_non_exited_runs()?, |pid| match pid {
+        11 => ProcessIdentity::Started(100),
+        12 => ProcessIdentity::Started(105),
+        13 => ProcessIdentity::Unknown,
+        _ => unreachable!(),
+    })?;
+    assert_eq!(
+        db.list_active_for_instance("live")?[0].state,
+        RunState::Running
+    );
+    assert!(db.list_active_for_instance("reused")?.is_empty());
+    assert_eq!(
+        db.list_active_for_instance("inaccessible")?[0].state,
+        RunState::Running
+    );
+    Ok(())
+}
+
+#[test]
+fn restart_preserves_starting_and_retires_a_dead_process() -> DmcResult<()> {
+    let root = tempdir()?;
+    let path = root.path().join("app.db");
+    let db = AppDb::open(&path)?;
+    db.insert_run_starting("opening", "Instance", None)?;
+    db.insert_run_starting("failed", "Instance", None)?;
+    db.mark_run_exited("failed")?;
+    assert!(db.mark_run_running("failed", 1, 1_000_000_000).is_err());
+    db.insert_run_starting("detached", "Other", Some("clone"))?;
+    #[cfg(unix)]
+    let mut child = std::process::Command::new("sh")
+        .args(["-c", "exit 0"])
+        .spawn()?;
+    #[cfg(windows)]
+    let mut child = std::process::Command::new("cmd.exe")
+        .args(["/D", "/C", "exit 0"])
+        .spawn()?;
+    let pid = child.id();
+    child.wait()?;
+    db.mark_run_running("detached", pid, 1_000_000_000)?;
+    assert_eq!(
+        db.list_active_for_instance("other")?[0].clone_id.as_deref(),
+        Some("clone")
+    );
+    drop(db);
+    let reopened = AppDb::open(&path)?;
+    let remaining = reopened.list_non_exited_runs()?;
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].run_id, "opening");
+    assert_eq!(remaining[0].state, RunState::Starting);
+    assert_eq!(remaining, reopened.list_active_for_instance("instance")?);
+    let exited: String = reopened.conn()?.query_row(
+        "SELECT state FROM active_runs WHERE run_id = 'detached'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(exited, "EXITED");
+    Ok(())
+}

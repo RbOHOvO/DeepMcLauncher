@@ -1,5 +1,8 @@
+//! 元数据驱动的 Java 版本与芯片架构动态匹配器（支持 MC 26.1 / Java 25 及 Apple Silicon Rosetta 2）。
+//! Metadata-driven Java version and CPU architecture planner.
+
 use crate::error::{DmcError, DmcResult, ErrorCode};
-use crate::java::probe::{HostPlatform, RosettaStatus, ROSETTA_INSTALL_CMD};
+use crate::java::platform::{HostPlatform, RosettaStatus, ROSETTA_INSTALL_CMD};
 use crate::types::{JavaInstallPlan, JavaInstallSource, JavaRuntimeInfo, TargetArch};
 
 /// Metadata-driven Java selection request derived from the Minecraft version manifest.
@@ -143,115 +146,5 @@ pub fn ensure_rosetta_ready(plan: &JavaInstallPlan, status: &RosettaStatus) -> D
             )
             .with_hint(format!("请在终端执行 `{cmd}` 安装 Rosetta 2 后重试。")))
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::path::PathBuf;
-
-    use super::*;
-    use crate::java::probe::HostOs;
-
-    fn sample_java(major: u32, arch: TargetArch, managed: bool) -> JavaRuntimeInfo {
-        JavaRuntimeInfo {
-            path: PathBuf::from(format!("/opt/jdk-{major}-{arch:?}/bin/java")),
-            major_version: major,
-            full_version: format!("{major}.0.1"),
-            arch,
-            vendor: "Eclipse Adoptium".to_string(),
-            managed_by_dmc: managed,
-        }
-    }
-
-    #[test]
-    fn mc_26_1_matches_java_25_and_arm64_on_apple_silicon() {
-        let req = JavaMatchRequest {
-            mc_version: "26.1".to_string(),
-            required_java_major: 25,
-            mojang_component: Some("java-runtime-epsilon".to_string()),
-            host: HostPlatform::new(HostOs::MacOs, TargetArch::Arm64),
-        };
-        let plan = plan_java_runtime(&req, &[]).expect("plan java 25");
-        assert_eq!(plan.required_major, 25);
-        assert_eq!(plan.target_arch, TargetArch::Arm64);
-        assert!(!plan.requires_rosetta);
-        assert!(plan.existing_match.is_none());
-        assert_eq!(plan.download_source, Some(JavaInstallSource::MojangRuntime));
-        assert_eq!(plan.component_name.as_deref(), Some("java-runtime-epsilon"));
-    }
-
-    #[test]
-    fn apple_silicon_selects_arm64_for_1_21_1_and_x86_64_rosetta_for_1_18_2() {
-        let apple_silicon = HostPlatform::new(HostOs::MacOs, TargetArch::Arm64);
-        let installed = vec![
-            sample_java(21, TargetArch::Arm64, true),
-            sample_java(17, TargetArch::X86_64, false),
-            sample_java(17, TargetArch::Arm64, true),
-        ];
-
-        let req_121 = JavaMatchRequest {
-            mc_version: "1.21.1".to_string(),
-            required_java_major: 21,
-            mojang_component: Some("java-runtime-delta".to_string()),
-            host: apple_silicon,
-        };
-        let plan_121 = plan_java_runtime(&req_121, &installed).expect("plan 1.21.1");
-        assert_eq!(plan_121.target_arch, TargetArch::Arm64);
-        assert!(!plan_121.requires_rosetta);
-        assert_eq!(
-            plan_121.existing_match.as_ref().map(|j| j.arch),
-            Some(TargetArch::Arm64)
-        );
-        assert!(plan_121.download_source.is_none());
-
-        let req_118 = JavaMatchRequest {
-            mc_version: "1.18.2".to_string(),
-            required_java_major: 17,
-            mojang_component: Some("java-runtime-beta".to_string()),
-            host: apple_silicon,
-        };
-        let plan_118 = plan_java_runtime(&req_118, &installed).expect("plan 1.18.2");
-        assert_eq!(plan_118.target_arch, TargetArch::X86_64);
-        assert!(plan_118.requires_rosetta);
-        assert_eq!(
-            plan_118.existing_match.as_ref().map(|j| j.arch),
-            Some(TargetArch::X86_64)
-        );
-
-        let missing_rosetta = RosettaStatus::Missing {
-            install_command: ROSETTA_INSTALL_CMD.to_string(),
-        };
-        let err = ensure_rosetta_ready(&plan_118, &missing_rosetta)
-            .expect_err("missing rosetta must return install hint");
-        assert!(err
-            .hint
-            .as_deref()
-            .unwrap_or_default()
-            .contains("softwareupdate --install-rosetta"));
-    }
-
-    #[test]
-    fn mc_1_12_2_matches_java_8_and_prefers_managed_runtime() {
-        let win = HostPlatform::new(HostOs::Windows, TargetArch::X86_64);
-        let installed = vec![
-            sample_java(8, TargetArch::X86_64, false),
-            sample_java(8, TargetArch::X86_64, true),
-        ];
-        let req = JavaMatchRequest {
-            mc_version: "1.12.2".to_string(),
-            required_java_major: 8,
-            mojang_component: Some("jre-legacy".to_string()),
-            host: win,
-        };
-        let plan = plan_java_runtime(&req, &installed).expect("plan 1.12.2");
-        assert_eq!(plan.required_major, 8);
-        assert_eq!(plan.target_arch, TargetArch::X86_64);
-        assert!(!plan.requires_rosetta);
-        assert!(
-            plan.existing_match
-                .expect("should match java 8")
-                .managed_by_dmc
-        );
     }
 }

@@ -1,0 +1,359 @@
+//! 启动器命令行拼装、平台标志去重、50ms 脱敏日志批流与脱管子进程生命周期单测（共 4 项）。
+//! Unit tests for launch command assembly, log redaction batching, and subprocess lifecycle.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use tokio::sync::Mutex;
+
+use super::*;
+use crate::error::DmcResult;
+use crate::events::{
+    EventBus, McLogBatch, McProcessStateEvent, TOPIC_MC_LOG_BATCH, TOPIC_MC_PROCESS_STATE,
+};
+use crate::java::platform::{HostOs, HostPlatform};
+use crate::mc::manifest::VersionJson;
+use crate::mc::pool::SharedPool;
+use crate::types::{
+    ActiveRunRecord, GameSpec, InstanceConfig, LaunchAuthTokens, LoaderKind, RunState, TargetArch,
+};
+
+fn sample_instance(mc_version: &str, extra_jvm: Vec<String>, quick_play: &str) -> InstanceConfig {
+    let mut cfg = InstanceConfig::new(
+        "inst_test",
+        "Test Pack",
+        "2026-11-24T10:00:00Z",
+        GameSpec {
+            mc_version: mc_version.to_string(),
+            loader: LoaderKind::Vanilla,
+            loader_version: String::new(),
+        },
+    );
+    cfg.runtime.extra_jvm_args = extra_jvm;
+    cfg.runtime.quick_play_server = quick_play.to_string();
+    cfg
+}
+
+fn sample_version(mc_version: &str, include_osx_first_thread: bool) -> VersionJson {
+    let jvm_first = if include_osx_first_thread {
+        r#"{ "rules": [{ "action": "allow", "os": { "name": "osx" } }], "value": "-XstartOnFirstThread" },"#
+    } else {
+        ""
+    };
+    let json = format!(
+        r#"{{
+            "id": "{mc_version}",
+            "mainClass": "net.minecraft.client.main.Main",
+            "assets": "17",
+            "arguments": {{
+                "jvm": [{jvm_first} "-cp", "${{classpath}}"],
+                "game": ["--username", "${{auth_player_name}}", "--accessToken", "${{auth_access_token}}"]
+            }}
+        }}"#
+    );
+    serde_json::from_str(&json).expect("parse version")
+}
+
+fn sample_auth() -> LaunchAuthTokens {
+    LaunchAuthTokens {
+        username: "Alex".to_string(),
+        uuid: "00000000-0000-0000-0000-000000000002".to_string(),
+        access_token: "super_secret_mc_jwt_token_value".to_string(),
+        user_type: "msa".to_string(),
+        extra_jvm_args: vec![
+            "-javaagent:/pool/tools/authlib-injector.jar=https://skin.example".to_string(),
+        ],
+    }
+}
+
+#[test]
+fn macos_adds_start_on_first_thread_once_and_never_leaks_token_in_debug() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let pool = SharedPool::from_data_root(tmp.path());
+    let auth = sample_auth();
+
+    // Case 1: manifest lacks -XstartOnFirstThread -> auto-added on macOS.
+    let inst = sample_instance("1.21.1", vec![], "play.example.net:25565");
+    let ver_without = sample_version("1.21.1", false);
+    let cmd1 = build_launch_command(&LaunchBuildInput {
+        instance: &inst,
+        game_dir: tmp.path(),
+        is_clone: false,
+        java_path: PathBuf::from("/usr/bin/java"),
+        pool: &pool,
+        version: &ver_without,
+        loader_patch: None,
+        auth: &auth,
+        host: HostPlatform::new(HostOs::MacOs, TargetArch::Arm64),
+        system_total_memory_mb: Some(16_384),
+        quick_play_override: None,
+    })
+    .expect("build launch cmd");
+
+    assert_eq!(
+        cmd1.args
+            .iter()
+            .filter(|a| a.as_str() == "-XstartOnFirstThread")
+            .count(),
+        1
+    );
+    assert!(cmd1.args.contains(&"--quickPlayMultiplayer".to_string()));
+    assert!(cmd1.args.contains(&"play.example.net:25565".to_string()));
+
+    // Debug representation must redact the token!
+    let debug_str = format!("{cmd1:?}");
+    assert!(!debug_str.contains("super_secret_mc_jwt_token_value"));
+    assert!(debug_str.contains("<REDACTED:mc_token>"));
+
+    // Case 2: manifest + user already have -XstartOnFirstThread -> not duplicated.
+    let ver_with = sample_version("1.21.1", true);
+    let cmd2 = build_launch_command(&LaunchBuildInput {
+        instance: &inst,
+        game_dir: tmp.path(),
+        is_clone: false,
+        java_path: PathBuf::from("/usr/bin/java"),
+        pool: &pool,
+        version: &ver_with,
+        loader_patch: None,
+        auth: &auth,
+        host: HostPlatform::new(HostOs::MacOs, TargetArch::Arm64),
+        system_total_memory_mb: Some(16_384),
+        quick_play_override: None,
+    })
+    .expect("build launch cmd with existing flag");
+    assert_eq!(
+        cmd2.args
+            .iter()
+            .filter(|a| a.as_str() == "-XstartOnFirstThread")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn quick_play_switches_between_modern_and_legacy_flags_and_windows_adds_utf8() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let pool = SharedPool::from_data_root(tmp.path());
+    let auth = sample_auth();
+
+    let inst_legacy = sample_instance("1.18.2", vec![], "mc.old.org:25570");
+    let ver_legacy = sample_version("1.18.2", false);
+    let cmd_legacy = build_launch_command(&LaunchBuildInput {
+        instance: &inst_legacy,
+        game_dir: tmp.path(),
+        is_clone: false,
+        java_path: PathBuf::from("java.exe"),
+        pool: &pool,
+        version: &ver_legacy,
+        loader_patch: None,
+        auth: &auth,
+        host: HostPlatform::new(HostOs::Windows, TargetArch::X86_64),
+        system_total_memory_mb: Some(8_192),
+        quick_play_override: None,
+    })
+    .expect("build legacy win cmd");
+
+    assert!(cmd_legacy
+        .args
+        .contains(&"-Dfile.encoding=UTF-8".to_string()));
+    assert!(!cmd_legacy
+        .args
+        .contains(&"--quickPlayMultiplayer".to_string()));
+    assert!(cmd_legacy.args.contains(&"--server".to_string()));
+    assert!(cmd_legacy.args.contains(&"mc.old.org".to_string()));
+    assert!(cmd_legacy.args.contains(&"--port".to_string()));
+    assert!(cmd_legacy.args.contains(&"25570".to_string()));
+}
+
+struct RecordingHook {
+    events: Mutex<Vec<String>>,
+}
+
+impl RecordingHook {
+    fn new() -> Self {
+        Self {
+            events: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+#[async_trait]
+impl RunLifecycleHook for RecordingHook {
+    async fn on_starting(&self, record: &ActiveRunRecord) -> DmcResult<()> {
+        assert_eq!(record.state, RunState::Starting);
+        assert!(record.pid.is_none());
+        self.events.lock().await.push("STARTING".to_string());
+        Ok(())
+    }
+
+    async fn on_running(
+        &self,
+        _run_id: &str,
+        pid: u32,
+        _proc_start_time_ns: Option<i64>,
+    ) -> DmcResult<()> {
+        assert!(pid > 0);
+        self.events.lock().await.push(format!("RUNNING:{pid}"));
+        Ok(())
+    }
+
+    async fn on_exited(&self, _run_id: &str, exit_code: Option<i32>) -> DmcResult<()> {
+        self.events
+            .lock()
+            .await
+            .push(format!("EXITED:{exit_code:?}"));
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn spawns_process_orders_starting_running_exited_and_redacts_logs() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let bus = EventBus::default();
+    let mut rx = bus.subscribe();
+    let launcher = ProcessLauncher::new(bus);
+    let hook = Arc::new(RecordingHook::new());
+
+    let secret = "tok_live_top_secret_42";
+    #[cfg(unix)]
+    let spec = LaunchCommandSpec {
+        program: PathBuf::from("/bin/sh"),
+        args: vec![
+            "-c".to_string(),
+            format!("echo 'booting --accessToken {secret}'; sleep 0.08; echo 'ready'"),
+        ],
+        working_dir: tmp.path().to_path_buf(),
+        env: BTreeMap::new(),
+    };
+    #[cfg(windows)]
+    let spec = LaunchCommandSpec {
+        program: PathBuf::from("cmd"),
+        args: vec![
+            "/C".to_string(),
+            format!("echo booting --accessToken {secret} & echo ready"),
+        ],
+        working_dir: tmp.path().to_path_buf(),
+        env: BTreeMap::new(),
+    };
+
+    let redactor: LogRedactorFn = Arc::new(|line: &str| line.to_string());
+    let handle = launcher
+        .spawn_process(
+            "inst_smoke",
+            None,
+            &spec,
+            vec![secret.to_string()],
+            redactor,
+            hook.clone(),
+        )
+        .await
+        .expect("spawn test process");
+
+    assert!(handle.pid > 0);
+
+    // Wait until process exits and observe log batch + process state events.
+    let mut saw_log_batch = false;
+    let mut saw_exited = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline && (!saw_log_batch || !saw_exited) {
+        if let Ok(Ok(env)) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
+            if env.topic == TOPIC_MC_LOG_BATCH {
+                let batch: McLogBatch =
+                    serde_json::from_value(env.payload).expect("parse McLogBatch");
+                for line in &batch.lines {
+                    assert!(
+                        !line.contains(secret),
+                        "secret leaked into EventBus log batch"
+                    );
+                }
+                saw_log_batch = true;
+            } else if env.topic == TOPIC_MC_PROCESS_STATE {
+                let st: McProcessStateEvent =
+                    serde_json::from_value(env.payload).expect("parse McProcessStateEvent");
+                if st.state == RunState::Exited {
+                    saw_exited = true;
+                }
+            }
+        }
+    }
+
+    assert!(saw_log_batch, "expected at least one 50ms McLogBatch event");
+    assert!(saw_exited, "expected EXITED McProcessStateEvent");
+
+    let recorded = hook.events.lock().await.clone();
+    assert_eq!(recorded.len(), 3);
+    assert_eq!(recorded[0], "STARTING");
+    assert!(recorded[1].starts_with("RUNNING:"));
+    assert_eq!(recorded[2], "EXITED:Some(0)");
+
+    let log_contents = std::fs::read_to_string(&handle.log_file).expect("read persisted log");
+    assert!(
+        !log_contents.contains(secret),
+        "secret leaked into log file"
+    );
+    assert!(log_contents.contains("<REDACTED:mc_token>"));
+    assert!(log_contents.contains("ready"));
+}
+
+#[tokio::test]
+async fn stop_run_terminates_sleeping_process_gracefully() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let bus = EventBus::default();
+    let mut rx = bus.subscribe();
+    let launcher = ProcessLauncher::new(bus);
+    let hook = Arc::new(RecordingHook::new());
+
+    #[cfg(unix)]
+    let spec = LaunchCommandSpec {
+        program: PathBuf::from("/bin/sleep"),
+        args: vec!["15".to_string()],
+        working_dir: tmp.path().to_path_buf(),
+        env: BTreeMap::new(),
+    };
+    #[cfg(windows)]
+    let spec = LaunchCommandSpec {
+        program: PathBuf::from("ping"),
+        args: vec!["-n".to_string(), "15".to_string(), "127.0.0.1".to_string()],
+        working_dir: tmp.path().to_path_buf(),
+        env: BTreeMap::new(),
+    };
+
+    let redactor: LogRedactorFn = Arc::new(|line: &str| line.to_string());
+    let handle = launcher
+        .spawn_process("inst_stop", None, &spec, vec![], redactor, hook.clone())
+        .await
+        .expect("spawn sleeping process");
+
+    assert!(launcher.active_run_ids().await.contains(&handle.run_id));
+
+    launcher
+        .stop_run(&handle.run_id, Duration::from_millis(300))
+        .await
+        .expect("send graceful stop");
+
+    let mut saw_exited = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline && !saw_exited {
+        if let Ok(Ok(env)) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
+            if env.topic == TOPIC_MC_PROCESS_STATE {
+                let st: McProcessStateEvent =
+                    serde_json::from_value(env.payload).expect("parse McProcessStateEvent");
+                if st.run_id == handle.run_id && st.state == RunState::Exited {
+                    saw_exited = true;
+                }
+            }
+        }
+    }
+
+    assert!(saw_exited, "expected EXITED state after stop_run");
+    assert!(launcher.active_run_ids().await.is_empty());
+
+    let recorded = hook.events.lock().await.clone();
+    assert_eq!(recorded.len(), 3);
+    assert_eq!(recorded[0], "STARTING");
+    assert!(recorded[1].starts_with("RUNNING:"));
+    assert!(recorded[2].starts_with("EXITED:"));
+}

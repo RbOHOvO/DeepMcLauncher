@@ -1,3 +1,6 @@
+//! `<DataRoot>/pool/` 全局共享只读公共池路径定位与游戏启动前快速文件完整性自检。
+//! Global shared read-only asset/library/version pool and pre-launch integrity verification.
+
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::Read;
@@ -281,92 +284,4 @@ pub fn compute_file_sha1(path: &Path) -> DmcResult<String> {
         hasher.update(&buf[..n]);
     }
     Ok(hex::encode(hasher.finalize()))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::java::probe::{HostOs, HostPlatform};
-    use crate::types::TargetArch;
-
-    #[test]
-    fn collects_missing_and_corrupted_libraries_in_rapid_prelaunch_check() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let pool = SharedPool::from_data_root(tmp.path());
-
-        let good_bytes = b"valid-library-jar-content";
-        let good_sha1 = hex::encode(Sha1::digest(good_bytes));
-        let good_rel = "com/example/good/1.0/good-1.0.jar";
-        let good_path = pool.library_path(good_rel);
-        std::fs::create_dir_all(good_path.parent().expect("parent")).expect("mkdir");
-        std::fs::write(&good_path, good_bytes).expect("write good lib");
-
-        let bad_rel = "com/example/corrupt/1.0/corrupt-1.0.jar";
-        let bad_path = pool.library_path(bad_rel);
-        std::fs::create_dir_all(bad_path.parent().expect("parent")).expect("mkdir");
-        std::fs::write(&bad_path, b"corrupted-bytes-of-same-len").expect("write corrupt lib");
-
-        let version_json = format!(
-            r#"{{
-                "id": "1.21.1",
-                "mainClass": "net.minecraft.client.main.Main",
-                "downloads": {{
-                    "client": {{
-                        "sha1": "1111111111111111111111111111111111111111",
-                        "size": 100,
-                        "url": "https://piston-data.mojang.com/client.jar"
-                    }}
-                }},
-                "libraries": [
-                    {{
-                        "name": "com.example:good:1.0",
-                        "downloads": {{
-                            "artifact": {{
-                                "path": "{good_rel}",
-                                "sha1": "{good_sha1}",
-                                "size": {},
-                                "url": "https://libraries.minecraft.net/{good_rel}"
-                            }}
-                        }}
-                    }},
-                    {{
-                        "name": "com.example:corrupt:1.0",
-                        "downloads": {{
-                            "artifact": {{
-                                "path": "{bad_rel}",
-                                "sha1": "2222222222222222222222222222222222222222",
-                                "size": {},
-                                "url": "https://libraries.minecraft.net/{bad_rel}"
-                            }}
-                        }}
-                    }},
-                    {{
-                        "name": "com.example:missing:1.0",
-                        "downloads": {{
-                            "artifact": {{
-                                "path": "com/example/missing/1.0/missing-1.0.jar",
-                                "sha1": "3333333333333333333333333333333333333333",
-                                "size": 50,
-                                "url": "https://libraries.minecraft.net/com/example/missing/1.0/missing-1.0.jar"
-                            }}
-                        }}
-                    }}
-                ]
-            }}"#,
-            good_bytes.len(),
-            b"corrupted-bytes-of-same-len".len()
-        );
-
-        let version: VersionJson = serde_json::from_str(&version_json).expect("parse version");
-        let rule_ctx =
-            RuleContext::for_platform(HostPlatform::new(HostOs::MacOs, TargetArch::Arm64));
-
-        // With verify_hashes = true: client.jar (missing), corrupt-1.0.jar (bad sha1), missing-1.0.jar (missing) -> 3 items.
-        let missing = pool
-            .collect_missing_files(&version, &[], None, &rule_ctx, true)
-            .expect("collect missing");
-        assert_eq!(missing.len(), 3);
-        assert!(missing.iter().all(|item| item.dest_path != good_path));
-        assert!(missing.iter().any(|item| item.dest_path == bad_path));
-    }
 }

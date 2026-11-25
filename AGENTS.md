@@ -53,4 +53,7 @@
   * Rust：`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`；
   * 前端（`apps/desktop`）：TypeScript 类型检查、lint 与 Vite 构建全绿；
   * 安全自检：0 处未脱敏凭据日志、0 处硬编码真实 `DMC_MS_CLIENT_ID` / API Key / 本机绝对路径、0 处 HTTP 审批后门。
+* **代码结构与可读性铁律**：
+  * 单文件生产代码默认控制在 **400 行以内**，坚持「一文件一职责」（如 `mc/loaders/` 一加载器一文件、`app/` 与 `types/` 按领域拆分），每个文件顶部必须写简明 `//!` 职责说明；
+  * 较长的单元测试统一抽离至同级 `tests.rs` 或 `tests/` 目录（测业分离），避免单文件混杂数百行测试代码影响阅读。
 * **视觉保护红线**：桌面 UI 严格遵循 `docs/GUI_SPEC.md` 与 `docs/DESIGN.md` §3.5（新构成主义、4 级精密微倒角、单屏零滚动、去 AI 味），后端改动严禁越界修改前端视觉规范。

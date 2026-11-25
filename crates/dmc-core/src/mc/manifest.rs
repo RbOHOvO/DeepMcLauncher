@@ -1,10 +1,13 @@
+//! Mojang 官方版本清单（`version_manifest_v2.json` / `<id>.json`）数据模型、OS 规则求值器与 Maven 坐标映射。
+//! Mojang version manifest models, OS/feature rule evaluation, and Maven coordinate path resolution.
+
 use std::collections::BTreeMap;
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{DmcError, DmcResult};
-use crate::java::probe::{HostOs, HostPlatform};
+use crate::java::platform::{HostOs, HostPlatform};
 use crate::types::TargetArch;
 
 /// Official Mojang `version_manifest_v2.json` endpoint.
@@ -369,110 +372,4 @@ pub fn maven_coord_to_rel_path(coord: &str) -> DmcResult<String> {
     };
 
     Ok(format!("{group_path}/{artifact}/{version}/{filename}"))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn evaluates_mojang_library_and_argument_rules() {
-        let json = r#"{
-            "id": "26.1",
-            "mainClass": "net.minecraft.client.main.Main",
-            "javaVersion": { "component": "java-runtime-epsilon", "majorVersion": 25 },
-            "libraries": [
-                {
-                    "name": "org.lwjgl:lwjgl:3.3.3",
-                    "downloads": {
-                        "artifact": {
-                            "path": "org/lwjgl/lwjgl/3.3.3/lwjgl-3.3.3.jar",
-                            "sha1": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                            "size": 1024,
-                            "url": "https://libraries.minecraft.net/org/lwjgl/lwjgl/3.3.3/lwjgl-3.3.3.jar"
-                        }
-                    }
-                },
-                {
-                    "name": "org.lwjgl:lwjgl:3.3.3:natives-macos-arm64",
-                    "rules": [{ "action": "allow", "os": { "name": "osx", "arch": "arm64" } }]
-                },
-                {
-                    "name": "org.lwjgl:lwjgl:3.3.3:natives-windows",
-                    "rules": [{ "action": "allow", "os": { "name": "windows" } }]
-                }
-            ],
-            "arguments": {
-                "jvm": [
-                    { "rules": [{ "action": "allow", "os": { "name": "osx" } }], "value": "-XstartOnFirstThread" },
-                    "-cp",
-                    "${classpath}"
-                ],
-                "game": [
-                    "--username",
-                    "${auth_player_name}",
-                    { "rules": [{ "action": "allow", "features": { "has_custom_resolution": true } }], "value": ["--width", "${resolution_width}"] }
-                ]
-            }
-        }"#;
-
-        let version: VersionJson = serde_json::from_str(json).expect("parse version json");
-        assert_eq!(version.required_java_major(), 25);
-        assert_eq!(version.java_component(), Some("java-runtime-epsilon"));
-
-        let mac_ctx =
-            RuleContext::for_platform(HostPlatform::new(HostOs::MacOs, TargetArch::Arm64))
-                .with_feature("has_custom_resolution", true);
-        let mac_libs = version.active_libraries(&mac_ctx);
-        assert_eq!(mac_libs.len(), 2);
-        assert!(mac_libs.iter().any(|l| l.name.contains("macos-arm64")));
-        assert!(!mac_libs.iter().any(|l| l.name.contains("windows")));
-
-        let mac_jvm = version.resolved_jvm_args(&mac_ctx);
-        assert!(mac_jvm.contains(&"-XstartOnFirstThread".to_string()));
-        let mac_game = version.resolved_game_args(&mac_ctx);
-        assert!(mac_game.contains(&"--width".to_string()));
-
-        let win_ctx =
-            RuleContext::for_platform(HostPlatform::new(HostOs::Windows, TargetArch::X86_64));
-        let win_libs = version.active_libraries(&win_ctx);
-        assert_eq!(win_libs.len(), 2);
-        assert!(win_libs.iter().any(|l| l.name.contains("windows")));
-        assert!(!version
-            .resolved_jvm_args(&win_ctx)
-            .contains(&"-XstartOnFirstThread".to_string()));
-    }
-
-    #[test]
-    fn parses_legacy_minecraft_arguments_and_maven_coords() {
-        let json = r#"{
-            "id": "1.12.2",
-            "mainClass": "net.minecraft.client.main.Main",
-            "minecraftArguments": "--username ${auth_player_name} --version ${version_name}"
-        }"#;
-        let version: VersionJson = serde_json::from_str(json).expect("parse legacy json");
-        assert_eq!(version.required_java_major(), 8);
-        let ctx = RuleContext::for_platform(HostPlatform::new(HostOs::Linux, TargetArch::X86_64));
-        assert_eq!(
-            version.resolved_game_args(&ctx),
-            vec![
-                "--username",
-                "${auth_player_name}",
-                "--version",
-                "${version_name}"
-            ]
-        );
-
-        let rel = maven_coord_to_rel_path("net.fabricmc:fabric-loader:0.16.10").expect("coord");
-        assert_eq!(
-            rel,
-            "net/fabricmc/fabric-loader/0.16.10/fabric-loader-0.16.10.jar"
-        );
-        let classified =
-            maven_coord_to_rel_path("org.lwjgl:lwjgl:3.3.3:natives-macos-arm64").expect("coord");
-        assert_eq!(
-            classified,
-            "org/lwjgl/lwjgl/3.3.3/lwjgl-3.3.3-natives-macos-arm64.jar"
-        );
-    }
 }
