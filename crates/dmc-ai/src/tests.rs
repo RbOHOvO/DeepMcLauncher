@@ -2,6 +2,7 @@
 
 mod diary;
 mod llm;
+mod profile_list;
 mod prompt;
 mod undo;
 

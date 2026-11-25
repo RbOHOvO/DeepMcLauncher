@@ -1,9 +1,8 @@
 //! 分析和导出正式实例的崩溃证据，核对运行记录归属。
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
-use super::{m2_blocking, AppCore};
+use super::AppCore;
 use crate::content::crash::{
     analyze_crash_for_run, export_crash_bundle_for_run, CrashAnalysisReport, CrashAnalyzeInput,
     CrashBundleExportResult, CrashBundleRequest, ModPackageMapping,
@@ -22,17 +21,14 @@ impl AppCore {
         run_id: Option<String>,
         extra_log_tail: Option<String>,
     ) -> DmcResult<CrashAnalysisReport> {
-        let (request, _) = self.inspection_request(instance_id)?;
-        let redactor = Arc::clone(&self.redactor);
-        let db = Arc::clone(self.db()?);
-        let instance_id = instance_id.to_owned();
-        m2_blocking(move || {
-            let run = load_run(&db, &instance_id, run_id.as_deref())?;
+        let id = instance_id.to_owned();
+        self.with_inspection(instance_id, move |core, request, _| {
+            let run = load_run(core.db()?, &id, run_id.as_deref())?;
             let report = inspect_instance(&request)?;
             let root = request.mods_dir.with_file_name("");
             analyze_crash_for_run(
                 &crash_input(root, run_id, exit_code, extra_log_tail, &report),
-                &redactor,
+                &core.redactor,
                 run.as_ref(),
             )
         })
@@ -47,17 +43,14 @@ impl AppCore {
         exit_code: Option<i32>,
         output_zip_path: &Path,
     ) -> DmcResult<CrashBundleExportResult> {
-        let (request, _) = self.inspection_request(instance_id)?;
         let output_zip_path = output_zip_path.to_owned();
-        let redactor = Arc::clone(&self.redactor);
-        let db = Arc::clone(self.db()?);
-        let instance_id = instance_id.to_owned();
-        m2_blocking(move || {
-            let run = load_run(&db, &instance_id, run_id.as_deref())?;
+        let id = instance_id.to_owned();
+        self.with_inspection(instance_id, move |core, request, _| {
+            let run = load_run(core.db()?, &id, run_id.as_deref())?;
             let report = inspect_instance(&request)?;
             let root = request.mods_dir.with_file_name("");
             let input = crash_input(root, run_id.clone(), exit_code, None, &report);
-            let analysis = analyze_crash_for_run(&input, &redactor, run.as_ref())?;
+            let analysis = analyze_crash_for_run(&input, &core.redactor, run.as_ref())?;
             export_crash_bundle_for_run(
                 &CrashBundleRequest {
                     instance_root: input.instance_root,
@@ -65,9 +58,9 @@ impl AppCore {
                     run_id,
                     exit_code,
                     analysis,
-                    mods_report_text: Some(report.to_redacted_ai_compact_view(&redactor)),
+                    mods_report_text: Some(report.to_redacted_ai_compact_view(&core.redactor)),
                 },
-                &redactor,
+                &core.redactor,
                 run.as_ref(),
             )
         })

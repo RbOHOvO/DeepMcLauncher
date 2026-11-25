@@ -224,7 +224,7 @@ pub(super) fn redact_lines(
         if complete || keep_last {
             writer.write_all(
                 redactor
-                    .redact_for_exit(exit, &String::from_utf8_lossy(&bytes))
+                    .redact_for_exit_cow(exit, &String::from_utf8_lossy(&bytes))
                     .as_bytes(),
             )?;
         }

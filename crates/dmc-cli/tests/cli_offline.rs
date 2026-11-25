@@ -259,3 +259,56 @@ fn workspace_log_and_crash_use_real_instance_files() {
         "SANDBOX_VIOLATION"
     );
 }
+
+#[test]
+fn async_instance_list_matches_core_order_and_corrupt_instance_error() {
+    let cli = Cli::new();
+    for id in ["z-list", "a-list"] {
+        cli.core_call(
+            "instance.create",
+            json!({"id":id,"name":id,"mc_version":"1.21.1"}),
+            0,
+        );
+    }
+    let open = || {
+        dmc_core::AppCore::open(dmc_core::storage::FsPaths::from_roots(
+            cli.app.clone(),
+            cli.data.clone(),
+        ))
+        .unwrap()
+    };
+    let expected = open().list_instances().unwrap();
+    assert_eq!(expected[0].id, "a-list");
+    assert_eq!(cli.run(&["instance", "list"], 0)["result"], json!(expected));
+
+    fs::write(cli.data.join("instances/a-list/instance.toml"), b"[broken").unwrap();
+    let expected = open().list_instances().unwrap_err();
+    assert_eq!(cli.run(&["instance", "list"], 2)["error"], json!(expected));
+}
+
+#[test]
+fn inspection_manifest_fallback_override_and_corrupt_errors() {
+    let cli = Cli::new();
+    cli.create();
+    let java = || {
+        let report = cli.run(&["inspect", "sample"], 0);
+        report["result"]["environment"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|node| node["mod_id"] == "java")
+            .unwrap()["version"]
+            .clone()
+    };
+    assert_eq!(java(), "21");
+    let manifest = cli.data.join("pool/versions/1.21.1/1.21.1.json");
+    fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+    fs::write(&manifest, br#"{"id":"1.21.1","mainClass":"example.Main","javaVersion":{"component":"test","majorVersion":25}}"#).unwrap();
+    assert_eq!(java(), "25");
+    fs::write(&manifest, b"{bad").unwrap();
+    let err = &cli.run(&["inspect", "sample"], 2)["error"];
+    assert_eq!(err["code"], "INVALID_PARAMS");
+    assert!(err["message"].as_str().unwrap().contains("JSON error"));
+    let crash = cli.core_call("crash.analyze", json!({"instance_id":"sample"}), 2);
+    assert_eq!(&crash["error"], err);
+}

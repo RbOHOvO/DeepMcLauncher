@@ -1,6 +1,6 @@
 //! 冻结工具参数校验及从可信注册记录解析读写目标。
 
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
 use dmc_core::mc::{clones::clone_root_for_instance, InstanceSubdirKind};
 use dmc_core::security::{evaluate_risk, RiskTarget};
@@ -107,11 +107,49 @@ fn valid_value(schema: &Value, value: &Value) -> bool {
             .is_none_or(|items| items.contains(value))
 }
 
-/// 从可信实例、副本及运行记录解析调用目标。
-pub(super) fn resolve(core: &AppCore, name: &str, args: &Value) -> DmcResult<Target> {
-    let mut instance = args["instance_id"].as_str().map(str::to_owned);
-    let mut clone = args["clone_id"].as_str().map(str::to_owned);
-    if let Some(run_id) = args["run_id"].as_str() {
+struct TargetIds {
+    instance: Option<String>,
+    clone: Option<String>,
+    run: Option<String>,
+}
+
+/// 整批校验参数，仅把解析目标所需的标识交给阻塞线程。
+pub(super) async fn resolve_batch(
+    core: Arc<AppCore>,
+    tools: &FrozenTools,
+    calls: &[StreamToolCall],
+) -> DmcResult<Vec<(String, DmcResult<Target>)>> {
+    let requests: Vec<_> = calls
+        .iter()
+        .map(|call| {
+            let args = &call.arguments;
+            let ids = validate(tools, &call.name, args).map(|()| TargetIds {
+                instance: args["instance_id"].as_str().map(str::to_owned),
+                clone: args["clone_id"].as_str().map(str::to_owned),
+                run: args["run_id"].as_str().map(str::to_owned),
+            });
+            (command(call), ids)
+        })
+        .collect();
+    crate::blocking::run(move || {
+        Ok(requests
+            .into_iter()
+            .map(|(name, ids)| {
+                let target = ids.and_then(|ids| resolve(&core, &name, ids));
+                (name, target)
+            })
+            .collect())
+    })
+    .await
+}
+
+fn resolve(core: &AppCore, name: &str, ids: TargetIds) -> DmcResult<Target> {
+    let TargetIds {
+        mut instance,
+        mut clone,
+        run,
+    } = ids;
+    if let Some(run_id) = run.as_deref() {
         let run = core
             .db()?
             .get_run(run_id)?
@@ -190,3 +228,7 @@ pub(super) fn risk(
     }
     Ok(level)
 }
+
+#[cfg(test)]
+#[path = "../tests/tool_schemas.rs"]
+mod tests;

@@ -184,7 +184,7 @@ pub(super) async fn launch(ctx: Invocation<'_>, p: Launch) -> DmcResult<Value> {
             "共享池缺少匹配的版本清单或客户端 JAR。",
         ));
     }
-    let (_, _, patch) = resolve_loader_patch(&ctx, &instance, &pool, &version).await?;
+    let (_, _, patch) = resolve_loader_patch(&ctx, &instance, &pool).await?;
     let request = LaunchRequest {
         instance_id: p.instance_id,
         clone_id: None,

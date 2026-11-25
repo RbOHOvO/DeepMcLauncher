@@ -1,7 +1,12 @@
 //! 可取消的 Modrinth v2 市场请求、兼容过滤与响应解析。
 
 use std::collections::BTreeMap;
-use std::path::Path;
+#[path = "release_files.rs"]
+mod release_files;
+/// 发布文件筛选、校验和暂存下载工具。
+pub(crate) use release_files::{
+    current_file, download_items, downloadable, file_hash, primary_file,
+};
 
 use reqwest::{Client, RequestBuilder, StatusCode, Url};
 use schemars::JsonSchema;
@@ -13,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 use crate::error::{DmcError, DmcResult};
 use crate::net::client::{redact_url_userinfo, sanitize_reqwest_error};
 use crate::storage::AppDb;
-use crate::types::{AssetKind, DownloadItem, HashSpec, LoaderKind};
+use crate::types::LoaderKind;
 
 use super::{
     check_cancel, format_bilingual_title, mcmod_url, ContentSearchHit, ContentSearchRequest,
@@ -249,14 +254,17 @@ fn loader_names(loaders: &[LoaderKind]) -> Vec<String> {
     loaders.iter().map(ToString::to_string).collect()
 }
 
+/// 将远端空值作为空字符串处理。
 pub(super) fn nullable_text<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<String, D::Error> {
     Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
 }
 
+/// 搜索项目列表响应。
 #[derive(Deserialize)]
 pub(crate) struct SearchResponse {
+    /// 当前页项目列表。
     pub(crate) hits: Vec<ContentSearchHit>,
 }
 
@@ -297,11 +305,13 @@ pub fn build_modrinth_facets(req: &ContentSearchRequest) -> serde_json::Value {
 
 /// 使用精确 slug 查词典并在搜索命中上补全双语标题和百科链接。
 pub fn enrich_hits_with_zh_index(db: &AppDb, hits: &mut [ContentSearchHit]) -> DmcResult<()> {
+    let slugs: Vec<_> = hits.iter().map(|hit| hit.slug.as_str()).collect();
+    let records = db.lookup_zh_mods_by_slug(&slugs)?;
     for hit in hits {
         if let Some(url) = &mut hit.icon_url {
             *url = clean_public_url(url);
         }
-        if let Some(row) = db.lookup_zh_mod_by_slug(&hit.slug)? {
+        if let Some(row) = records.get(&hit.slug) {
             hit.title = format_bilingual_title(Some(&row.zh_name), &row.en_name);
             hit.mcmod_url = row.mcmod_id.map(mcmod_url);
         }
@@ -309,85 +319,8 @@ pub fn enrich_hits_with_zh_index(db: &AppDb, hits: &mut [ContentSearchHit]) -> D
     Ok(())
 }
 
-pub(crate) fn downloadable(file: &ModrinthFile) -> bool {
-    file.filename.to_ascii_lowercase().ends_with(".jar")
-        && crate::content::mods::mod_rel(&file.filename).is_ok()
-        && file_hash(file, "sha512", 128).is_some()
-        && url::Url::parse(&file.url).is_ok_and(|url| {
-            url.scheme() == "https"
-                && url.host_str() == Some("cdn.modrinth.com")
-                && url.port().is_none()
-                && url.username().is_empty()
-                && url.password().is_none()
-                && url.query().is_none()
-                && url.fragment().is_none()
-        })
-}
-
-pub(crate) fn file_hash<'a>(
-    file: &'a ModrinthFile,
-    algorithm: &str,
-    len: usize,
-) -> Option<&'a str> {
-    file.hashes
-        .get(algorithm)
-        .map(String::as_str)
-        .filter(|h| h.len() == len && h.bytes().all(|b| b.is_ascii_hexdigit()))
-}
-
-pub(crate) fn primary_file(version: &ModrinthVersion) -> Option<&ModrinthFile> {
-    let mut files = version.files.iter().filter(|file| downloadable(file));
-    let first = files.next()?;
-    let eligible = std::iter::once(first).chain(files);
-    let mut primary = eligible.filter(|file| file.primary);
-    match primary.next() {
-        Some(file) if primary.next().is_none() => Some(file),
-        None if version.files.iter().filter(|f| downloadable(f)).count() == 1 => Some(first),
-        _ => None,
-    }
-}
-
-pub(crate) fn download_items(
-    files: &[ModrinthFile],
-    staging_dir: &Path,
-) -> DmcResult<Vec<DownloadItem>> {
-    files
-        .iter()
-        .enumerate()
-        .map(|(i, file)| {
-            if !downloadable(file) {
-                return Err(DmcError::invalid_params(
-                    "Unsafe Modrinth download metadata",
-                ));
-            }
-            let dest_path = staging_dir.join(i.to_string()).join(&file.filename);
-            Ok(DownloadItem {
-                url: file.url.clone(),
-                asset_kind: AssetKind::Mod,
-                dest_path,
-                hash: file_hash(file, "sha256", 64)
-                    .map(|h| HashSpec::Sha256(h.into()))
-                    .or_else(|| file_hash(file, "sha1", 40).map(|h| HashSpec::Sha1(h.into()))),
-                expected_size: Some(file.size),
-                allow_mirrors: false,
-            })
-        })
-        .collect()
-}
-
 fn public_file_url<'de, D: Deserializer<'de>>(value: D) -> Result<String, D::Error> {
     Ok(clean_public_url(&String::deserialize(value)?))
-}
-
-pub(crate) fn current_file<'a>(
-    version: &'a ModrinthVersion,
-    sha512: &str,
-) -> Option<&'a ModrinthFile> {
-    version.files.iter().find(|file| matches_hash(file, sha512))
-}
-
-pub(crate) fn matches_hash(file: &ModrinthFile, sha512: &str) -> bool {
-    file_hash(file, "sha512", 128).is_some_and(|value| value.eq_ignore_ascii_case(sha512))
 }
 
 fn clean_public_url(raw: &str) -> String {

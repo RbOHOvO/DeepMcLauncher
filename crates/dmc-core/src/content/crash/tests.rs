@@ -528,12 +528,11 @@ fn zip_decodes_utf16_and_redacts_bearer_and_registered_secrets() {
     let zip = unzip(&result.output_zip_path);
     for (path, _, _) in files {
         let entry = &zip[&format!("crash_and_logs/{path}")];
-        assert!(
-            entry.contains("Authorization: Bearer <REDACTED:"),
-            "{entry}"
+        assert_eq!(
+            entry.as_bytes(),
+            "Authorization: Bearer <REDACTED:token>\r\nsecret=<REDACTED:api_key>\n中文日志😀\n"
+                .as_bytes()
         );
-        assert!(entry.contains("<REDACTED:api_key>"), "{entry}");
-        assert!(entry.contains("中文日志😀"), "{entry}");
     }
     for entry in zip.values() {
         assert!(!entry.contains(registered));

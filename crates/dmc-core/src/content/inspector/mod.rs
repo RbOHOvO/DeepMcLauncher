@@ -1,5 +1,6 @@
 //! 按根 JAR 扫描在用模组，聚合依赖图、包名索引和面向玩家及 AI 的体检报告。
 
+mod cache;
 mod graph;
 mod parsers;
 mod version;
@@ -8,15 +9,21 @@ mod zip_index;
 #[cfg(test)]
 mod tests;
 
+/// 有界根 JAR 增量缓存。
+pub use cache::InspectorCache;
+/// 体检异常与模组位置。
 pub use graph::{InspectionAnomaly, ModLocation};
+/// 加载器描述文件解析器与解析结果。
 pub use parsers::{
     parse_jar_for_instance_loader, FabricMetaParser, ForgeMetaParser, JarParseOutcome,
     NeoForgeMetaParser, QuiltMetaParser,
 };
+/// 版本号与依赖区间。
 pub use version::{ParsedVersion, VersionRange};
+/// 有预算的 ZIP 索引及解析配额。
 pub use zip_index::{
-    BudgetedZipIndex, InspectorCache, JarScanBudget, JarScanBudgetConfig, MAX_DESCRIPTOR_BYTES,
-    MAX_JIJ_DEPTH, MAX_TREE_ENTRIES, MAX_TREE_READ_BYTES,
+    BudgetedZipIndex, JarScanBudget, JarScanBudgetConfig, MAX_DESCRIPTOR_BYTES, MAX_JIJ_DEPTH,
+    MAX_TREE_ENTRIES, MAX_TREE_READ_BYTES,
 };
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -25,7 +32,6 @@ use std::fs::{self, File};
 use std::io::{BufReader, Cursor};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
-use std::time::UNIX_EPOCH;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -36,7 +42,6 @@ use crate::traits::ReadOnlyZipIndex;
 use crate::types::{LoaderKind, ParsedModInfo};
 
 use parsers::parse_with_aliases;
-use zip_index::{CacheScope, FileFingerprint};
 
 /// 待体检版本的模组目录、运行环境和每棵 JAR 树的扫描上限。
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -210,7 +215,8 @@ impl InspectorCache {
             Err(err) => return Err(err.into()),
         };
         let entries = fs::read_dir(&directory)?;
-        let scope = (directory, request.loader, request.budget);
+        let loader = request.loader;
+        let budget = request.budget;
         let (mut active, mut disabled) = (Vec::new(), Vec::new());
         for entry in entries {
             let entry = entry?;
@@ -232,7 +238,7 @@ impl InspectorCache {
             .map_or(1, usize::from)
             .min(4);
         let chunk_size = active.len().div_ceil(workers).max(1);
-        let scan = |(name, path): &(String, PathBuf)| self.scan_cached(&scope, name, path);
+        let scan = |(name, path): &(String, PathBuf)| self.scan_cached(loader, budget, name, path);
         let roots = std::thread::scope(|threads| {
             let jobs: Vec<_> = active
                 .chunks(chunk_size)
@@ -244,49 +250,6 @@ impl InspectorCache {
         });
         Ok(build_report(request, roots, disabled))
     }
-
-    fn scan_cached(&self, scope: &CacheScope, name: &str, path: &Path) -> InspectedJar {
-        let key = fingerprint(path);
-        let roots = self.roots.lock().unwrap();
-        let cached = key
-            .as_ref()
-            .and_then(|key| roots.get(scope)?.get(key))
-            .cloned();
-        drop(roots);
-        if let Some(cached) = cached {
-            return cached;
-        }
-        let source = JarSource {
-            file_name: name.to_owned(),
-            nested_entries: Vec::new(),
-        };
-        let result = scan_root(path, scope.1, scope.2, source.clone()).unwrap_or_else(|error| {
-            InspectedJar {
-                classification: JarClassification::CorruptedJar,
-                error: Some(format!("{}。建议移入回收区后重新下载", error.message)),
-                ..empty_jar(source)
-            }
-        });
-        if let Some(key) = key.filter(|key| fingerprint(path).as_ref() == Some(key)) {
-            let mut roots = self.roots.lock().unwrap();
-            let roots = roots.entry(scope.clone()).or_default();
-            roots.retain(|existing, _| existing.0 != key.0 || *existing == key);
-            roots.insert(key, result.clone());
-        }
-        result
-    }
-}
-
-fn fingerprint(path: &Path) -> Option<FileFingerprint> {
-    let meta = fs::symlink_metadata(path).ok()?;
-    if !meta.is_file() {
-        return None;
-    }
-    let nanos = match meta.modified().ok()?.duration_since(UNIX_EPOCH) {
-        Ok(duration) => duration.as_nanos() as i128,
-        Err(error) => -(error.duration().as_nanos() as i128),
-    };
-    Some((path.file_name()?.to_os_string(), nanos, meta.len()))
 }
 
 /// 使用进程共享的增量缓存体检一个版本。

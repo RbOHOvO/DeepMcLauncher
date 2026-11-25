@@ -8,9 +8,7 @@ use std::path::PathBuf;
 use serde_json::{json, Value};
 use sysinfo::System;
 
-use crate::commands::handlers_install::{
-    load_or_download_version_json, resolve_loader_java, resolve_loader_patch,
-};
+use crate::commands::handlers_install::{load_or_download_version_json, resolve_loader_patch};
 use crate::commands::schema_gui::{ExportScriptParams, MatchJavaParams, ScriptTarget};
 use crate::commands::{cancelled, check_cancel, DispatchChannel, Invocation};
 use crate::java::platform::detect_rosetta_status_async;
@@ -21,7 +19,7 @@ use crate::mc::{
     ScriptPlatform, SharedPool, VersionJson,
 };
 use crate::storage::locks::validate_version_segment;
-use crate::types::{InstanceConfig, LaunchAuthTokens, RiskLevel};
+use crate::types::{InstanceConfig, JavaMode, LaunchAuthTokens, RiskLevel};
 use crate::{DmcError, DmcResult};
 
 #[path = "java_install.rs"]
@@ -61,7 +59,7 @@ pub(in crate::commands) async fn mc_export_script(
     validate_version_segment(&instance.game.mc_version)?;
     let pool = SharedPool::from_data_root(&ctx.core().paths()?.data_root);
     let version = load_or_download_version_json(&ctx, &pool, &instance.game.mc_version).await?;
-    let (_, _, patch) = resolve_loader_patch(&ctx, &instance, &pool, &version).await?;
+    let (_, _, patch) = resolve_loader_patch(&ctx, &instance, &pool).await?;
     let auth = resolve_script_auth(&ctx, &instance).await?;
 
     let target_os = match platform {
@@ -71,7 +69,7 @@ pub(in crate::commands) async fn mc_export_script(
             other => other,
         },
     };
-    let java_path = resolve_loader_java(&ctx, &instance, &version)
+    let java_path = resolve_script_java(&ctx, &instance, &version)
         .await
         .unwrap_or_else(|| PathBuf::from(target_os.java_executable_name()));
     let mut sys = System::new();
@@ -232,4 +230,27 @@ async fn resolve_java_spec(ctx: &Invocation<'_>, mc_version: &str) -> (u32, Opti
         _ => 8,
     };
     (major, None)
+}
+
+/// 匹配导出脚本使用的 Java，保留用户自定义路径和按版本清单探测的行为。
+async fn resolve_script_java(
+    ctx: &Invocation<'_>,
+    instance: &InstanceConfig,
+    version: &VersionJson,
+) -> Option<PathBuf> {
+    if instance.runtime.java_mode == JavaMode::Custom
+        && !instance.runtime.java_path.trim().is_empty()
+    {
+        return Some(PathBuf::from(&instance.runtime.java_path));
+    }
+    let plan = tokio::select! {
+        biased;
+        () = ctx.cancel.cancelled() => return None,
+        res = ctx.core().match_java_for_mc(
+            &instance.game.mc_version,
+            version.required_java_major(),
+            version.java_component(),
+        ) => res.ok()?,
+    };
+    plan.existing_match.map(|j| j.path)
 }

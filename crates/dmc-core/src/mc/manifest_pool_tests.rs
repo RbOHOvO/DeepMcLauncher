@@ -426,3 +426,53 @@ fn pool_fast_path_rejects_replaced_intermediate_library_directory() {
     ));
     assert!(!verify_file_integrity(&dest, Some(3), Some(&digest), true));
 }
+
+#[test]
+fn large_fast_pool_scan_matches_sequential_order_and_rejects_symlinks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pool = SharedPool::from_data_root(tmp.path());
+    let version: VersionJson =
+        serde_json::from_str(r#"{"id":"1.21.1","mainClass":"Main"}"#).unwrap();
+    let ctx = RuleContext::for_platform(HostPlatform::current());
+    let mut index = AssetIndexJson {
+        objects: Default::default(),
+    };
+    let mut sequential = Vec::new();
+    for group in 0..4 {
+        let mut small = AssetIndexJson {
+            objects: Default::default(),
+        };
+        for i in group * 20..(group + 1) * 20 {
+            let hash = format!("{i:040x}");
+            if i % 3 != 0 {
+                let path = pool.asset_object_path(&hash).unwrap();
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, b"x").unwrap();
+            }
+            small
+                .objects
+                .insert(format!("asset-{i:02}"), AssetObject { hash, size: 1 });
+        }
+        sequential.extend(
+            pool.collect_missing_files(&version, &[], Some(&small), &ctx, false)
+                .unwrap(),
+        );
+        index.objects.extend(small.objects);
+    }
+    let scanned = pool
+        .collect_missing_files(&version, &[], Some(&index), &ctx, false)
+        .unwrap();
+    assert_eq!(scanned, sequential);
+    assert_eq!(scanned.len(), 27);
+    #[cfg(unix)]
+    {
+        let missing = &scanned[0].dest_path;
+        let outside = tmp.path().join("outside");
+        std::fs::write(&outside, b"x").unwrap();
+        std::os::unix::fs::symlink(outside, missing).unwrap();
+        let error = pool
+            .collect_missing_files(&version, &[], Some(&index), &ctx, false)
+            .unwrap_err();
+        assert_eq!(error.code, crate::ErrorCode::SandboxViolation);
+    }
+}

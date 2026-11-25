@@ -42,6 +42,7 @@ impl AiWorkbench {
                 )?;
                 self.freeze_prompt(scope, host, &mut diary, &[])?;
                 let events = diary_resume::read_session(diary.path())?;
+                diary.consume_through(diary.offsets().1);
                 Ok(ResumedSession {
                     diary,
                     events,
@@ -50,6 +51,18 @@ impl AiWorkbench {
             }
             result => result,
         }
+    }
+
+    /// 在线程池中登记作用域并打开会话。
+    pub(crate) async fn open_with_host_async(
+        &self,
+        scope: &SessionScope,
+        session_id: &str,
+        host: Option<&HostSummary>,
+    ) -> DmcResult<ResumedSession> {
+        let workbench = self.clone();
+        let (scope, id, host) = (scope.clone(), session_id.to_owned(), host.cloned());
+        crate::blocking::run(move || workbench.open_with_host(&scope, &id, host.as_ref())).await
     }
 
     /// 打开已有会话，补齐悬空调用，保留历史日志。
@@ -84,11 +97,10 @@ impl AiWorkbench {
             session_id.to_owned(),
             new_session_id.to_owned(),
         );
-        tokio::task::spawn_blocking(move || {
+        crate::blocking::run(move || {
             workbench.fork_with_artifacts(&scope, &session_id, from_seq, &new_session_id)
         })
         .await
-        .map_err(|_| DmcError::internal("会话分叉任务异常结束"))?
     }
 
     fn fork_with_artifacts(

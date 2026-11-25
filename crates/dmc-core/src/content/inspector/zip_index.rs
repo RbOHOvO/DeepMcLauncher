@@ -1,10 +1,8 @@
 //! 只读索引 JAR 中央目录，并为整棵嵌套树共享字节、条目和深度预算。
 
 use std::collections::{BTreeSet, HashMap};
-use std::ffi::OsString;
 use std::io::SeekFrom::{Current, End, Start};
 use std::io::{self, Read, Seek, SeekFrom};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
@@ -16,9 +14,6 @@ use zip::ZipArchive;
 
 use crate::error::{DmcError, DmcResult};
 use crate::traits::ReadOnlyZipIndex;
-use crate::types::LoaderKind;
-
-use super::InspectedJar;
 
 /// 根 JAR 深度为零，最多向内扫描三层。
 pub const MAX_JIJ_DEPTH: usize = 3;
@@ -53,18 +48,6 @@ impl Default for JarScanBudgetConfig {
     }
 }
 
-/// 文件名、纳秒修改时间和文件大小。
-pub(super) type FileFingerprint = (OsString, i128, u64);
-/// 防止同名 JAR 或不同体检设置共用结果的缓存命名空间。
-pub(super) type CacheScope = (PathBuf, LoaderKind, JarScanBudgetConfig);
-type CachedRoots = HashMap<FileFingerprint, InspectedJar>;
-
-/// 按模组目录、加载器和预算隔离的线程安全根 JAR 增量缓存。
-#[derive(Default)]
-pub struct InspectorCache {
-    /// 已解析的根 JAR，按作用域与文件指纹查找。
-    pub(super) roots: Mutex<HashMap<CacheScope, CachedRoots>>,
-}
 struct Remaining {
     bytes: u64,
     entries: usize,

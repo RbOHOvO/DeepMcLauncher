@@ -17,7 +17,9 @@ use crate::desktop_bridge::DesktopBridge;
 use crate::desktop_schema::*;
 use pending_vault::{drain_pending_vault_deletes, enqueue_profile_key, PROFILE_LOCK};
 
-use crate::profile_credentials::{canonical_origin, completion_url, load_key, save_key};
+use crate::profile_credentials::{
+    canonical_origin, completion_url, key_presence, load_key, save_key,
+};
 /// 在桌面桥接启动时重试未完成的密钥删除。
 pub(crate) use pending_vault::retry_at_startup;
 
@@ -69,14 +71,13 @@ fn decode<T: DeserializeOwned>(params: Value) -> DmcResult<T> {
         .map_err(|err| DmcError::invalid_params(format!("参数格式错误：{err}")))
 }
 
-fn to_safe_view(bridge: &DesktopBridge, meta: &AiProfileMeta) -> AiProfileSafeView {
-    let has_api_key = load_key(&bridge.core, meta, &meta.base_url).is_ok_and(|key| key.is_some());
+fn to_safe_view(meta: AiProfileMeta, has_api_key: bool) -> AiProfileSafeView {
     AiProfileSafeView {
-        id: meta.id.clone(),
-        name: meta.name.clone(),
-        base_url: meta.base_url.clone(),
-        model_id: meta.model_id.clone(),
-        role: meta.role.clone(),
+        id: meta.id,
+        name: meta.name,
+        base_url: meta.base_url,
+        model_id: meta.model_id,
+        role: meta.role,
         context_window: meta.context_window,
         reasoning_replay_policy: meta.reasoning_replay_policy,
         is_active: meta.is_active,
@@ -86,11 +87,17 @@ fn to_safe_view(bridge: &DesktopBridge, meta: &AiProfileMeta) -> AiProfileSafeVi
 
 async fn profile_list(bridge: &DesktopBridge) -> DmcResult<Value> {
     let cfg = bridge.core.config_snapshot().await;
-    let profiles: Vec<_> = cfg
-        .ai_profiles
-        .iter()
-        .map(|p| to_safe_view(bridge, p))
-        .collect();
+    let core = bridge.core.clone();
+    let profiles = crate::blocking::run(move || {
+        let present = key_presence(&cfg.ai_profiles, |keys| core.vault()?.get_many(keys));
+        Ok(cfg
+            .ai_profiles
+            .into_iter()
+            .zip(present)
+            .map(|(meta, has_key)| to_safe_view(meta, has_key))
+            .collect::<Vec<_>>())
+    })
+    .await?;
     Ok(json!({ "ai_enabled": cfg.ai_enabled, "profiles": profiles }))
 }
 
@@ -184,7 +191,8 @@ async fn profile_upsert(
     if core.paths().is_ok() {
         drain_pending_vault_deletes(core).await?;
     }
-    Ok(serde_json::to_value(to_safe_view(bridge, &record))?)
+    let has_key = load_key(core, &record, &record.base_url).is_ok_and(|key| key.is_some());
+    Ok(serde_json::to_value(to_safe_view(record, has_key))?)
 }
 
 async fn profile_delete(

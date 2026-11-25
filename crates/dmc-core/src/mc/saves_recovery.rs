@@ -6,14 +6,13 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use ulid::Ulid;
 
-use super::{is_directory, portable_component, save_relative, walk};
+use super::{is_directory, portable_component, save_relative, walk, SAVE_RESTORE_JOURNAL};
 use crate::storage::{
     clone_io,
     dir_handle::{BoundDir, BoundTarget},
 };
 use crate::{DmcError, DmcResult, ErrorCode};
 
-const JOURNAL: &str = ".dmc/pending_save_restore.json";
 const STAGED: &str = ".restore-staging-";
 const DISPLACED: &str = ".restore-previous-";
 const MAX_JOURNAL_BYTES: u64 = 16 * 1024;
@@ -66,7 +65,9 @@ impl SaveRestoreJournal {
     /// 在创建及解压暂存目录前持久化恢复日志。
     pub(super) fn begin(&self, root: &Path) -> DmcResult<BoundTarget> {
         let root = BoundDir::open(root)?;
-        let journal = root.target(Path::new(JOURNAL), true)?;
+        let journal = root
+            .child(".dmc", true)?
+            .file(Path::new(SAVE_RESTORE_JOURNAL))?;
         self.write(&journal)?;
         Ok(journal)
     }
@@ -122,10 +123,11 @@ pub(crate) fn recover_save_restore_if_idle(
 
 fn recover_checked(root: &Path, before_write: impl FnOnce() -> DmcResult<()>) -> DmcResult<()> {
     let root = BoundDir::open(root)?;
-    let journal = match root.target(Path::new(JOURNAL), false) {
+    let meta = match root.child(".dmc", false) {
         Err(error) if error.code == ErrorCode::NotFound => return Ok(()),
         target => target?,
     };
+    let journal = meta.file(Path::new(SAVE_RESTORE_JOURNAL))?;
     let Some((file, _)) = journal.open()? else {
         return Ok(());
     };

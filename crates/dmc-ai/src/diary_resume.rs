@@ -9,9 +9,7 @@ use dmc_core::security::Redactor;
 use dmc_core::{DmcError, DmcResult};
 use serde_json::json;
 
-use crate::diary::{
-    now, DiaryEvent, FeedbackDecision, SessionDiary, ToolResultStatus, DISCARDED_TAIL,
-};
+use crate::diary::{now, DiaryEvent, FeedbackDecision, SessionDiary, ToolResultStatus};
 
 /// 已恢复的日记写者、完整历史及最近检查点的位置。
 #[derive(Debug)]
@@ -66,13 +64,11 @@ pub(crate) fn resume_session_checked(
     let start = compaction_index.map_or(0, |index| index + 1);
     let interrupted = interruptions(&events[start..])?;
     diary.resume_at(events.len() as u64, torn_tail)?;
-    if !interrupted.is_empty() {
-        for event in interrupted {
-            diary.append(&event)?;
-        }
-        // 回传磁盘原样，确保返回的合成事件也经过出口脱敏。
-        events = read_session(path)?;
+    for event in interrupted {
+        let (_, record) = diary.append_record(&event)?;
+        events.push(serde_json::from_value(record)?);
     }
+    diary.consume_through(diary.offsets().1);
     Ok(ResumedSession {
         diary,
         events,
@@ -81,35 +77,12 @@ pub(crate) fn resume_session_checked(
 }
 
 mod fork;
+mod reader;
+/// 按作用域与文件身份缓存桌面会话摘要。
+pub(crate) mod summary;
 /// 复制历史与所引用的产物，并原子发布分叉日记。
 pub use fork::fork_session;
-
-fn read(input: impl Read) -> DmcResult<(Vec<DiaryEvent>, bool)> {
-    let mut reader = BufReader::new(input);
-    let mut bytes = Vec::new();
-    let mut events = Vec::new();
-    let torn_tail = loop {
-        bytes.clear();
-        if reader.read_until(b'\n', &mut bytes)? == 0 {
-            break false;
-        }
-        if !bytes.ends_with(b"\n") {
-            break true;
-        }
-        if !bytes.ends_with(DISCARDED_TAIL) {
-            let event = serde_json::from_slice(&bytes)
-                .map_err(|_| DmcError::invalid_params("已提交的会话日记行损坏"))?;
-            if matches!(event, DiaryEvent::SessionMeta { .. }) != events.is_empty() {
-                return Err(DmcError::invalid_params("异常的会话封面位置"));
-            }
-            events.push(event);
-        }
-    };
-    if events.is_empty() {
-        return Err(DmcError::invalid_params("会话封面缺失"));
-    }
-    Ok((events, torn_tail))
-}
+use reader::read;
 
 fn interruptions(events: &[DiaryEvent]) -> DmcResult<Vec<DiaryEvent>> {
     let mut calls = BTreeMap::new();

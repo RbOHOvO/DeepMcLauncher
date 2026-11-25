@@ -133,7 +133,6 @@ pub(super) fn build_diff(
 ) -> DmcResult<CloneDiffReport> {
     let meta = &state.meta;
     let current = copy::fingerprints(clone, true)?;
-    let formal_hashes = copy::fingerprints(formal, false)?;
     let trial_verified =
         meta.trial_verified && state.verified_fingerprints.as_ref() == Some(&current);
     let (verification_status, warning_zh) = full_status(trial_verified);
@@ -141,19 +140,18 @@ pub(super) fn build_diff(
     let paths: BTreeSet<_> = base
         .keys()
         .chain(current.keys())
-        .filter(|p| *p != INSTANCE)
+        .filter(|p| *p != INSTANCE && base.get(*p) != current.get(*p))
+        .map(String::as_str)
         .collect();
+    let formal_hashes = copy::fingerprints_where(formal, false, |rel| paths.contains(rel))?;
     let entries: Vec<_> = paths
         .into_iter()
-        .filter_map(|rel| {
+        .map(|rel| {
             let old = base.get(rel);
             let new = current.get(rel);
-            if old == new {
-                return None;
-            }
             let formal = formal_hashes.get(rel);
-            Some(CloneDiffEntry {
-                rel_path: rel.clone(),
+            CloneDiffEntry {
+                rel_path: rel.to_owned(),
                 kind: match (old, new) {
                     (None, _) => CloneDiffKind::Added,
                     (_, None) => CloneDiffKind::Deleted,
@@ -163,7 +161,7 @@ pub(super) fn build_diff(
                 clone_sha256: new.cloned(),
                 current_formal_sha256: formal.cloned(),
                 conflicts_with_formal: formal != old && formal != new,
-            })
+            }
         })
         .collect();
     let text = std::str::from_utf8(config)

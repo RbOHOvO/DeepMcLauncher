@@ -5,7 +5,7 @@
 
 use std::path::{Path, PathBuf};
 
-use futures_util::stream::{self, StreamExt};
+use futures_util::StreamExt;
 use sha1::Sha1;
 use sha2::{Digest as _, Sha256};
 use tokio::fs::File;
@@ -13,10 +13,7 @@ use tokio::io::{AsyncWriteExt, BufWriter};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{DmcError, DmcResult};
-use crate::java::archive::{
-    apply_unix_executable_permissions, commit_staging_dir, create_staging_dir, locate_java_in_dir,
-    safe_join_relative, set_unix_executable, validate_symlink_target_in_root,
-};
+use crate::java::archive::set_unix_executable;
 use crate::java::platform::HostOs;
 use crate::net::{
     redact_url_for_diagnostics, sanitize_reqwest_error, DEFAULT_CHUNK_IDLE_TIMEOUT,
@@ -34,7 +31,18 @@ pub use super::catalog::{
     MOJANG_JAVA_RUNTIMES_URL,
 };
 
-const MOJANG_MANIFEST_CONCURRENCY: usize = 8;
+#[path = "mojang_staging.rs"]
+mod mojang;
+/// 安装经过路径验证和摘要核验的 Mojang 运行时清单。
+pub use mojang::install_mojang_runtime_manifest;
+
+struct MojangFileJob {
+    rel_path: String,
+    target_path: PathBuf,
+    url: String,
+    expected_sha1: String,
+    executable: bool,
+}
 
 /// 流式下载 Java 运行时压缩包并边写盘边校验 SHA-256，完成后通过 `spawn_blocking` 安全解压并原子切换。
 ///
@@ -151,136 +159,6 @@ async fn stream_url_to_file_sha256(
     Ok(())
 }
 
-struct MojangFileJob {
-    rel_path: String,
-    target_path: PathBuf,
-    url: String,
-    expected_sha1: String,
-    executable: bool,
-}
-
-/// 按 Mojang 逐文件运行时清单将 Java 落盘到 `.staging-<ulid>` 并原子切换至 `dest_dir`。
-///
-/// 全程分三阶段：先验所有相对路径与软链目标防越权写，再以 8 并发流式下载并逐个核对 SHA-1，
-/// 全部无误后才落盘软链、恢复执行位并原子提交；任意失败均清理临时目录。
-pub async fn install_mojang_runtime_manifest(
-    client: &reqwest::Client,
-    manifest: &MojangRuntimeFileManifest,
-    dest_dir: &Path,
-    os: HostOs,
-    cancel: CancellationToken,
-) -> DmcResult<PathBuf> {
-    if cancel.is_cancelled() {
-        return Err(DmcError::cancelled("Mojang Java runtime install cancelled"));
-    }
-
-    let staging_dir = create_staging_dir(dest_dir)?;
-    let result = populate_mojang_staging(client, manifest, &staging_dir, os, &cancel).await;
-
-    match result {
-        Ok(rel_java) => {
-            if let Err(err) = commit_staging_dir(&staging_dir, dest_dir) {
-                let _ = std::fs::remove_dir_all(&staging_dir);
-                return Err(err);
-            }
-            Ok(dest_dir.join(rel_java))
-        }
-        Err(err) => {
-            let _ = std::fs::remove_dir_all(&staging_dir);
-            Err(err)
-        }
-    }
-}
-
-async fn populate_mojang_staging(
-    client: &reqwest::Client,
-    manifest: &MojangRuntimeFileManifest,
-    staging_dir: &Path,
-    os: HostOs,
-    cancel: &CancellationToken,
-) -> DmcResult<PathBuf> {
-    let mut file_jobs: Vec<MojangFileJob> = Vec::new();
-    let mut link_jobs: Vec<(PathBuf, String)> = Vec::new();
-
-    // 阶段 1：联网前先全量校验每条相对路径与软链目标，防止恶意清单中途写穿 staging 目录。
-    for (rel_path, entry) in &manifest.files {
-        let target_path = safe_join_relative(staging_dir, Path::new(rel_path))?;
-        match entry.entry_type.as_str() {
-            "directory" => {
-                std::fs::create_dir_all(&target_path)?;
-            }
-            "file" => {
-                let raw = entry.downloads.as_ref().ok_or_else(|| {
-                    DmcError::invalid_params(format!("missing downloads for {rel_path}"))
-                })?;
-                if let Some(parent) = target_path.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                file_jobs.push(MojangFileJob {
-                    rel_path: rel_path.clone(),
-                    target_path,
-                    url: raw.raw.url.clone(),
-                    expected_sha1: raw.raw.sha1.clone(),
-                    executable: entry.executable,
-                });
-            }
-            "link" => {
-                if let Some(link_target) = &entry.target {
-                    validate_symlink_target_in_root(staging_dir, &target_path, link_target)?;
-                    link_jobs.push((target_path, link_target.clone()));
-                }
-            }
-            _ => {}
-        }
-    }
-
-    // 阶段 2：8 并发下载普通文件并校验 SHA-1，任一失败立刻取消子令牌中止其余在途请求。
-    let worker_cancel = cancel.child_token();
-    let mut stream = stream::iter(file_jobs)
-        .map(|job| {
-            let client = client.clone();
-            let tok = worker_cancel.clone();
-            async move { download_single_mojang_file(&client, job, &tok).await }
-        })
-        .buffer_unordered(MOJANG_MANIFEST_CONCURRENCY);
-
-    while let Some(res) = stream.next().await {
-        if let Err(err) = res {
-            worker_cancel.cancel();
-            return Err(err);
-        }
-    }
-
-    // 阶段 3：文件全部就绪后再落盘相对软链并恢复可执行权限（含 `lib/jspawnhelper`）。
-    #[cfg(unix)]
-    for (target_path, link_target) in link_jobs {
-        if let Some(parent) = target_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let _ = std::fs::remove_file(&target_path);
-        std::os::unix::fs::symlink(&link_target, &target_path)?;
-    }
-    #[cfg(not(unix))]
-    let _ = link_jobs;
-
-    let staging_owned = staging_dir.to_path_buf();
-    tokio::task::spawn_blocking(move || -> DmcResult<PathBuf> {
-        apply_unix_executable_permissions(&staging_owned)?;
-        let staged_java = locate_java_in_dir(&staging_owned, os).ok_or_else(|| {
-            DmcError::not_found(format!(
-                "Mojang runtime contains no `{}` executable",
-                os.java_executable_name()
-            ))
-        })?;
-        staged_java
-            .strip_prefix(&staging_owned)
-            .map(Path::to_path_buf)
-            .map_err(|_| DmcError::internal("located Java path outside staging directory"))
-    })
-    .await
-    .map_err(|err| DmcError::internal(format!("Mojang runtime finalize panicked: {err}")))?
-}
-
 async fn download_single_mojang_file(
     client: &reqwest::Client,
     job: MojangFileJob,
@@ -346,7 +224,9 @@ async fn download_single_mojang_file(
         )));
     }
     if job.executable {
-        set_unix_executable(&job.target_path)?;
+        tokio::task::spawn_blocking(move || set_unix_executable(&job.target_path))
+            .await
+            .map_err(|err| DmcError::internal(format!("Mojang runtime chmod failed: {err}")))??;
     }
     Ok(())
 }

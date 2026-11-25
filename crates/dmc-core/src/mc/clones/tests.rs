@@ -932,3 +932,83 @@ async fn clone_apply_rejects_wrong_source_and_new_unapproved_diff_paths() {
     assert!(!fixture.formal.join("config/approved.txt").exists());
     assert_eq!(read(&clone, "config/unapproved.txt"), "new unapproved file");
 }
+
+thread_local! {
+    static HASH_TRACE: std::cell::RefCell<Option<(PathBuf, Vec<String>)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// 记录当前测试线程选中的正式文件哈希读取。
+pub(super) fn trace_hash(root: &Path, rel: &str) {
+    HASH_TRACE.with_borrow_mut(|trace| {
+        if let Some((watched, paths)) = trace {
+            if watched == root {
+                paths.push(rel.to_owned());
+            }
+        }
+    });
+}
+
+#[tokio::test]
+async fn clone_diff_hashes_only_changed_formal_paths() {
+    let f = Fixture::new().await;
+    for i in 0..200 {
+        write(&f.formal, &format!("mods/{i}.jar"), "base");
+    }
+    let (meta, clone) = f.clone().await;
+    let diff = || {
+        HASH_TRACE.with_borrow_mut(|trace| *trace = Some((f.formal.clone(), Vec::new())));
+        let report = diff_clone(&f.data, &meta.clone_id).unwrap();
+        let (_, paths) = HASH_TRACE.with_borrow_mut(Option::take).unwrap();
+        (report, paths)
+    };
+    let (report, paths) = diff();
+    assert!(report.entries.is_empty() && paths.is_empty());
+    write(&clone, "mods/4.jar", "test");
+    write(&f.formal, "mods/4.jar", "edit");
+    let (report, paths) = diff();
+    assert_eq!(paths, ["mods/4.jar"]);
+    assert!(report.entries[0].conflicts_with_formal);
+
+    fs::remove_file(clone.join("mods/4.jar")).unwrap();
+    let (report, paths) = diff();
+    assert_eq!(paths, ["mods/4.jar"]);
+    assert_eq!(report.entries[0].kind, CloneDiffKind::Deleted);
+    assert!(report.entries[0].conflicts_with_formal);
+    #[cfg(unix)]
+    {
+        fs::remove_file(f.formal.join("mods/4.jar")).unwrap();
+        std::os::unix::fs::symlink(f.formal.join("mods/5.jar"), f.formal.join("mods/4.jar"))
+            .unwrap();
+        let (report, paths) = diff();
+        assert!(paths.is_empty());
+        assert_eq!(report.entries[0].current_formal_sha256, None);
+    }
+}
+
+#[tokio::test]
+async fn buffered_clone_manifest_fallback_and_corruption() {
+    let f = Fixture::new().await;
+    let (_, clone) = f.clone().await;
+    let config = f.core().load_instance("source").unwrap();
+    let pool = SharedPool::from_data_root(&f.data);
+    let path = pool.version_json_path(&config.game.mc_version).unwrap();
+    assert_eq!(
+        inspect_request(&pool, &clone, config.clone())
+            .unwrap()
+            .java_major,
+        21
+    );
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, br#"{"id":"1.21.1","mainClass":"Main","javaVersion":{"component":"test","majorVersion":25}}"#).unwrap();
+    assert_eq!(
+        inspect_request(&pool, &clone, config.clone())
+            .unwrap()
+            .java_major,
+        25
+    );
+    fs::write(path, b"{").unwrap();
+    assert_eq!(
+        inspect_request(&pool, &clone, config).unwrap_err().code,
+        ErrorCode::InvalidParams
+    );
+}

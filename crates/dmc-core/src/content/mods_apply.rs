@@ -19,13 +19,12 @@ use crate::content::search::{
 use crate::content::{checked_path, Change, Mutation};
 use crate::net::MultiSourceDownloader;
 use crate::storage::{
-    compute_toml_fingerprint, sha256_file_sync, AppDb, InstanceLockManager, SnapshotManager,
-    TrashStore,
+    compute_toml_fingerprint, AppDb, InstanceLockManager, SnapshotManager, TrashStore,
 };
 use crate::types::InstanceConfig;
 use crate::{DmcError, DmcResult};
 
-use super::ModMutationResult;
+use super::{hash_mod_stream, ModMutationResult};
 
 /// 随作用域清理的模组下载暂存区。
 struct Stage(PathBuf);
@@ -107,14 +106,14 @@ pub(in crate::content) async fn apply_staged(
         for (file, download) in files.iter().zip(downloads) {
             check_cancel(&cancel)?;
             let mut sha = sha2::Sha512::new();
-            std::io::copy(&mut fs::File::open(&download.dest_path)?, &mut sha)?;
+            let (fingerprint, _) =
+                hash_mod_stream(File::open(&download.dest_path)?, |chunk| sha.update(chunk))?;
             if !hash(file, "sha512", 128)
                 .unwrap_or_default()
                 .eq_ignore_ascii_case(&hex::encode(sha.finalize()))
             {
                 return Err(DmcError::hash_mismatch("Modrinth file SHA-512 mismatch"));
             }
-            let fingerprint = sha256_file_sync(&download.dest_path)?;
             staged.push((download.dest_path, fingerprint));
         }
         let changes = changes(&target, &staged)?;

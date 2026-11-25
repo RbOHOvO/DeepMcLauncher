@@ -4,6 +4,8 @@
 //! M3 将在此落地只追加 JSONL 日记本、`BTreeMap` 冻结工具表、`ReasoningReplayPolicy`、
 //! `artifact.read` 大产物分页回读、闭合边界压缩与 60 轮软熔断。
 
+mod blocking;
+
 /// 闭合边界压缩与任务熔断。
 pub mod compaction;
 /// 会话 JSONL 事件与追加写入。

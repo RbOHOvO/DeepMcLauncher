@@ -96,7 +96,10 @@ impl ToolBatchScheduler {
                 .await?;
             let sha = match expected {
                 Some(sha) => sha.to_ascii_lowercase(),
-                None => sha256_file_sync(&temp)?,
+                None => {
+                    let staged = temp.clone();
+                    crate::blocking::run(move || sha256_file_sync(&staged)).await?
+                }
             };
             let rel = format!("mods/{}", file.filename);
             let db = Arc::clone(self.core.db()?);
@@ -110,7 +113,7 @@ impl ToolBatchScheduler {
                     return Err(DmcError::instance_busy("副本配置在下载期间已变更"));
                 }
                 let root = clone_root_for_instance(&paths.data_root, instance, id)?;
-                let result = commit_clone_mod(&root, &rel, &temp, &sha).await?;
+                let result = commit_clone_mod(&root, &rel, &temp, &sha, cancel).await?;
                 if file.url.starts_with("https://") {
                     db.set_with_ttl(&format!("mod_source:{sha}"), &file.url, None)?;
                 }
@@ -190,8 +193,21 @@ impl ToolBatchScheduler {
     }
 }
 
-async fn commit_clone_mod(root: &Path, rel: &str, staged: &Path, sha: &str) -> DmcResult<Executed> {
-    if crate::undo::actual_fingerprint(root, rel)?.as_deref() == Some(sha) {
+async fn commit_clone_mod(
+    root: &Path,
+    rel: &str,
+    staged: &Path,
+    sha: &str,
+    cancel: &CancellationToken,
+) -> DmcResult<Executed> {
+    let (target_root, target_path) = (root.to_owned(), rel.to_owned());
+    let current =
+        crate::blocking::run(move || crate::undo::actual_fingerprint(&target_root, &target_path))
+            .await?;
+    if cancel.is_cancelled() {
+        return Err(DmcError::cancelled("模组尚未提交"));
+    }
+    if current.as_deref() == Some(sha) {
         return Executed::new(json!({"changed": false, "changed_paths": []}), None);
     }
     let dest = root.canonicalize()?.join(rel);

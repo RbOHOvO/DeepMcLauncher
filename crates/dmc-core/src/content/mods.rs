@@ -1,20 +1,24 @@
 //! 本地模组清单和实例写事务，统一保留前置快照及中断恢复依据。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
-use std::io::Read;
 use std::path::Path;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sha1::Sha1;
-use sha2::{Digest, Sha256, Sha512};
+use sha2::{Digest, Sha512};
 
 use super::{
     bind_mutation_root, checked_path, existing_sha, is_link, Change, Mutation, Replacement,
 };
 use crate::error::{DmcError, DmcResult};
 use crate::storage::{sha256_file_sync, AppDb, SnapshotManager, TrashStore};
+
+#[path = "mods_digest.rs"]
+mod digest;
+/// 流式计算暂存文件的指纹。
+pub(crate) use digest::hash_mod_stream;
 
 #[path = "mods_apply.rs"]
 mod apply;
@@ -70,52 +74,78 @@ pub struct ModMutationResult {
 
 /// 按文件名列出启用与禁用的普通 JAR，跳过链接及非模组文件。
 pub fn list_installed_mods(instance_root: &Path) -> DmcResult<Vec<InstalledModEntry>> {
+    let mut entries = read_installed_mods(instance_root, None)?;
+    entries.sort_unstable_by(|a, b| a.file_name.cmp(&b.file_name));
+    Ok(entries)
+}
+
+fn read_installed_mods(
+    instance_root: &Path,
+    selected: Option<&HashSet<&str>>,
+) -> DmcResult<Vec<InstalledModEntry>> {
+    if selected.is_some_and(HashSet::is_empty) {
+        return Ok(Vec::new());
+    }
     let directory = checked_path(instance_root, "mods")?;
     if !directory.exists() {
         return Ok(Vec::new());
     }
+    let bound = crate::storage::dir_handle::BoundDir::open(&instance_root.canonicalize()?)?;
     let mut entries = Vec::new();
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
         let Ok(file_name) = entry.file_name().into_string() else {
             continue;
         };
-        let meta = fs::symlink_metadata(entry.path())?;
-        if !meta.is_file() || is_link(&meta) || mod_rel(&file_name).is_err() {
+        if selected.is_some_and(|names| !names.contains(file_name.as_str())) {
             continue;
         }
-        let rel_path = mod_rel(&file_name)?;
-        let mut file = File::open(checked_path(instance_root, &rel_path)?)?;
-        let (mut sha1, mut sha256, mut sha512) = (Sha1::new(), Sha256::new(), Sha512::new());
-        let mut buf = [0; crate::storage::HASH_BUFFER_BYTES];
-        let mut size_bytes = 0;
-        loop {
-            let n = file.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            size_bytes += n as u64;
-            sha1.update(&buf[..n]);
-            sha256.update(&buf[..n]);
-            sha512.update(&buf[..n]);
+        let meta = fs::symlink_metadata(entry.path())?;
+        if !meta.is_file() || is_link(&meta) {
+            continue;
         }
-        entries.push(InstalledModEntry {
-            enabled: !file_name.to_ascii_lowercase().ends_with(".disabled"),
-            file_name,
-            rel_path,
-            size_bytes,
-            sha1: hex::encode(sha1.finalize()),
-            sha256: hex::encode(sha256.finalize()),
-            sha512: hex::encode(sha512.finalize()),
-            modified_at: meta
-                .modified()
-                .ok()
-                .map(chrono::DateTime::<chrono::Utc>::from)
-                .map(|t| t.timestamp()),
-        });
+        let Ok(rel) = mod_rel(&file_name) else {
+            continue;
+        };
+        // 保留跨平台的沙盒名称检查，再从绑定目录打开普通文件。
+        checked_path(instance_root, &rel)?;
+        let (file, _) = bound
+            .target(Path::new(&rel), false)?
+            .open()?
+            .ok_or_else(|| DmcError::not_found("Mod file does not exist"))?;
+        entries.push(installed_entry(file, file_name, rel)?);
     }
-    entries.sort_unstable_by(|a, b| a.file_name.cmp(&b.file_name));
     Ok(entries)
+}
+
+fn installed_entry(
+    file: File,
+    file_name: String,
+    rel_path: String,
+) -> DmcResult<InstalledModEntry> {
+    #[cfg(test)]
+    tests::record_installed_hash();
+    let modified_at = file
+        .metadata()?
+        .modified()
+        .ok()
+        .map(chrono::DateTime::<chrono::Utc>::from)
+        .map(|t| t.timestamp());
+    let (mut sha1, mut sha512) = (Sha1::new(), Sha512::new());
+    let (sha256, size_bytes) = hash_mod_stream(file, |chunk| {
+        sha1.update(chunk);
+        sha512.update(chunk);
+    })?;
+    Ok(InstalledModEntry {
+        enabled: !file_name.to_ascii_lowercase().ends_with(".disabled"),
+        file_name,
+        rel_path,
+        size_bytes,
+        sha1: hex::encode(sha1.finalize()),
+        sha256,
+        sha512: hex::encode(sha512.finalize()),
+        modified_at,
+    })
 }
 
 /// 在调用方持实例锁时原子切换一个模组的启用状态。

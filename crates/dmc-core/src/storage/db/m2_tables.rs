@@ -1,5 +1,7 @@
 //! SQLite 回收区登记与中文 Mod 词典查询（含 FTS5 三元组搜索）。
 
+use std::collections::HashMap;
+
 use rusqlite::{params, OptionalExtension, Row, TransactionBehavior};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -245,7 +247,7 @@ impl AppDb {
             )
         };
         let conn = self.conn()?;
-        let mut stmt = conn.prepare(&format!("SELECT {ZH_FIELDS}{clause} LIMIT ?2"))?;
+        let mut stmt = conn.prepare_cached(&format!("SELECT {ZH_FIELDS}{clause} LIMIT ?2"))?;
         let rows = stmt.query_map(
             params![pattern, i64::try_from(limit).unwrap_or(i64::MAX)],
             |r| {
@@ -274,17 +276,34 @@ impl AppDb {
 
     /// 用 Modrinth slug 精确查找词条。
     pub fn lookup_zh_mod_by_slug(&self, slug: &str) -> DmcResult<Option<ZhModRecord>> {
-        Ok(self
-            .conn()?
-            .query_row(
-                &format!(
-                    "SELECT {ZH_FIELDS} FROM zh_mod_index z
-                      WHERE z.modrinth_slug = ?1 ORDER BY z.rowid LIMIT 1"
-                ),
-                [slug],
-                read_zh,
-            )
-            .optional()?)
+        let conn = self.conn()?;
+        let mut statement = conn.prepare_cached(&format!(
+            "SELECT {ZH_FIELDS} FROM zh_mod_index z
+             WHERE z.modrinth_slug = ?1 ORDER BY z.rowid LIMIT 1"
+        ))?;
+        Ok(statement.query_row([slug], read_zh).optional()?)
+    }
+
+    /// 一次批查页面内的所有 slug，重复词条选择最小 rowid，保持与单查一致。
+    pub(crate) fn lookup_zh_mods_by_slug(
+        &self,
+        slugs: &[&str],
+    ) -> DmcResult<HashMap<String, ZhModRecord>> {
+        if slugs.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let conn = self.conn()?;
+        // 以一个 JSON 数组绑定整个页，SQL 文本固定，可复用语句且不受参数个数限制。
+        let mut statement = conn.prepare_cached(&format!(
+            "SELECT {ZH_FIELDS} FROM zh_mod_index z WHERE z.rowid IN (
+                SELECT MIN(rowid) FROM zh_mod_index
+                WHERE modrinth_slug IN (SELECT value FROM json_each(?1))
+                GROUP BY modrinth_slug)"
+        ))?;
+        let rows = statement.query_map([serde_json::to_string(slugs)?], |row| {
+            Ok((row.get(0)?, read_zh(row)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 }
 

@@ -559,3 +559,39 @@ fn targz_blocks_two_hop_symlink_escape_chained_symlinks_and_hardlinks() {
     .expect("legitimate .tar.gz with confined symlink must extract");
     assert!(ok_java.is_file());
 }
+
+#[tokio::test]
+async fn mojang_error_and_cancel_await_staging_cleanup() {
+    use tokio_util::sync::CancellationToken;
+
+    let temp = tempfile::tempdir().unwrap();
+    let dest = temp.path().join("runtime");
+    std::fs::create_dir(&dest).unwrap();
+    std::fs::write(dest.join("old"), b"keep").unwrap();
+    let client = reqwest::Client::new();
+    let manifest = serde_json::from_str(
+        r#"{"files":{"bin":{"type":"directory"},"z":{"type":"link","target":"../unsafe"}}}"#,
+    )
+    .unwrap();
+    let err = install_mojang_runtime_manifest(
+        &client,
+        &manifest,
+        &dest,
+        HostOs::Linux,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code, crate::ErrorCode::SandboxViolation);
+    assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
+
+    let cancel = CancellationToken::new();
+    let manifest = serde_json::from_str(r#"{"files":{"bin":{"type":"directory"}}}"#).unwrap();
+    let install =
+        install_mojang_runtime_manifest(&client, &manifest, &dest, HostOs::Linux, cancel.clone());
+    // 第一次轮询已提交创建 staging 的阻塞任务，随后取消，验证返回时已清理。
+    let (result, ()) = tokio::join!(biased; install, async { cancel.cancel() });
+    assert_eq!(result.unwrap_err().code, crate::ErrorCode::Cancelled);
+    assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
+    assert_eq!(std::fs::read(dest.join("old")).unwrap(), b"keep");
+}

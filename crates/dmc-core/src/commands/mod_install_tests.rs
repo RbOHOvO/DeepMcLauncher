@@ -3,7 +3,7 @@
 use super::*;
 use crate::commands::{CommandDispatcher, DispatchChannel};
 use crate::content::search::modrinth::ModrinthVersion;
-use crate::storage::FsPaths;
+use crate::storage::{sha256_file_sync, FsPaths};
 use crate::{AppCore, CallRequest, ErrorCode, LoaderKind};
 use tokio_util::sync::CancellationToken;
 
@@ -207,4 +207,37 @@ async fn mod_install_resolves_target_only_after_acquiring_write_lock() {
         b"downloaded jar"
     );
     assert!(!unrelated.join("mods/test.jar").exists());
+}
+
+#[test]
+fn staged_multi_digest_matches_independent_hashes_across_buffer_boundaries() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("staged.jar");
+    let data: Vec<_> = (0..2 * crate::storage::HASH_BUFFER_BYTES + 17)
+        .map(|i| i as u8)
+        .collect();
+    std::fs::write(&path, &data).unwrap();
+    let sha1 = hex::encode(sha1::Sha1::digest(&data));
+    let sha256 = hex::encode(sha2::Sha256::digest(&data));
+    let sha512 = hex::encode(Sha512::digest(&data));
+    for requested1 in [None, Some(sha1.as_str())] {
+        for requested512 in [None, Some(sha512.as_str())] {
+            assert_eq!(
+                verify_downloaded_hashes(&path, Some(&sha256), requested1, requested512).unwrap(),
+                sha256
+            );
+        }
+    }
+    for expected in [
+        (Some("bad"), None, None),
+        (None, Some("bad"), None),
+        (None, None, Some("bad")),
+    ] {
+        assert_eq!(
+            verify_downloaded_hashes(&path, expected.0, expected.1, expected.2)
+                .unwrap_err()
+                .code,
+            ErrorCode::HashMismatch
+        );
+    }
 }

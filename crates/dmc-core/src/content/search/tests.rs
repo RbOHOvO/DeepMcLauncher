@@ -186,3 +186,55 @@ async fn pinyin_alias_resolves_through_search_content_and_caps_broad_fanout() {
 
     srv.abort();
 }
+
+#[test]
+fn dictionary_queries_keep_literal_wildcards_and_batched_slug_order() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("app.db");
+    let db = AppDb::open(&path).unwrap();
+    seed_builtin_zh_index(&db).unwrap();
+    let conn = rusqlite::Connection::open(path).unwrap();
+    conn.execute(
+        "INSERT INTO zh_mod_index(modrinth_slug,en_name,zh_name,updated_at)
+        VALUES ('iris','wrong','later duplicate','today'), ('literal','50%_off','优惠','today')",
+        [],
+    )
+    .unwrap();
+    for (query, slug) in [("钠", "sodium"), ("虹膜", "iris"), ("机械动力", "create")] {
+        assert!(db
+            .search_zh_mods(query, 100)
+            .unwrap()
+            .iter()
+            .any(|h| h.modrinth_slug.as_deref() == Some(slug)));
+    }
+    for query in ["%", "_"] {
+        let rows = db.search_zh_mods(query, 100).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].modrinth_slug.as_deref(), Some("literal"));
+    }
+    assert!(db
+        .search_zh_mods("不存在的测试名称", 100)
+        .unwrap()
+        .is_empty());
+    let mut hits = parse_modrinth_search_response(
+        &json!({"hits":[
+            {"project_id":"1","slug":"iris","title":"1"},
+            {"project_id":"2","slug":"unknown","title":"2"},
+            {"project_id":"3","slug":"create","title":"3"},
+            {"project_id":"4","slug":"iris","title":"4"}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    enrich_hits_with_zh_index(&db, &mut hits).unwrap();
+    let titles: Vec<_> = hits.iter().map(|h| h.title.as_str()).collect();
+    assert_eq!(
+        titles,
+        [
+            "虹膜光影 (Iris Shaders)",
+            "2",
+            "机械动力 (Create)",
+            "虹膜光影 (Iris Shaders)"
+        ]
+    );
+}

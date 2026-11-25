@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read};
+use std::io::{self, BufReader, Read};
 use std::path::Path;
 
 use crate::content::inspector::InspectInstanceRequest;
@@ -118,10 +118,22 @@ pub(super) fn fingerprints(
     root: &Path,
     include_instance: bool,
 ) -> DmcResult<BTreeMap<String, String>> {
+    fingerprints_where(root, include_instance, |_| true)
+}
+
+/// 保持白名单与文件类型扫描，仅打开和读取通过筛选的普通文件。
+pub(super) fn fingerprints_where(
+    root: &Path,
+    include_instance: bool,
+    selected: impl Fn(&str) -> bool,
+) -> DmcResult<BTreeMap<String, String>> {
     scan(root, include_instance)?
         .files
         .into_iter()
+        .filter(|(rel, _)| selected(rel))
         .map(|(rel, _)| {
+            #[cfg(test)]
+            super::tests::trace_hash(root, &rel);
             let hash = clone_io::sha(root, &rel)?.ok_or_else(changed)?;
             Ok((rel, hash))
         })
@@ -285,7 +297,9 @@ pub(super) fn build_inspect_request(
 ) -> DmcResult<InspectInstanceRequest> {
     validate_version_segment(&config.game.mc_version)?;
     let java_major = match File::open(pool.version_json_path(&config.game.mc_version)?) {
-        Ok(file) => serde_json::from_reader::<_, VersionJson>(file)?.required_java_major(),
+        Ok(file) => {
+            serde_json::from_reader::<_, VersionJson>(BufReader::new(file))?.required_java_major()
+        }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             default_java_major_for_mc(&config.game.mc_version)
         }

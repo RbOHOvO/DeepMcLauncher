@@ -277,3 +277,47 @@ async fn fault_tolerant_listing_future_schema_and_interrupted_deletion_recovery(
     store.delete_instance_dir(&cfg.id).await.unwrap();
     assert!(!instances_dir.join(&cfg.id).exists());
 }
+
+#[tokio::test]
+async fn startup_save_recovery_queries_only_for_journals_and_waits_for_idle() -> DmcResult<()> {
+    let (_temp, store, mut config) = setup();
+    config.id = "startup_recovery_check".into();
+    store.create_instance(&config).await?;
+    let conn = rusqlite::Connection::open(store.paths.db_path())?;
+    // 查询故障只在发现日志时可见，直接验证无日志路径不会访问 active_runs。
+    conn.execute_batch("ALTER TABLE active_runs RENAME TO unavailable")?;
+    store.recover_save_restores_on_open()?;
+
+    let root = store.paths.instances_dir().join(&config.id);
+    let journal = root.join(".dmc/pending_save_restore.json");
+    let id = ulid::Ulid::new();
+    fs::create_dir_all(journal.parent().unwrap())?;
+    fs::write(
+        &journal,
+        serde_json::to_vec(&serde_json::json!({
+            "world_name": "World",
+            "staged_name": format!(".restore-staging-{id}"),
+            "displaced_name": format!(".restore-previous-{id}"),
+            "phase": "Staging"
+        }))?,
+    )?;
+    assert!(store.recover_save_restores_on_open().is_err());
+    conn.execute_batch("ALTER TABLE unavailable RENAME TO active_runs")?;
+    store.db.insert_run_starting("live", &config.id, None)?;
+    store.recover_save_restores_on_open()?;
+    assert!(journal.is_file());
+    let pid = std::process::id();
+    let started = crate::mc::query_proc_start_time_ns(pid).expect("current process start time");
+    store.db.mark_run_running("live", pid, started)?;
+    store.recover_save_restores_on_open()?;
+    assert!(journal.is_file());
+
+    store.db.mark_run_exited("live")?;
+    let guard = InstanceLockManager.acquire(&config.id).await?;
+    store.recover_save_restores_on_open()?;
+    assert!(journal.is_file());
+    drop(guard);
+    store.recover_save_restores_on_open()?;
+    assert!(!journal.exists());
+    Ok(())
+}

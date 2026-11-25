@@ -1,11 +1,11 @@
 //! 从核心提交结果构造撤回凭据，遇到无法归属的修订时封闭撤回。
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use dmc_core::content::mods::ModMutationResult;
 use dmc_core::mc::clones::CloneApplyOutcome;
 use dmc_core::storage::WorkspaceWriteOutcome;
-use dmc_core::{AppCore, DmcResult};
+use dmc_core::AppCore;
 
 use crate::undo::{actual_fingerprint, TurnUndoTracker};
 
@@ -150,71 +150,58 @@ impl Receipt {
     }
 }
 
-/// 用于和核心工作区编辑结果配对的写前观察。
-pub(super) struct WorkspaceBefore {
-    revision: u64,
-    snapshots: BTreeSet<String>,
-}
-
-impl WorkspaceBefore {
-    /// 记录工作区编辑前的修订号和快照集合。
-    pub(super) async fn capture(core: &AppCore, instance: &str) -> DmcResult<Self> {
-        Ok(Self {
-            revision: core.load_instance(instance)?.mutation_rev,
-            snapshots: core
-                .list_instance_snapshots(instance)
-                .await?
-                .into_iter()
-                .map(|snap| snap.snapshot_id)
-                .collect(),
-        })
+/// 根据写前修订号和核心工作区编辑结果归属快照；候选不唯一时停用撤回。
+pub(super) async fn workspace_receipt(
+    core: &AppCore,
+    instance: &str,
+    before_rev: u64,
+    rel: &str,
+    result: &WorkspaceWriteOutcome,
+) -> Option<Receipt> {
+    if result.before_sha256.as_deref() == Some(&result.after_sha256) {
+        return None;
     }
-
-    /// 根据实际编辑结果归属这次事务的快照。
-    pub(super) async fn receipt(
-        self,
-        core: &AppCore,
-        instance: &str,
-        rel: &str,
-        result: &WorkspaceWriteOutcome,
-    ) -> Option<Receipt> {
-        if result.before_sha256.as_deref() == Some(&result.after_sha256) {
-            return None;
-        }
-        let expected = self.revision.saturating_add(1);
-        let mut snapshots = core
-            .list_instance_snapshots(instance)
+    let expected = before_rev.saturating_add(1);
+    let mut snapshots = core
+        .list_instance_snapshots(instance)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|snap| snap.base_rev == before_rev && snap.op_kind == "workspace_edit");
+    let snapshot = snapshots.next().map(|snap| snap.snapshot_id);
+    let mut receipt = Receipt::new(
+        instance,
+        snapshot.clone().unwrap_or_default(),
+        before_rev,
+        expected,
+        BTreeMap::from([(rel.to_owned(), Some(result.after_sha256.clone()))]),
+    );
+    let verified = match snapshot {
+        Some(id) if snapshots.next().is_none() => {
+            let (core, instance, rel) = (core.clone(), instance.to_owned(), rel.to_owned());
+            let (before, after) = (result.before_sha256.clone(), result.after_sha256.clone());
+            crate::blocking::run(move || {
+                let root = core.instance_dir(&instance)?;
+                // 同修订号的旧快照也可能来自失败事务，须核对这次编辑的原文。
+                Ok(core.load_instance(&instance)?.mutation_rev == expected
+                    && core
+                        .snapshot_manager()
+                        .snapshot_entry_fingerprint(&root, &instance, &id, &rel)?
+                        == before
+                    && actual_fingerprint(&root, &rel)?.as_deref() == Some(after.as_str()))
+            })
             .await
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|snap| {
-                snap.base_rev == self.revision
-                    && snap.op_kind == "workspace_edit"
-                    && !self.snapshots.contains(&snap.snapshot_id)
-            });
-        let snapshot = snapshots.next().map(|snap| snap.snapshot_id);
-        let mut receipt = Receipt::new(
-            instance,
-            snapshot.clone().unwrap_or_default(),
-            self.revision,
-            expected,
-            BTreeMap::from([(rel.to_owned(), Some(result.after_sha256.clone()))]),
-        );
-        let current = core
-            .load_instance(instance)
-            .ok()
-            .map(|config| config.mutation_rev);
-        let fingerprint = core
-            .instance_dir(instance)
-            .ok()
-            .and_then(|root| actual_fingerprint(&root, rel).ok().flatten());
-        receipt.interrupted = snapshot.is_none()
-            || snapshots.next().is_some()
-            || current != Some(expected)
-            || fingerprint.as_deref() != Some(&result.after_sha256);
-        Some(receipt.with_before(BTreeMap::from([(
-            rel.to_owned(),
-            result.before_sha256.clone(),
-        )])))
-    }
+            .unwrap_or(false)
+        }
+        _ => false,
+    };
+    receipt.interrupted = !verified;
+    Some(receipt.with_before(BTreeMap::from([(
+        rel.to_owned(),
+        result.before_sha256.clone(),
+    )])))
 }
+
+#[cfg(test)]
+#[path = "../tests/workspace_receipt.rs"]
+mod tests;

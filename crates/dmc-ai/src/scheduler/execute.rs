@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    mutation::{Receipt, WorkspaceBefore},
+    mutation::{workspace_receipt, Receipt},
     params::Target,
     BatchContext, ToolBatchScheduler,
 };
@@ -201,12 +201,12 @@ impl ToolBatchScheduler {
                 .await?;
             return Executed::new(result, None);
         }
-        let before = WorkspaceBefore::capture(&self.core, instance).await?;
+        let before_rev = self.core.load_instance(instance)?.mutation_rev;
         if cancel.is_cancelled() {
             return Err(DmcError::cancelled("文件编辑尚未提交"));
         }
         let result = self.core.workspace_edit(instance, rel, old, new).await?;
-        let receipt = before.receipt(&self.core, instance, rel, &result).await;
+        let receipt = workspace_receipt(&self.core, instance, before_rev, rel, &result).await;
         Executed::new(result, receipt)
     }
 

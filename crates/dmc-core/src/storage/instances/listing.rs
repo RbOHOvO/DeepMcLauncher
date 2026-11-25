@@ -32,7 +32,7 @@ pub struct InstanceListOutcome {
 impl InstanceStore {
     /// 应用启动时恢复未运行实例的存档覆盖；异常日志留给实例维护入口处理。
     pub(crate) fn recover_save_restores_on_open(&self) -> DmcResult<()> {
-        use crate::mc::saves::recover_pending_save_restore;
+        use crate::mc::saves::{recover_pending_save_restore, SAVE_RESTORE_JOURNAL};
         use crate::storage::InstanceLockManager;
         let base = self.base()?;
         for entry in fs::read_dir(self.paths.instances_dir())? {
@@ -41,12 +41,24 @@ impl InstanceStore {
             let Some(id) = name.to_str().filter(|id| validate_id(id).is_ok()) else {
                 continue;
             };
-            if base.child(id).is_err() {
+            let Ok(instance) = base.child(id) else {
                 continue;
-            }
+            };
             let Some(_guard) = InstanceLockManager.try_acquire(id)? else {
                 continue;
             };
+            match instance
+                .child(".dmc")
+                .and_then(|meta| meta.has_file(SAVE_RESTORE_JOURNAL))
+            {
+                Ok(false) => continue,
+                Err(err) if err.code == ErrorCode::NotFound => continue,
+                Err(err) => {
+                    tracing::warn!(instance_id = id, code = %err.code, "Save restore recovery deferred");
+                    continue;
+                }
+                Ok(true) => {}
+            }
             if self.db.list_active_for_instance(id)?.is_empty() {
                 if let Err(err) = recover_pending_save_restore(&entry.path()) {
                     tracing::warn!(instance_id = id, code = %err.code, "Save restore recovery deferred");

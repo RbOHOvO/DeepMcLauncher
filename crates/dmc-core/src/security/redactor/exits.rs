@@ -3,10 +3,11 @@
 //! 统一处理多 URL 最后一个 `@` 定位（含 `@` 密码零泄露）、JSON 引号/反斜杠转义前原文匹配，
 //! 以及无换行巨型日志流式脱敏的固定内存上限与防半截秘密泄露。
 
+use std::borrow::Cow;
 use std::io::{ErrorKind, Read, Write};
 use std::sync::LazyLock;
 
-use regex::{Captures, Regex};
+use regex::Regex;
 use serde_json::{Map, Value};
 
 use super::Redactor;
@@ -21,40 +22,47 @@ static AUTHORITY_IN_TEXT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)([a-z][a-z0-9+.-]*://)([^/\s?#"\\']+)"#).expect("valid URL authority regex")
 });
 
-pub(super) fn redact_authority_userinfo(scheme_prefix: &str, authority: &str) -> Option<String> {
-    // 取 authority 中最后一个 `@`，确保口令自身包含 `@` 时也能被完整遮蔽且幂等。
+fn userinfo_len(authority: &str) -> Option<usize> {
     let pos = authority.rfind('@')?;
-    if &authority[..pos] == "<REDACTED:proxy_auth>" {
-        return None;
-    }
-    Some(format!(
-        "{scheme_prefix}<REDACTED:proxy_auth>{}",
-        &authority[pos..]
-    ))
+    (&authority[..pos] != "<REDACTED:proxy_auth>").then_some(pos)
 }
 
-/// 扫描任意文本中的所有 `<scheme>://<authority>` URL，按最后一个 `@` 将账密统一遮蔽为 `<REDACTED:proxy_auth>`。
+/// 仅当 URL 的 authority 存在未遮蔽账密时构造替换结果。
+pub(super) fn redact_urls_cow(text: &str) -> Cow<'_, str> {
+    if !text.contains('@') || !text.contains("://") {
+        return Cow::Borrowed(text);
+    }
+    let spans = AUTHORITY_IN_TEXT.find_iter(text).filter_map(|m| {
+        let (_, authority) = m.as_str().split_once("://")?;
+        let start = m.end() - authority.len();
+        Some((
+            start..start + userinfo_len(authority)?,
+            "<REDACTED:proxy_auth>",
+        ))
+    });
+    super::rules::replace_ranges(text, spans)
+}
+
+/// 扫描任意文本中的所有 `<scheme>://<authority>` URL，按最后一个 `@` 遮蔽账密。
 pub fn redact_urls_in_text(text: &str) -> String {
-    AUTHORITY_IN_TEXT
-        .replace_all(text, |m: &Captures<'_>| {
-            redact_authority_userinfo(&m[1], &m[2]).unwrap_or_else(|| m[0].to_owned())
-        })
-        .into_owned()
+    redact_urls_cow(text).into_owned()
 }
 
 /// 对单条独立 URL 字符串按 authority 最后一个 `@` 遮蔽内嵌账密（幂等）。
 pub fn redact_single_url(url: &str) -> String {
-    let Some(scheme_sep) = url.find("://") else {
+    let Some((_, rest)) = url.split_once("://") else {
         return url.to_owned();
     };
-    let authority_start = scheme_sep + 3;
-    let rest = &url[authority_start..];
-    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let authority = &rest[..authority_end];
-    match redact_authority_userinfo(&url[..authority_start], authority) {
-        Some(masked) => format!("{masked}{}", &rest[authority_end..]),
-        None => url.to_owned(),
-    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let Some(len) = userinfo_len(authority) else {
+        return url.to_owned();
+    };
+    let start = url.len() - rest.len();
+    format!(
+        "{}<REDACTED:proxy_auth>{}",
+        &url[..start],
+        &url[start + len..]
+    )
 }
 
 impl Redactor {
@@ -155,7 +163,7 @@ impl Redactor {
                     line.extend_from_slice(piece);
                     if ended_newline {
                         writer.write_all(
-                            self.redact_structured(&String::from_utf8_lossy(&line))
+                            self.redact_structured(String::from_utf8_lossy(&line))
                                 .as_bytes(),
                         )?;
                         line.clear();
@@ -168,7 +176,7 @@ impl Redactor {
                     write_oversized_marker(&mut writer, None)?;
                 } else if !line.is_empty() {
                     writer.write_all(
-                        self.redact_structured(&String::from_utf8_lossy(&line))
+                        self.redact_structured(String::from_utf8_lossy(&line))
                             .as_bytes(),
                     )?;
                 }

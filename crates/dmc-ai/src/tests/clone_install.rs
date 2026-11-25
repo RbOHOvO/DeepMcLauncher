@@ -16,14 +16,19 @@ async fn identical_clone_mod_install_does_not_reset_early_stop() {
     std::fs::write(&staged, b"mod contents").unwrap();
     let sha = sha256_file_sync(&staged).unwrap();
 
-    let first = commit_clone_mod(root, rel, &staged, &sha).await.unwrap();
+    let cancel = CancellationToken::new();
+    let first = commit_clone_mod(root, rel, &staged, &sha, &cancel)
+        .await
+        .unwrap();
     assert_eq!(
         first.value,
         json!({"changed": true, "changed_paths": [rel]})
     );
     assert_eq!(std::fs::read(&dest).unwrap(), b"mod contents");
     std::fs::write(&staged, b"mod contents").unwrap();
-    let noop = commit_clone_mod(root, rel, &staged, &sha).await.unwrap();
+    let noop = commit_clone_mod(root, rel, &staged, &sha, &cancel)
+        .await
+        .unwrap();
     assert_eq!(noop.value, json!({"changed": false, "changed_paths": []}));
     assert!(staged.is_file());
     assert_eq!(std::fs::read(&dest).unwrap(), b"mod contents");

@@ -44,7 +44,10 @@ pub(super) async fn scan_java(ctx: Invocation<'_>, _: Empty) -> DmcResult<Value>
 
 /// 列出正式实例。
 pub(super) async fn list_instances(ctx: Invocation<'_>, _: Empty) -> DmcResult<Value> {
-    result(ctx.core().list_instances()?)
+    let core = ctx.core().clone();
+    tokio::task::spawn_blocking(move || result(core.list_instances()?))
+        .await
+        .map_err(|err| DmcError::internal(format!("Instance listing task failed: {err}")))?
 }
 
 /// 读取单个实例的配置。

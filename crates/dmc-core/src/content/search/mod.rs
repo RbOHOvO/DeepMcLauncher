@@ -18,7 +18,9 @@ use crate::types::LoaderKind;
 
 use super::mods::{compute_batch_update_plan, BatchUpdatePlan, InstalledModEntry, ModUpdateItem};
 
+/// 市场客户端、项目类型及响应解析。
 pub use modrinth::*;
+/// 本地词典导入与检索。
 pub use zh_index::*;
 
 /// 市场搜索与兼容性过滤条件。
@@ -102,7 +104,11 @@ pub async fn search_content_with_zh_index(
     let trimmed = req.query.trim();
     let local_hits =
         if !trimmed.is_empty() && req.project_type.as_deref().is_none_or(|kind| kind == "mod") {
-            search_zh_local(db, trimmed, limit)?
+            let query = trimmed.to_owned();
+            let db = db.clone();
+            tokio::task::spawn_blocking(move || search_zh_local(&db, &query, limit))
+                .await
+                .map_err(|err| DmcError::internal(format!("词典查询任务失败: {err}")))??
         } else {
             Vec::new()
         };
@@ -172,11 +178,21 @@ pub async fn search_content_with_zh_index(
         .hits
         .sort_by_key(|hit| !slugs.contains(hit.slug.as_str()));
     outcome.hits.truncate(limit);
-    enrich_hits_with_zh_index(db, &mut outcome.hits)?;
+    if !outcome.hits.is_empty() {
+        let db = db.clone();
+        let mut hits = outcome.hits;
+        outcome.hits = tokio::task::spawn_blocking(move || {
+            enrich_hits_with_zh_index(&db, &mut hits)?;
+            Ok::<_, DmcError>(hits)
+        })
+        .await
+        .map_err(|err| DmcError::internal(format!("词典批查任务失败: {err}")))??;
+    }
     outcome.local_hits = local_hits;
     Ok(outcome)
 }
 
+/// 检查取消状态。
 pub(crate) fn check_cancel(cancel: &CancellationToken) -> DmcResult<()> {
     if cancel.is_cancelled() {
         return Err(DmcError::cancelled("Modrinth operation cancelled"));
@@ -187,6 +203,7 @@ pub(crate) fn check_cancel(cancel: &CancellationToken) -> DmcResult<()> {
 #[cfg(test)]
 mod tests;
 
+/// 校验可公开存储的下载 URL。
 pub(crate) fn public_mod_url(input: &str) -> bool {
     url::Url::parse(input).is_ok_and(|url| {
         url.scheme() == "https"
@@ -222,12 +239,14 @@ pub async fn plan_batch_mod_updates_zero_ai(
     Ok(compute_batch_update_plan(installed, &current, &latest))
 }
 
+/// 解析版本发布时间。
 pub(crate) fn published(
     version: &ModrinthVersion,
 ) -> Option<chrono::DateTime<chrono::FixedOffset>> {
     chrono::DateTime::parse_from_rfc3339(&version.date_published).ok()
 }
 
+/// 提取旧文件的公开下载来源。
 pub(crate) fn old_remote(item: &ModUpdateItem) -> Option<String> {
     modrinth::current_file(&item.current, &item.installed.sha512)
         .filter(|f| modrinth::downloadable(f))

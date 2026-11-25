@@ -4,16 +4,20 @@
 //! 先以 `LeftmostLongest` Aho-Corasick 自动机精确遮蔽已登记秘密，再遮蔽代理 URL 账密、命令行/Bearer/野生令牌与 `<USER_HOME>`。
 
 mod exits;
+mod rules;
 
+use std::borrow::Cow;
 use std::fmt;
-use std::sync::{Arc, LazyLock, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 
 use aho_corasick::{AhoCorasick, MatchKind};
 use directories::BaseDirs;
-use regex::{Captures, Regex, RegexBuilder};
+use regex::{Regex, RegexBuilder};
 
 use crate::types::RedactedSecret;
 
+/// URL 账密清洗与流式脱敏预算。
 pub use exits::{redact_single_url, redact_urls_in_text, MAX_STREAM_LINE_BYTES};
 
 /// 统一的 5 大对外文本出口标识（所有出口共享同一实时秘密词典与结构化脱敏策略）。
@@ -32,7 +36,7 @@ pub enum RedactionExit {
 }
 
 #[derive(Default)]
-pub(super) struct Dictionary {
+struct Dictionary {
     entries: Vec<(RedactedSecret, String)>,
     matcher: Option<AhoCorasick>,
 }
@@ -40,7 +44,7 @@ pub(super) struct Dictionary {
 impl Dictionary {
     /// Only commit starts for which even the longest registered match can be decided.
     /// A match may consume bytes beyond that boundary.
-    pub(super) fn replace_prefix(&self, input: &[u8], eof: bool, out: &mut Vec<u8>) -> usize {
+    fn replace_prefix(&self, input: &[u8], eof: bool, out: &mut Vec<u8>) -> usize {
         let Some(matcher) = &self.matcher else {
             out.extend_from_slice(input);
             return input.len();
@@ -74,7 +78,8 @@ impl Dictionary {
 /// 线程安全的共享脱敏器（克隆句柄共享同一实时秘密词典，`Debug` 输出永不打印任何词典内容）。
 #[derive(Clone)]
 pub struct Redactor {
-    pub(super) dictionary: Arc<RwLock<Dictionary>>,
+    dictionary: Arc<RwLock<Dictionary>>,
+    revision: Arc<AtomicU64>,
     home: Option<Regex>,
 }
 
@@ -110,17 +115,6 @@ fn url_encode_path(path: &str, keep_separators: bool) -> String {
     }
     encoded
 }
-
-static COMMAND_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"(?i)(--accessToken(?:[ \t]+|=|["'][ \t]*,[ \t]*)["']?|\bBearer[ \t]+)([^\s"',\]\}]+)"#,
-    )
-    .unwrap()
-});
-static WILD_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\b(?:eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|sk-[A-Za-z0-9_-]+|ghp_[A-Za-z0-9]+)")
-        .unwrap()
-});
 
 fn sanitize_kind(kind: &str) -> &str {
     if !kind.is_empty()
@@ -166,6 +160,7 @@ impl Redactor {
         };
         Self {
             dictionary: Arc::default(),
+            revision: Arc::default(),
             home,
         }
     }
@@ -226,56 +221,43 @@ impl Redactor {
                     .build(dict.entries.iter().map(|(entry, _)| entry.expose_secret()))
                     .expect("secret dictionary capacity"),
             );
+            self.revision.fetch_add(1, Ordering::Release);
         }
     }
 
-    /// 对单段文本依次执行已登记词典匹配与结构化规则（代理 URL、`--accessToken`/`Bearer`、野生密钥、`<USER_HOME>`）脱敏。
+    /// 返回共享词典修订号，每次成功发布一批新增秘密时递增一次。
+    ///
+    /// 先获取词典共享读锁，确保正在进行中的并发秘密登记完成自动机重建并递增修订号后才返回。
+    pub fn revision(&self) -> u64 {
+        let _dict = self.dictionary.read().unwrap();
+        self.revision.load(Ordering::Acquire)
+    }
+
+    /// 按五出口共用规则清洗文本，返回独立字符串。
     pub fn redact_line(&self, line: &str) -> String {
-        let mut registered = Vec::new();
-        self.dictionary
-            .read()
-            .unwrap()
-            .replace_prefix(line.as_bytes(), true, &mut registered);
-        self.redact_structured(std::str::from_utf8(&registered).expect("UTF-8 redaction markers"))
-    }
-
-    pub(super) fn redact_structured(&self, registered: &str) -> String {
-        let proxies = redact_urls_in_text(registered);
-        let arguments = COMMAND_TOKEN.replace_all(&proxies, |m: &Captures<'_>| {
-            if m[2]
-                .strip_prefix("<REDACTED:")
-                .and_then(|s| s.strip_suffix('>'))
-                .is_some_and(|kind| {
-                    !kind.is_empty() && kind.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                })
-            {
-                return m[0].to_owned();
-            }
-            let kind = if m[1].starts_with("--") {
-                "mc_token"
-            } else {
-                "token"
-            };
-            format!("{}<REDACTED:{kind}>", &m[1])
-        });
-        let wild = WILD_TOKEN.replace_all(&arguments, |m: &Captures<'_>| {
-            if m[0].starts_with("sk-") {
-                "<REDACTED:api_key>"
-            } else if m[0].starts_with("ghp_") {
-                "<REDACTED:token>"
-            } else {
-                "<REDACTED:jwt>"
-            }
-        });
-        match &self.home {
-            Some(pattern) => pattern.replace_all(&wild, "<USER_HOME>").into_owned(),
-            None => wild.into_owned(),
-        }
+        self.redact_for_exit(RedactionExit::GameLog, line)
     }
 
     /// 按指定出口对文本执行全局脱敏。
-    pub fn redact_for_exit(&self, _exit: RedactionExit, text: &str) -> String {
-        self.redact_line(text)
+    pub fn redact_for_exit(&self, exit: RedactionExit, text: &str) -> String {
+        self.redact_for_exit_cow(exit, text).into_owned()
+    }
+
+    /// 按指定出口清洗文本，无需修改时借用输入。
+    pub fn redact_for_exit_cow<'a>(&self, _exit: RedactionExit, input: &'a str) -> Cow<'a, str> {
+        let registered = {
+            let dict = self.dictionary.read().unwrap();
+            match &dict.matcher {
+                Some(matcher) => rules::replace_ranges(
+                    input,
+                    matcher
+                        .find_iter(input)
+                        .map(|m| (m.range(), dict.entries[m.pattern().as_usize()].1.as_str())),
+                ),
+                None => Cow::Borrowed(input),
+            }
+        };
+        self.redact_structured(registered)
     }
 }
 
@@ -287,3 +269,6 @@ pub fn redact_line(redactor: &Redactor, text: &str) -> String {
 #[cfg(test)]
 #[path = "../tests/redactor.rs"]
 mod tests;
+
+#[cfg(test)]
+mod cow_tests;

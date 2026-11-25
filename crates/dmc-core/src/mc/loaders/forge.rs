@@ -213,14 +213,45 @@ impl ModLoader for ForgeLoader {
             let dir = format!("{base}/{FORGE_MAVEN_PATH}/{ver}");
             let profile_url = format!("{dir}/profile.json");
             if let Some(json) = self.fetch(&profile_url, MAX_PROFILE_BYTES, &cancel).await? {
-                return parse_profile(req, &json);
+                return Metadata::Profile(json).parse(req, &cancel).await;
             }
             let jar_url = format!("{dir}/forge-{ver}-installer.jar");
             if let Some(jar) = self.fetch(&jar_url, MAX_INSTALLER_BYTES, &cancel).await? {
-                return parse_profile(req, &read_installer_profile(&jar)?);
+                return Metadata::Installer(jar).parse(req, &cancel).await;
             }
         }
         Err(DmcError::not_found("Forge installer was not found"))
+    }
+}
+
+enum Metadata {
+    Profile(Vec<u8>),
+    Installer(Vec<u8>),
+}
+
+impl Metadata {
+    async fn parse(
+        self,
+        req: &LoaderInstallRequest,
+        cancel: &CancellationToken,
+    ) -> DmcResult<LoaderProfilePatch> {
+        let req = req.clone();
+        let parse = async move {
+            tokio::task::spawn_blocking(move || {
+                let json = match self {
+                    Self::Profile(json) => json,
+                    Self::Installer(jar) => read_installer_profile(&jar)?,
+                };
+                parse_profile(&req, &json)
+            })
+            .await
+            .map_err(|err| DmcError::internal(format!("Forge profile parse task failed: {err}")))?
+        };
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(DmcError::cancelled("Forge metadata request cancelled")),
+            result = parse => result,
+        }
     }
 }
 

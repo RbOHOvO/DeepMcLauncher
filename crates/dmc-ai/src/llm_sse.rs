@@ -1,6 +1,13 @@
 //! 增量解析 OpenAI 兼容 SSE、思考标签和分段工具调用。
 
+mod nesting;
+#[cfg(test)]
+mod tests;
+mod usage;
+
+use nesting::JsonNesting;
 use std::collections::BTreeMap;
+use usage::ProviderUsage;
 
 use dmc_core::{DmcError, DmcResult};
 use serde::Deserialize;
@@ -54,12 +61,15 @@ pub struct SseParser {
     cancel: CancellationToken,
     line: Vec<u8>,
     event: Vec<u8>,
+    nesting: JsonNesting,
     pending_tag: String,
     tagged_reasoning: bool,
     calls: BTreeMap<usize, CallParts>,
     response: StreamResponse,
     done: bool,
     consumed: usize,
+    #[cfg(test)]
+    parse_attempts: usize,
 }
 
 impl SseParser {
@@ -69,12 +79,15 @@ impl SseParser {
             cancel,
             line: Vec::new(),
             event: Vec::new(),
+            nesting: JsonNesting::default(),
             pending_tag: String::new(),
             tagged_reasoning: false,
             calls: BTreeMap::new(),
             response: StreamResponse::default(),
             done: false,
             consumed: 0,
+            #[cfg(test)]
+            parse_attempts: 0,
         }
     }
 
@@ -89,10 +102,12 @@ impl SseParser {
         if self.consumed > MAX_RESPONSE_BYTES {
             return Err(DmcError::network("模型流式响应超过体积上限"));
         }
+        let mut remaining = bytes;
         for part in bytes.split_inclusive(|byte| *byte == b'\n') {
             if self.line.len() + part.len() > MAX_FRAME_BYTES {
                 return Err(DmcError::network("模型流式响应单行超过体积上限"));
             }
+            remaining = &remaining[part.len()..];
             self.line.extend_from_slice(part);
             if part.ends_with(b"\n") {
                 let mut line = std::mem::take(&mut self.line);
@@ -100,7 +115,8 @@ impl SseParser {
                 if line.ends_with(b"\r") {
                     line.pop();
                 }
-                self.accept_line(&line, &mut deltas)?;
+                let boundary = remaining.starts_with(b"\n") || remaining.starts_with(b"\r\n");
+                self.accept_line(&line, boundary, &mut deltas)?;
                 line.clear();
                 self.line = line;
             }
@@ -122,7 +138,7 @@ impl SseParser {
         let mut tail = Vec::new();
         if !self.line.is_empty() {
             let line = std::mem::take(&mut self.line);
-            self.accept_line(&line, &mut tail)?;
+            self.accept_line(&line, true, &mut tail)?;
         }
         self.dispatch(&mut tail)?;
         if !self.done && self.response.finish_reason.is_none() {
@@ -166,7 +182,12 @@ impl SseParser {
         Ok((self.response, tail))
     }
 
-    fn accept_line(&mut self, line: &[u8], out: &mut Vec<StreamDelta>) -> DmcResult<()> {
+    fn accept_line(
+        &mut self,
+        line: &[u8],
+        boundary: bool,
+        out: &mut Vec<StreamDelta>,
+    ) -> DmcResult<()> {
         if line.is_empty() {
             return self.dispatch(out);
         }
@@ -177,29 +198,48 @@ impl SseParser {
         if self.event.len() + data.len() + 1 > MAX_FRAME_BYTES {
             return Err(DmcError::network("模型流式事件超过体积上限"));
         }
-        if !self.event.is_empty() {
-            self.event.push(b'\n');
-        }
-        self.event.extend_from_slice(data);
-        // 兼容只用单换行分隔 JSON 的供应商，也兼容多行 data 组成的 JSON。
-        if self.event.trim_ascii() == b"[DONE]" {
+        if !self.nesting.started() && data.trim_ascii() == b"[DONE]" {
             self.event.clear();
             self.done = true;
-        } else if let Ok(frame) = serde_json::from_slice::<Frame>(&self.event) {
-            self.event.clear();
-            self.apply(frame, out)?;
+            return Ok(());
+        }
+        if !self.event.is_empty() {
+            self.event.push(b'\n');
+            self.nesting.scan(b"\n");
+        }
+        self.event.extend_from_slice(data);
+        // 已看到帧分隔空行时，单行 JSON 仍直接解析；否则仅扫描新字节。
+        if boundary {
+            return self.dispatch(out);
+        }
+        if self.nesting.scan(data) {
+            if let Ok(frame) = self.parse_frame() {
+                self.event.clear();
+                self.nesting = JsonNesting::default();
+                self.apply(frame, out)?;
+            }
         }
         Ok(())
     }
 
     fn dispatch(&mut self, out: &mut Vec<StreamDelta>) -> DmcResult<()> {
         if !self.event.trim_ascii().is_empty() {
-            let frame = serde_json::from_slice(&self.event)
+            let frame = self
+                .parse_frame()
                 .map_err(|_| DmcError::network("模型流式事件不是合法的响应 JSON"))?;
-            self.event.clear();
             self.apply(frame, out)?;
         }
+        self.event.clear();
+        self.nesting = JsonNesting::default();
         Ok(())
+    }
+
+    fn parse_frame(&mut self) -> serde_json::Result<Frame> {
+        #[cfg(test)]
+        {
+            self.parse_attempts += 1;
+        }
+        serde_json::from_slice(&self.event)
     }
 
     fn apply(&mut self, frame: Frame, out: &mut Vec<StreamDelta>) -> DmcResult<()> {
@@ -330,35 +370,4 @@ struct CallDelta {
 struct FunctionDelta {
     name: Option<String>,
     arguments: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct ProviderUsage {
-    #[serde(default)]
-    prompt_tokens: u64,
-    #[serde(default)]
-    completion_tokens: u64,
-    #[serde(default)]
-    total_tokens: u64,
-    prompt_cache_hit_tokens: Option<u64>,
-    prompt_tokens_details: Option<PromptTokenDetails>,
-}
-
-#[derive(Deserialize)]
-struct PromptTokenDetails {
-    cached_tokens: Option<u64>,
-}
-
-impl From<ProviderUsage> for UsageStats {
-    fn from(value: ProviderUsage) -> Self {
-        Self {
-            prompt_tokens: value.prompt_tokens,
-            completion_tokens: value.completion_tokens,
-            total_tokens: value.total_tokens,
-            prompt_cache_hit_tokens: value.prompt_cache_hit_tokens,
-            cached_tokens: value
-                .prompt_tokens_details
-                .and_then(|details| details.cached_tokens),
-        }
-    }
 }

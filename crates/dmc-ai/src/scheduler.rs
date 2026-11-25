@@ -180,18 +180,9 @@ impl ToolBatchScheduler {
                 feedback::push_stream_event(&self.core, turn.session, &event, stream_name);
             }
         }
-        let queued: Vec<_> = batch
-            .calls
-            .iter()
-            .map(|call| {
-                let command = params::command(call);
-                let target = params::validate(&self.tools, &call.name, &call.arguments)
-                    .and_then(|()| params::resolve(&self.core, &command, &call.arguments));
-                (call, command, target)
-            })
-            .collect();
-
-        let dependencies = barrier::dependencies(queued.iter().map(|(_, name, target)| {
+        let queued =
+            params::resolve_batch(Arc::clone(&self.core), &self.tools, batch.calls).await?;
+        let dependencies = barrier::dependencies(queued.iter().map(|(name, target)| {
             (
                 target.as_ref().map_or(&[] as &[_], |target| &target.keys),
                 params::access(name),
@@ -203,8 +194,13 @@ impl ToolBatchScheduler {
                 (tx, rx.shared())
             })
             .unzip();
-        let jobs = queued.into_iter().zip(dependencies).zip(senders).map(
-            |(((call, name, target), predecessors), finished)| {
+        let jobs = batch
+            .calls
+            .iter()
+            .zip(queued)
+            .zip(dependencies)
+            .zip(senders)
+            .map(|(((call, (name, target)), predecessors), finished)| {
                 let turn = &turn;
                 let receivers = &receivers;
                 async move {
@@ -218,8 +214,7 @@ impl ToolBatchScheduler {
                     let _ = finished.send(());
                     result
                 }
-            },
-        );
+            });
         let finished = join_all(jobs).await;
         let mut diary = turn.diary.lock().await;
         let stopped = (*turn.stop.lock().await)

@@ -7,10 +7,13 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::content::mods::{BatchUpdatePlan, MissingDepResolutionPlan};
-use crate::content::search::ContentSearchRequest;
+#[path = "handlers_search.rs"]
+mod market;
 use crate::mc::InstanceSubdirKind;
 use crate::security::{evaluate_risk, RiskTarget};
 use crate::{DmcError, DmcResult, RiskLevel};
+/// 中文词典与聚合市场查询命令。
+pub(super) use market::{search, search_zh, SearchZh};
 
 use super::schema::InstanceId;
 use super::{schema::result, Invocation};
@@ -22,19 +25,6 @@ pub(super) struct Inspect {
     instance_id: String,
     #[serde(default)]
     compact: bool,
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-/// 中文词典查询与条数上限。
-pub(super) struct SearchZh {
-    query: String,
-    #[serde(default = "search_limit")]
-    limit: usize,
-}
-
-fn search_limit() -> usize {
-    10
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -180,16 +170,6 @@ pub(super) async fn inspect(ctx: Invocation<'_>, p: Inspect) -> DmcResult<Value>
     } else {
         result(report)
     }
-}
-
-/// 查询内置中文索引。
-pub(super) async fn search_zh(ctx: Invocation<'_>, p: SearchZh) -> DmcResult<Value> {
-    result(ctx.core().search_zh_mods_local(&p.query, p.limit)?)
-}
-
-/// 聚合市场与本地索引。
-pub(super) async fn search(ctx: Invocation<'_>, p: ContentSearchRequest) -> DmcResult<Value> {
-    result(ctx.core().search_content(&p, ctx.cancel.clone()).await?)
 }
 
 /// 列出实例已安装的模组。

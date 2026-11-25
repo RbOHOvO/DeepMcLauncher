@@ -6,8 +6,8 @@ use std::sync::Arc;
 use tokio::sync::OwnedMutexGuard;
 use tokio_util::sync::CancellationToken;
 
+use crate::mc::launcher::GameLogRedactor;
 use crate::mc::{clones, launcher::new_run_id, LaunchCommandSpec, RunLifecycleHook};
-use crate::security::RedactionExit;
 use crate::{DmcError, DmcResult, LaunchHandle};
 
 use super::super::adapters::DbRunLifecycleHook;
@@ -120,7 +120,7 @@ impl AppCore {
                     clone_id.as_deref(),
                     &spec,
                     extra_secrets,
-                    Arc::new(move |line| redactor.redact_for_exit(RedactionExit::GameLog, line)),
+                    GameLogRedactor::Shared(redactor),
                     hook,
                     &cancel,
                     || {

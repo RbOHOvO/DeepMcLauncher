@@ -1,6 +1,7 @@
 //! 按 Modrinth 版本与文件指纹规划、校验和应用批量更新。
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -10,8 +11,9 @@ use super::super::search::{
     modrinth::{current_file, primary_file},
     old_remote, published, ModrinthFile, ModrinthVersion,
 };
-use super::{apply_staged, list_installed_mods, mod_rel, Change, Replacement};
+use super::{apply_staged, mod_rel, read_installed_mods, Change, Replacement};
 use super::{InstalledModEntry, ModApplyTarget, ModMutationResult};
+use crate::content::inspector::InspectInstanceRequest;
 use crate::error::{DmcError, DmcResult};
 
 /// 一个已按远端指纹识别的模组更新。
@@ -98,49 +100,66 @@ pub async fn apply_batch_mod_updates_zero_ai(
             .collect(),
         cancel,
         move |target, files| {
-            let installed = list_installed_mods(&target.root)?;
-            let mut changes = Vec::new();
-            for (item, (path, sha)) in plan.updatable.iter().zip(files) {
-                let old_rel = mod_rel(&item.installed.file_name)?;
-                let name = if item.installed.enabled {
-                    item.file.filename.clone()
-                } else {
-                    format!("{}.disabled", item.file.filename)
-                };
-                let rel = mod_rel(&name)?;
-                if !installed.contains(&item.installed)
-                    || !item
-                        .latest
-                        .supports(target.inspection.loader, &target.inspection.mc_version)
-                    || current_file(&item.current, &item.installed.sha512).is_none()
-                    || !is_uninstalled_update(&item.current, &item.latest, &item.installed.sha512)
-                    || primary_file(&item.latest) != Some(&item.file)
-                {
-                    return Err(DmcError::invalid_params(
-                        "Update provenance could not be verified",
-                    ));
-                }
-                let remote = Some(old_remote(item));
-                let mut old = Some(item.installed.sha256.clone());
-                if old_rel != rel {
-                    changes.push(Change {
-                        rel: old_rel,
-                        old: old.take(),
-                        new: None,
-                        remote: remote.clone(),
-                    });
-                }
-                changes.push(Change {
-                    rel,
-                    remote: old.is_some().then_some(remote).flatten(),
-                    old,
-                    new: Some(Replacement::File(path.clone(), sha.clone())),
-                });
-            }
-            Ok(changes)
+            selected_changes(&target.root, &target.inspection, &plan.updatable, files)
         },
     )
     .await
+}
+
+/// 在实例写锁内仅复核选中的原文件，并生成待提交的变更。
+pub(super) fn selected_changes(
+    root: &Path,
+    inspection: &InspectInstanceRequest,
+    items: &[ModUpdateItem],
+    files: &[(PathBuf, String)],
+) -> DmcResult<Vec<Change>> {
+    let selected = items
+        .iter()
+        .map(|item| item.installed.file_name.as_str())
+        .collect();
+    let installed: BTreeMap<_, _> = read_installed_mods(root, Some(&selected))?
+        .into_iter()
+        .map(|entry| (entry.file_name.clone(), entry))
+        .collect();
+    let mut changes = Vec::new();
+    for (item, (path, sha)) in items.iter().zip(files) {
+        let old_rel = mod_rel(&item.installed.file_name)?;
+        let name = if item.installed.enabled {
+            item.file.filename.clone()
+        } else {
+            format!("{}.disabled", item.file.filename)
+        };
+        let rel = mod_rel(&name)?;
+        if installed.get(&item.installed.file_name) != Some(&item.installed)
+            || !item
+                .latest
+                .supports(inspection.loader, &inspection.mc_version)
+            || current_file(&item.current, &item.installed.sha512).is_none()
+            || !is_uninstalled_update(&item.current, &item.latest, &item.installed.sha512)
+            || primary_file(&item.latest) != Some(&item.file)
+        {
+            return Err(DmcError::invalid_params(
+                "Update provenance could not be verified",
+            ));
+        }
+        let remote = Some(old_remote(item));
+        let mut old = Some(item.installed.sha256.clone());
+        if old_rel != rel {
+            changes.push(Change {
+                rel: old_rel,
+                old: old.take(),
+                new: None,
+                remote: remote.clone(),
+            });
+        }
+        changes.push(Change {
+            rel,
+            remote: old.is_some().then_some(remote).flatten(),
+            old,
+            new: Some(Replacement::File(path.clone(), sha.clone())),
+        });
+    }
+    Ok(changes)
 }
 
 fn is_uninstalled_update(

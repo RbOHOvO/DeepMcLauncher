@@ -21,6 +21,8 @@ mod recovery;
 use archive::{extract_backup, open_backup_zip, write_backup};
 /// 恢复中断的存档覆盖事务。
 pub(crate) use recovery::{recover_pending_save_restore, recover_save_restore_if_idle};
+/// 在实例元数据目录内登记存档恢复事务的文件名。
+pub(crate) const SAVE_RESTORE_JOURNAL: &str = "pending_save_restore.json";
 const RESTORE_PREFIX: &str = ".restore-";
 
 /// 存档列表中的单个真实目录及其基本状态。

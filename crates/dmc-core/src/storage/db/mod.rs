@@ -4,7 +4,7 @@
 //! 键值缓存与一次性确认令牌（`cache_kv` `DELETE ... RETURNING` 原子防重放），以及 M2 启用的回收区与中文词典表。
 
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
 
@@ -21,9 +21,9 @@ mod schema;
 pub use m2_tables::*;
 
 /// 嵌入式 SQLite 状态库句柄（内部以互斥锁串行化单连接访问，启动时自动执行迁移与崩溃进程对账）。
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct AppDb {
-    connection: Mutex<Connection>,
+    connection: Arc<Mutex<Connection>>,
 }
 
 impl AppDb {
@@ -32,7 +32,7 @@ impl AppDb {
         let mut connection = Connection::open(path)?;
         schema::initialize(&mut connection)?;
         let db = Self {
-            connection: Mutex::new(connection),
+            connection: Arc::new(Mutex::new(connection)),
         };
         db.reconcile_active_runs()?;
         db.cleanup_expired()?;

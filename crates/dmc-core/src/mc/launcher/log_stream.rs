@@ -8,13 +8,16 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use aho_corasick::{AhoCorasick, MatchKind};
 use tokio::fs::{File, OpenOptions};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader, BufWriter};
 use tokio::process::{Child, ChildStderr, ChildStdout};
 use tokio::sync::{mpsc, oneshot, Mutex};
 use tokio::time::Instant;
 
+/// 游戏日志自定义脱敏回调。
+pub use super::log_redaction::LogRedactorFn;
+
+use super::log_redaction::{build_unregistered_secret_matcher, scrub_line, GameLogRedactor};
 use super::{send_force_kill, send_graceful_terminate, ManagedProcessEntry, RunLifecycleHook};
 use crate::events::{
     EventBus, McLogBatch, McProcessStateEvent, TOPIC_MC_LOG_BATCH, TOPIC_MC_PROCESS_STATE,
@@ -30,23 +33,34 @@ const OVERSIZED_LINE_PLACEHOLDER: &str = "<REDACTED:oversized_line>";
 // 主进程退出后的管道排空上限：防止孙进程继承 stdout/stderr 写端导致管道永不 EOF 而卡死 `active_runs`。
 const POST_EXIT_PIPE_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 
-/// 每条游戏 stdout/stderr 日志落盘与推送前必经的全局脱敏回调（INV-04）。
-pub type LogRedactorFn = Arc<dyn Fn(&str) -> String + Send + Sync>;
-
+/// 日志任务独占的子进程、输出管道、脱敏状态与生命周期句柄。
 pub(super) struct LogSupervisorParams {
-    pub run_id: String,
-    pub instance_id: String,
-    pub pid: u32,
-    pub child: Child,
-    pub stdout: Option<ChildStdout>,
-    pub stderr: Option<ChildStderr>,
-    pub log_file: PathBuf,
-    pub secrets_to_scrub: Vec<String>,
-    pub redactor: LogRedactorFn,
-    pub events: EventBus,
-    pub active_map: Arc<Mutex<BTreeMap<String, ManagedProcessEntry>>>,
-    pub hook: Arc<dyn RunLifecycleHook>,
-    pub kill_rx: oneshot::Receiver<Duration>,
+    /// 运行记录标识。
+    pub(super) run_id: String,
+    /// 实例标识。
+    pub(super) instance_id: String,
+    /// 子进程 PID。
+    pub(super) pid: u32,
+    /// 被托管的子进程。
+    pub(super) child: Child,
+    /// 标准输出管道。
+    pub(super) stdout: Option<ChildStdout>,
+    /// 标准错误管道。
+    pub(super) stderr: Option<ChildStderr>,
+    /// 日志写入路径。
+    pub(super) log_file: PathBuf,
+    /// 额外需遮蔽的启动凭据。
+    pub(super) secrets_to_scrub: Vec<String>,
+    /// 全局或自定义日志脱敏器。
+    pub(super) redactor: GameLogRedactor,
+    /// 事件总线。
+    pub(super) events: EventBus,
+    /// 内存中的活跃进程表。
+    pub(super) active_map: Arc<Mutex<BTreeMap<String, ManagedProcessEntry>>>,
+    /// 持久化生命周期回调。
+    pub(super) hook: Arc<dyn RunLifecycleHook>,
+    /// 受控停机通知。
+    pub(super) kill_rx: oneshot::Receiver<Duration>,
 }
 
 /// 按原始字节逐行读取管道并做 `from_utf8_lossy` 容错解码（兼容 Windows GBK 模组日志不中断）。
@@ -132,27 +146,6 @@ async fn pipe_reader_lossy<R: AsyncRead + Unpin>(reader: R, tx: mpsc::Sender<Str
     }
 }
 
-fn build_unregistered_secret_matcher(
-    secrets_to_scrub: Vec<String>,
-    redactor: &LogRedactorFn,
-) -> Option<(AhoCorasick, Vec<&'static str>)> {
-    let mut filtered: Vec<String> = secrets_to_scrub
-        .into_iter()
-        .filter(|s| !s.is_empty() && redactor(s).contains(s.as_str()))
-        .collect();
-    if filtered.is_empty() {
-        return None;
-    }
-    filtered.sort_by_key(|s| std::cmp::Reverse(s.len()));
-    filtered.dedup();
-    let replacements = vec!["<REDACTED:mc_token>"; filtered.len()];
-    let ac = AhoCorasick::builder()
-        .match_kind(MatchKind::LeftmostLongest)
-        .build(&filtered)
-        .ok()?;
-    Some((ac, replacements))
-}
-
 /// 启动后台看门狗：并发读取并脱敏 stdout/stderr、50ms 批刷盘推送事件、非阻塞处理停机宽限期并有序落盘退出态。
 pub(super) fn spawn_log_and_exit_supervisor(params: LogSupervisorParams) {
     let LogSupervisorParams {
@@ -218,7 +211,7 @@ pub(super) fn spawn_log_and_exit_supervisor(params: LogSupervisorParams) {
                             let scrubbed = if raw_line == OVERSIZED_LINE_PLACEHOLDER {
                                 raw_line
                             } else {
-                                scrub_line(&raw_line, extra_matcher.as_ref(), &redactor)
+                                scrub_line(raw_line, extra_matcher.as_ref(), &redactor)
                             };
                             if let Some(ref mut writer) = file {
                                 let _ = writer.write_all(scrubbed.as_bytes()).await;
@@ -300,18 +293,6 @@ async fn sleep_until_opt(deadline: Option<Instant>) {
     match deadline {
         Some(d) => tokio::time::sleep_until(d).await,
         None => std::future::pending().await,
-    }
-}
-
-fn scrub_line(
-    raw: &str,
-    extra_matcher: Option<&(AhoCorasick, Vec<&'static str>)>,
-    redactor: &LogRedactorFn,
-) -> String {
-    let line = redactor(raw);
-    match extra_matcher {
-        Some((ac, replacements)) if ac.is_match(&line) => ac.replace_all(&line, replacements),
-        _ => line,
     }
 }
 

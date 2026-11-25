@@ -46,6 +46,8 @@ pub struct DesktopBridge {
     pub(crate) feedback_hub: Arc<DesktopFeedbackHub>,
     /// 尚未完成结账的会话取消令牌。
     pub(crate) active_turns: Arc<StdMutex<BTreeMap<String, CancellationToken>>>,
+    /// 跨列表刷新共享的日记摘要。
+    pub(crate) summaries: Arc<crate::diary_resume::summary::SummaryCache>,
     in_flight_requests: Arc<StdMutex<BTreeMap<String, CancellationToken>>>,
 }
 
@@ -88,6 +90,7 @@ impl DesktopBridge {
             approval_hub,
             feedback_hub,
             active_turns: Arc::new(StdMutex::new(BTreeMap::new())),
+            summaries: Arc::default(),
             in_flight_requests: Arc::new(StdMutex::new(BTreeMap::new())),
         }
     }

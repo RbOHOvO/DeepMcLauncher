@@ -18,10 +18,12 @@ use ulid::Ulid;
 use crate::commands::schema::result;
 use crate::commands::schema_gui::{GetProjectParams, InstallModParams, ListProjectVersionsParams};
 use crate::commands::{check_cancel, Invocation};
-use crate::content::mods::{install_verified_mod_file_bound, mod_rel, ModMutationResult};
+use crate::content::mods::{
+    hash_mod_stream, install_verified_mod_file_bound, mod_rel, ModMutationResult,
+};
 use crate::content::search::{format_bilingual_title, mcmod_url, public_mod_url};
 use crate::mc::clones;
-use crate::storage::{clone_io, sha1_file_sync, sha256_file_sync, validate_id};
+use crate::storage::{clone_io, validate_id};
 use crate::types::{AssetKind, DownloadItem, GameSpec, InstanceConfig};
 
 use crate::{DmcError, DmcResult};
@@ -37,17 +39,19 @@ pub(in crate::commands) async fn get_project(
     if slug_or_id.is_empty() {
         return Err(DmcError::invalid_params("id_or_slug 不能为空。"));
     }
-    let _ = ctx.core().ensure_zh_mod_index_seeded();
     let project = ctx
         .core()
         .modrinth_client()
         .get_project(slug_or_id, ctx.cancel.clone())
         .await?;
-    let zh_row = ctx
-        .core()
-        .db()
-        .ok()
-        .and_then(|db| db.lookup_zh_mod_by_slug(&project.slug).ok().flatten());
+    let core = ctx.core().clone();
+    let slug = project.slug.clone();
+    let zh_row = tokio::task::spawn_blocking(move || {
+        let _ = core.ensure_zh_mod_index_seeded();
+        core.db().ok()?.lookup_zh_mod_by_slug(&slug).ok().flatten()
+    })
+    .await
+    .unwrap_or_default();
     let zh_name = zh_row.as_ref().map(|r| r.zh_name.clone());
     let display_title = format_bilingual_title(zh_name.as_deref(), &project.title);
     let mcmod = zh_row.as_ref().and_then(|r| r.mcmod_id.map(mcmod_url));
@@ -265,20 +269,27 @@ fn verify_downloaded_hashes(
     exp_sha1: Option<&str>,
     exp_sha512: Option<&str>,
 ) -> DmcResult<String> {
-    let actual_sha256 = sha256_file_sync(path)?;
+    let mut sha1 = exp_sha1.map(|_| sha1::Sha1::new());
+    let mut sha512 = exp_sha512.map(|_| Sha512::new());
+    let (actual_sha256, _) = hash_mod_stream(File::open(path)?, |chunk| {
+        if let Some(hasher) = &mut sha1 {
+            hasher.update(chunk);
+        }
+        if let Some(hasher) = &mut sha512 {
+            hasher.update(chunk);
+        }
+    })?;
     if let Some(exp) = exp_sha256 {
         if !actual_sha256.eq_ignore_ascii_case(exp) {
             return Err(DmcError::hash_mismatch("下载 Mod 的 SHA-256 校验不匹配。"));
         }
     }
-    if let Some(exp) = exp_sha1 {
-        if !sha1_file_sync(path)?.eq_ignore_ascii_case(exp) {
+    if let Some((hasher, exp)) = sha1.zip(exp_sha1) {
+        if !hex::encode(hasher.finalize()).eq_ignore_ascii_case(exp) {
             return Err(DmcError::hash_mismatch("下载 Mod 的 SHA-1 校验不匹配。"));
         }
     }
-    if let Some(exp) = exp_sha512 {
-        let mut hasher = Sha512::new();
-        std::io::copy(&mut File::open(path)?, &mut hasher)?;
+    if let Some((hasher, exp)) = sha512.zip(exp_sha512) {
         if !hex::encode(hasher.finalize()).eq_ignore_ascii_case(exp) {
             return Err(DmcError::hash_mismatch("下载 Mod 的 SHA-512 校验不匹配。"));
         }

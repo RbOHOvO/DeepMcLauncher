@@ -56,14 +56,15 @@ impl AppCore {
         req: &ContentSearchRequest,
         cancel: CancellationToken,
     ) -> DmcResult<ContentSearchOutcome> {
-        self.ensure_zh_mod_index_seeded()?;
+        let db = Arc::clone(self.db()?);
+        m2_blocking(move || seed_builtin_zh_index(&db)).await?;
         search_content_with_zh_index(self.db()?, &self.modrinth_client(), req, cancel).await
     }
 
     /// 读取正式实例配置，在阻塞池中执行三层套娃体检。
     pub async fn inspect_instance_mods(&self, instance_id: &str) -> DmcResult<InspectionReport> {
-        let (request, _) = self.inspection_request(instance_id)?;
-        m2_blocking(move || inspect_instance(&request)).await
+        self.with_inspection(instance_id, |_, request, _| inspect_instance(&request))
+            .await
     }
 
     /// 安全读取指定运行的日志尾段，按行再次脱敏后返回。
@@ -126,8 +127,13 @@ impl AppCore {
         instance_id: &str,
         cancel: CancellationToken,
     ) -> DmcResult<MissingDepResolutionPlan> {
-        let (request, _) = self.inspection_request(instance_id)?;
-        self.plan_missing(&request, cancel).await
+        let (request, report) = self
+            .with_inspection(instance_id, |_, request, _| {
+                let report = inspect_instance(&request)?;
+                Ok((request, report))
+            })
+            .await?;
+        self.plan_missing(&request, &report, cancel).await
     }
 
     /// 重新核实远端唯一性，并原子安装玩家选中的前置。
@@ -137,10 +143,12 @@ impl AppCore {
         plan: MissingDepResolutionPlan,
         cancel: CancellationToken,
     ) -> DmcResult<ModMutationResult> {
-        let target = self.mod_apply_target(instance_id)?;
+        let target = self.mod_apply_target(instance_id).await?;
         if !plan.ready_to_install.is_empty() {
+            let request = target.inspection.clone();
+            let report = m2_blocking(move || inspect_instance(&request)).await?;
             let fresh = self
-                .plan_missing(&target.inspection, cancel.clone())
+                .plan_missing(&target.inspection, &report, cancel.clone())
                 .await?;
             if !plan
                 .ready_to_install
@@ -178,7 +186,7 @@ impl AppCore {
         plan: BatchUpdatePlan,
         cancel: CancellationToken,
     ) -> DmcResult<ModMutationResult> {
-        let target = self.mod_apply_target(instance_id)?;
+        let target = self.mod_apply_target(instance_id).await?;
         if !plan.updatable.is_empty() {
             let selected = plan
                 .updatable
@@ -218,6 +226,20 @@ impl AppCore {
         Ok(resolved)
     }
 
+    async fn with_inspection<T: Send + 'static>(
+        &self,
+        id: &str,
+        run: impl FnOnce(&AppCore, InspectInstanceRequest, String) -> DmcResult<T> + Send + 'static,
+    ) -> DmcResult<T> {
+        let core = self.clone();
+        let id = id.to_owned();
+        m2_blocking(move || {
+            let (request, fingerprint) = core.inspection_request(&id)?;
+            run(&core, request, fingerprint)
+        })
+        .await
+    }
+
     fn inspection_request(&self, id: &str) -> DmcResult<(InspectInstanceRequest, String)> {
         let (config, fingerprint) = self.load_instance_with_fingerprint(id)?;
         let root = self.m2_root(id)?;
@@ -225,7 +247,8 @@ impl AppCore {
         validate_id(&config.game.mc_version)?;
         let path = pool.version_json_path(&config.game.mc_version)?;
         let java_major = match File::open(path) {
-            Ok(file) => serde_json::from_reader::<_, VersionJson>(file)?.required_java_major(),
+            Ok(file) => serde_json::from_reader::<_, VersionJson>(io::BufReader::new(file))?
+                .required_java_major(),
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 infer_default_java_major(&config.game.mc_version)
             }
@@ -247,12 +270,11 @@ impl AppCore {
     async fn plan_missing(
         &self,
         request: &InspectInstanceRequest,
+        report: &InspectionReport,
         cancel: CancellationToken,
     ) -> DmcResult<MissingDepResolutionPlan> {
-        let owned = request.clone();
-        let report = m2_blocking(move || inspect_instance(&owned)).await?;
         plan_missing_deps_zero_ai(
-            &report,
+            report,
             request.loader,
             &request.mc_version,
             &self.modrinth_client(),
@@ -261,19 +283,22 @@ impl AppCore {
         .await
     }
 
-    fn mod_apply_target(&self, id: &str) -> DmcResult<ModApplyTarget> {
-        let (inspection, toml_sha256) = self.inspection_request(id)?;
-        Ok(ModApplyTarget {
-            root: self.m2_root(id)?,
-            instance_id: id.into(),
-            toml_sha256,
-            inspection,
-            locks: self.instance_locks,
-            db: Arc::clone(self.db()?),
-            trash: self.trash_store()?,
-            snapshots: self.snapshot_manager(),
-            downloader: self.downloader.clone(),
+    async fn mod_apply_target(&self, id: &str) -> DmcResult<ModApplyTarget> {
+        let instance_id = id.to_owned();
+        self.with_inspection(id, move |core, inspection, toml_sha256| {
+            Ok(ModApplyTarget {
+                root: core.m2_root(&instance_id)?,
+                instance_id,
+                toml_sha256,
+                inspection,
+                locks: core.instance_locks,
+                db: Arc::clone(core.db()?),
+                trash: core.trash_store()?,
+                snapshots: core.snapshot_manager(),
+                downloader: core.downloader.clone(),
+            })
         })
+        .await
     }
 }
 

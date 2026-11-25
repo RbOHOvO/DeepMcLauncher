@@ -741,3 +741,85 @@ async fn log_read_decodes_utf16le_and_removes_secrets() {
         serde_json::json!(["<REDACTED:binary_or_unrecognized_encoding_omitted>"])
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn non_vanilla_profile_resolution_skips_managed_java_probe() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_tmp, dispatcher) = fixture(DispatchChannel::DesktopUi);
+    create(&dispatcher).await;
+    let data = &dispatcher.core().paths().unwrap().data_root;
+    let pool = crate::mc::SharedPool::from_data_root(data);
+    let fake_java = pool.runtimes_dir().join("test/bin/java");
+    fs::create_dir_all(fake_java.parent().unwrap()).unwrap();
+    fs::write(&fake_java, "#!/bin/sh\necho probe >> \"$0.count\"\n").unwrap();
+    fs::set_permissions(&fake_java, fs::Permissions::from_mode(0o700)).unwrap();
+    let candidates = crate::java::discover_java_candidates(Some(data));
+    assert!(candidates.contains(&(fake_java.canonicalize().unwrap(), true)));
+
+    let path = pool.version_json_path("1.21.1").unwrap();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, br#"{"id":"1.21.1","mainClass":"Main"}"#).unwrap();
+    for mirror in ["mojang", "bmclapi"] {
+        dispatcher
+            .core()
+            .mirrors()
+            .set_mirror_enabled(mirror, false);
+    }
+    for loader in [
+        crate::LoaderKind::Fabric,
+        crate::LoaderKind::Forge,
+        crate::LoaderKind::NeoForge,
+        crate::LoaderKind::Quilt,
+    ] {
+        let mut instance = dispatcher.core().load_instance("sample").unwrap();
+        instance.game.loader = loader;
+        instance.game.loader_version = "1.0.0".into();
+        dispatcher
+            .core()
+            .save_instance(&mut instance)
+            .await
+            .unwrap();
+        let error = call(
+            &dispatcher,
+            "mc.export_script",
+            json!({"instance_id":"sample"}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::PausedNoMirror);
+        assert!(!fake_java.with_extension("count").exists(), "{loader:?}");
+    }
+}
+
+#[tokio::test]
+async fn assets_disabled_rejects_fresh_unsafe_index_before_publication() {
+    use sha1::{Digest, Sha1};
+
+    let (_tmp, dispatcher) = fixture(DispatchChannel::DesktopUi);
+    create(&dispatcher).await;
+    let pool = crate::mc::SharedPool::from_data_root(&dispatcher.core().paths().unwrap().data_root);
+    let index = pool.asset_index_path("test").unwrap();
+    let version = pool.version_json_path("1.21.1").unwrap();
+    let bytes = br#"{"objects":{"bad":{"hash":"../outside","size":1}}}"#;
+    std::fs::create_dir_all(index.parent().unwrap()).unwrap();
+    std::fs::write(index.with_extension("json.incoming"), bytes).unwrap();
+    std::fs::create_dir_all(version.parent().unwrap()).unwrap();
+    let manifest = json!({
+        "id":"1.21.1", "mainClass":"Main",
+        "assetIndex":{"id":"test","sha1":hex::encode(Sha1::digest(bytes)),"size":bytes.len(),"url":"https://example.invalid/index.json"}
+    });
+    std::fs::write(version, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let err = call(
+        &dispatcher,
+        "mc.install_instance",
+        json!({"instance_id":"sample","download_assets":false}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidParams);
+    assert!(!index.exists());
+    assert!(!index.with_extension("json.incoming").exists());
+}

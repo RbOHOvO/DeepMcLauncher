@@ -1,5 +1,11 @@
 //! 构造脱敏的 Chat Completions 请求，并驱动可取消的 SSE 与脱敏事件推送。
 
+mod prepared;
+
+use prepared::PreparedStep;
+/// 请求组装接口与已脱敏的结构化正文。
+pub use prepared::{build_chat_request, ChatRequest};
+
 use std::io::{self, Cursor, Read, Write};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
@@ -12,13 +18,12 @@ use dmc_core::{
 use futures_util::StreamExt;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::diary::{redact_value, DiaryEvent};
+use crate::diary::DiaryEvent;
 use crate::llm_sse::{SseParser, StreamDelta, StreamResponse};
-use crate::prompt::{resolve_reasoning_policy, Prompt};
+use crate::prompt::Prompt;
 use crate::{AiStreamDelta, AiStreamDeltaEvent};
 
 /// 供应商返回的单步用量与观测指标。
@@ -48,14 +53,6 @@ pub struct ChatTurn<'a> {
     pub goal_progress: Option<&'a str>,
 }
 
-/// 序列化前完成脱敏的模型请求及本地元数据。
-pub struct ChatRequest {
-    /// Chat Completions 请求载荷。
-    pub body: Value,
-    /// 请求使用了安全摘要重启上下文。
-    pub reasoning_context_reset: bool,
-}
-
 /// 一次模型流完成后的结果及思考链脱敏元数据。
 #[derive(Debug)]
 pub struct ChatCompletion {
@@ -65,50 +62,6 @@ pub struct ChatCompletion {
     pub reasoning_redacted: bool,
     /// 本次请求因历史思考脱敏而重启上下文。
     pub reasoning_context_reset: bool,
-}
-
-/// 组装并清洗完整请求，保持原始 JSON 字符串边界内的秘密可匹配。
-pub fn build_chat_request(
-    profile: &AiProfileMeta,
-    prompt: &Prompt,
-    turn: &ChatTurn<'_>,
-    redactor: &Redactor,
-) -> DmcResult<ChatRequest> {
-    let tools: Value = serde_json::from_slice(prompt.tools_json())?;
-    let has_tools = tools.as_array().is_some_and(|tools| !tools.is_empty());
-    let policy = resolve_reasoning_policy(profile, has_tools);
-    let replay = prompt.messages(turn.diary_events, policy, turn.goal_progress, redactor)?;
-    let mut body = json!({
-        "model": profile.model_id, "messages": replay.messages, "stream": true,
-        "stream_options": {"include_usage": true}
-    });
-    if has_tools {
-        body["tools"] = tools;
-    }
-    let signature_fields = |body: &Value| -> Vec<Value> {
-        body["messages"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|message| message["reasoning_content"].clone())
-            .collect()
-    };
-    let reasoning = signature_fields(&body);
-    let original_tools = body["tools"].clone();
-    let static_message = body["messages"][0].clone();
-    redact_value(redactor, RedactionExit::LlmRequest, &mut body)?;
-    if signature_fields(&body) != reasoning
-        || body["tools"] != original_tools
-        || body["messages"][0] != static_message
-    {
-        return Err(DmcError::invalid_params(
-            "脱敏状态已变化，请重新组装模型请求",
-        ));
-    }
-    Ok(ChatRequest {
-        body,
-        reasoning_context_reset: replay.reasoning_context_reset,
-    })
 }
 
 /// 支持自定义 Chat Completions 端点的流式客户端。
@@ -161,13 +114,13 @@ impl LlmClient {
         turn: &ChatTurn<'_>,
         cancel: &CancellationToken,
     ) -> DmcResult<ChatCompletion> {
-        self.stream_step(profile, api_key, prompt, turn, cancel, false)
+        self.stream_prepared_step(profile, api_key, prompt, turn, cancel, false, None)
             .await
     }
 
     /// 执行模型步骤，支持只生成总结的请求。
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn stream_step(
+    pub(crate) async fn stream_prepared_step(
         &self,
         profile: &AiProfileMeta,
         api_key: Option<&RedactedSecret>,
@@ -175,24 +128,19 @@ impl LlmClient {
         turn: &ChatTurn<'_>,
         cancel: &CancellationToken,
         summary_only: bool,
+        prepared: Option<PreparedStep>,
     ) -> DmcResult<ChatCompletion> {
-        let api_key = api_key
+        let bearer = api_key
             .map(RedactedSecret::expose_secret)
             .filter(|key| !key.is_empty());
-        if let Some(key) = api_key {
-            self.redactor.register("api_key", key);
-        }
-        let mut request = build_chat_request(profile, prompt, turn, &self.redactor)?;
-        if summary_only {
-            request.body["tool_choice"] = json!("none");
-        }
-        let mut builder = self
-            .client
-            .post(completion_url(&profile.base_url)?)
-            .json(&request.body);
-        if let Some(key) = api_key {
+        let mut builder = self.client.post(completion_url(&profile.base_url)?);
+        if let Some(key) = bearer {
             builder = builder.bearer_auth(key);
         }
+        let request = self.ready_step(profile, api_key, prompt, turn, summary_only, prepared)?;
+        let builder = builder
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(request.encoded);
         let response = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(DmcError::cancelled("已取消模型生成")),

@@ -1,10 +1,8 @@
 //! 桌面端会话生命周期、流式消息与取消守卫、连续修订撤回及副本 Diff 勾选评估实现。
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::UNIX_EPOCH;
 
 use dmc_core::security::resolve_in_sandbox;
 use dmc_core::storage::validate_id;
@@ -16,7 +14,6 @@ use ulid::Ulid;
 use crate::desktop_bridge::DesktopBridge;
 use crate::desktop_schema::*;
 use crate::diary::{DiaryEvent, SessionScope};
-use crate::diary_resume::read_session;
 use crate::runtime::RunTurnRequest;
 use crate::undo::evaluate_can_undo;
 
@@ -58,69 +55,12 @@ pub(super) async fn session_list(
     bridge: &DesktopBridge,
     p: AiSessionListParams,
 ) -> DmcResult<Value> {
-    let dir = scope_sessions_dir(bridge, &p.scope)?;
-    let scope = p.scope;
-    let items = tokio::task::spawn_blocking(move || -> DmcResult<Vec<AiSessionSummary>> {
-        if !dir.exists() {
-            return Ok(Vec::new());
-        }
-        let mut out = Vec::new();
-        for entry in fs::read_dir(&dir)? {
-            let entry = entry?;
-            let meta = entry.metadata()?;
-            if entry.file_type()?.is_symlink() || !meta.is_file() {
-                continue;
-            }
-            let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) != Some("jsonl") {
-                continue;
-            }
-            let Ok(events) = read_session(&path) else {
-                continue;
-            };
-            let Some(DiaryEvent::SessionMeta {
-                session_id,
-                scope: actual_scope,
-                forked_from,
-                created_at,
-            }) = events.first()
-            else {
-                continue;
-            };
-            if actual_scope != &scope {
-                continue;
-            }
-            let last_user_preview = events.iter().rev().find_map(|ev| match ev {
-                DiaryEvent::UserInput { text, .. } => {
-                    Some(text.chars().take(120).collect::<String>())
-                }
-                _ => None,
-            });
-            let modified_at = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .and_then(|d| i64::try_from(d.as_millis()).ok())
-                .unwrap_or(*created_at);
-            out.push(AiSessionSummary {
-                session_id: session_id.clone(),
-                scope: actual_scope.clone(),
-                created_at: *created_at,
-                modified_at,
-                event_count: events.len(),
-                forked_from: forked_from.clone(),
-                last_user_preview,
-            });
-        }
-        out.sort_by(|a, b| {
-            b.modified_at
-                .cmp(&a.modified_at)
-                .then_with(|| b.session_id.cmp(&a.session_id))
-        });
-        Ok(out)
+    let bridge = bridge.clone();
+    let items = crate::blocking::run(move || {
+        let dir = scope_sessions_dir(&bridge, &p.scope)?;
+        bridge.summaries.list(&dir, &p.scope)
     })
-    .await
-    .map_err(|_| DmcError::internal("扫描会话列表失败"))??;
+    .await?;
     Ok(json!({ "sessions": items }))
 }
 
@@ -143,7 +83,8 @@ pub(super) async fn session_open(
     };
     let mut resumed = bridge
         .workbench
-        .open_with_host(&p.scope, &id, p.host_summary.as_ref())?;
+        .open_with_host_async(&p.scope, &id, p.host_summary.as_ref())
+        .await?;
     let latest = resumed
         .events
         .iter()
@@ -161,11 +102,14 @@ pub(super) async fn session_open(
                 Ok(true) => can_undo = true,
                 Ok(false) => {
                     anchor.interrupted_by_external_write = true;
-                    resumed
-                        .diary
-                        .append(&DiaryEvent::TurnSnapshotRef(anchor.clone()))?;
-                    resumed.diary.sync_data()?;
-                    resumed.events = read_session(resumed.diary.path())?;
+                    let event = DiaryEvent::TurnSnapshotRef(anchor.clone());
+                    resumed = crate::blocking::run(move || {
+                        let (_, record) = resumed.diary.append_record(&event)?;
+                        resumed.diary.sync_data()?;
+                        resumed.events.push(serde_json::from_value(record)?);
+                        Ok(resumed)
+                    })
+                    .await?;
                 }
                 Err(_) => {}
             }
@@ -203,8 +147,8 @@ pub(super) async fn session_fork(
         .workbench
         .fork_session(&p.scope, &p.source_session_id, p.from_seq, &new_id)
         .await?;
-    let events = forked.events.clone();
-    drop(forked);
+    let events = forked.events;
+    drop(forked.diary);
     Ok(json!({
         "session_id": new_id,
         "scope": p.scope,
@@ -297,7 +241,9 @@ pub(super) async fn undo_turn(bridge: &DesktopBridge, p: AiUndoTurnParams) -> Dm
     validate_id(&p.instance_id)?;
     let workbench = Arc::clone(&bridge.workbench);
     tokio::spawn(async move {
-        let mut session = workbench.open_session(&p.scope, &p.session_id)?;
+        let opener = Arc::clone(&workbench);
+        let (scope, id) = (p.scope, p.session_id.clone());
+        let mut session = crate::blocking::run(move || opener.open_session(&scope, &id)).await?;
         let (seq, mut anchor) = session
             .events
             .iter()
@@ -320,13 +266,17 @@ pub(super) async fn undo_turn(bridge: &DesktopBridge, p: AiUndoTurnParams) -> Dm
         let was_interrupted = anchor.interrupted_by_external_write;
         let outcome = workbench.undo_turn(&mut anchor).await;
         if anchor.interrupted_by_external_write && !was_interrupted {
-            session
-                .diary
-                .append(&DiaryEvent::TurnSnapshotRef(anchor.clone()))?;
-            session.diary.sync_data()?;
+            let event = DiaryEvent::TurnSnapshotRef(anchor.clone());
+            session = crate::blocking::run(move || {
+                session.diary.append(&event)?;
+                session.diary.sync_data()?;
+                Ok(session)
+            })
+            .await?;
         }
         let outcome = outcome?;
         workbench.publish_undo_anchor(&p.session_id, &anchor, false);
+        drop(session);
         Ok(json!({
             "outcome": outcome,
             "turn_snapshot_ref": anchor,

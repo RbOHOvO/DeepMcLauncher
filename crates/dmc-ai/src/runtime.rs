@@ -20,8 +20,8 @@ use crate::cards::{
 };
 use crate::compaction::{LoopGuard, LoopStopReason};
 use crate::diary::{now, DiaryEvent, FeedbackDecision, SessionScope};
-use crate::diary_resume::{read_session, ResumedSession};
-use crate::llm::{build_chat_request, ChatTurn, LlmClient, UsageStats};
+use crate::diary_resume::ResumedSession;
+use crate::llm::{ChatTurn, LlmClient, UsageStats};
 use crate::prompt::HostSummary;
 use crate::scheduler::{feedback, ToolBatch, ToolBatchScheduler};
 use crate::tools::FrozenTools;
@@ -157,7 +157,7 @@ impl AiWorkbench {
             &cancel,
         )
         .await;
-        session.events = read_session(session.diary.path())?;
+        session.refresh_events()?;
         reply
     }
 
@@ -184,8 +184,9 @@ impl AiWorkbench {
         let (profile, key) =
             crate::profile_credentials::active_profile(&self.core, req.profile_id.as_deref())
                 .await?;
-        let mut session =
-            self.open_with_host(&req.scope, &req.session_id, req.host_summary.as_ref())?;
+        let mut session = self
+            .open_with_host_async(&req.scope, &req.session_id, req.host_summary.as_ref())
+            .await?;
         let mut repair = workflow::repair_context(&self.core, &req, &session.events)?;
         let prompt = self.freeze_prompt(
             &req.scope,
@@ -219,28 +220,30 @@ impl AiWorkbench {
                 )?;
                 break RunTurnStatus::Cancelled;
             }
-            let mut events = read_session(session.diary.path())?;
-            let progress = memory::goal_progress(&events);
+            session.refresh_events()?;
+            let progress = memory::goal_progress(&session.events);
             let turn = ChatTurn {
                 session_id: &req.session_id,
                 turn_id: &turn_id,
-                diary_events: &events,
+                diary_events: &session.events,
                 goal_progress: progress.as_deref(),
             };
-            let body = build_chat_request(&profile, &prompt, &turn, self.core.redactor())?.body;
-            let tokens = input_tokens(&body);
-            if let Some(checkpoint) = memory::maybe_compact(
+            let prepared = client.prepare_step(&profile, key.as_ref(), &prompt, &turn, false)?;
+            let prepared = if let Some(checkpoint) = memory::maybe_compact(
                 &self.core,
-                &events,
+                &session.events,
                 &req.scope,
-                tokens,
+                prepared.input_tokens(),
                 profile.context_window as usize,
             )? {
                 session.diary.append(&checkpoint)?;
-                events = read_session(session.diary.path())?;
-            }
+                session.refresh_events()?;
+                None
+            } else {
+                Some(prepared)
+            };
             let turn = ChatTurn {
-                diary_events: &events,
+                diary_events: &session.events,
                 goal_progress: if summary_only {
                     Some("玩家已结束工具执行。总结目前结论、已提交项和待验证项。")
                 } else {
@@ -251,13 +254,14 @@ impl AiWorkbench {
             };
             let started = Instant::now();
             let completion = match client
-                .stream_step(
+                .stream_prepared_step(
                     &profile,
                     key.as_ref(),
                     &prompt,
                     &turn,
                     &cancel,
                     summary_only,
+                    prepared,
                 )
                 .await
             {
@@ -365,11 +369,4 @@ impl AiWorkbench {
             turn_snapshot_refs: tracker.anchors().cloned().collect(),
         })
     }
-}
-
-fn input_tokens(body: &serde_json::Value) -> usize {
-    let encoded = body.to_string();
-    let ascii = encoded.bytes().filter(u8::is_ascii).count();
-    let others = encoded.chars().filter(|ch| !ch.is_ascii()).count();
-    ascii.div_ceil(4) + others
 }

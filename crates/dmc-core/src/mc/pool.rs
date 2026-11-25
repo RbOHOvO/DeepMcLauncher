@@ -6,10 +6,11 @@
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[path = "pool_paths.rs"]
 mod paths;
+#[path = "pool_scan.rs"]
+mod scan;
 
 use paths::normalize_asset_hash;
 
@@ -69,7 +70,7 @@ impl SharedPool {
         .map_err(|err| DmcError::internal(format!("pool integrity check panicked: {err}")))?
     }
 
-    /// 启动前公共池完整性自检，返回需补下的条目（默认仅核对存在性与大小实现秒开；`verify_hashes = true` 且数量 `>= 16` 时启多线程并发算 SHA-1）。
+    /// 启动前公共池完整性自检，返回需补下的条目；至少 64 项的快速扫描或至少 16 项的 SHA-1 扫描使用有界并行。
     pub fn collect_missing_files(
         &self,
         version: &VersionJson,
@@ -81,72 +82,12 @@ impl SharedPool {
         let candidates =
             self.enumerate_expected_files(version, extra_libraries, asset_index, rule_ctx)?;
         let Ok(root) = BoundDir::open(&self.pool_root) else {
+            if let Some(index) = asset_index {
+                self.validate_asset_index(index)?;
+            }
             return Ok(candidates);
         };
-        let verify = |item: &DownloadItem| {
-            let expected_sha1 = match &item.hash {
-                Some(HashSpec::Sha1(hash)) => Some(hash.as_str()),
-                _ => None,
-            };
-            let Ok(relative) = item.dest_path.strip_prefix(&self.pool_root) else {
-                return false;
-            };
-            verify_pool_file(
-                &root,
-                relative,
-                item.expected_size,
-                expected_sha1,
-                verify_hashes,
-            )
-        };
-
-        if verify_hashes && candidates.len() >= 16 {
-            let worker_count = std::thread::available_parallelism()
-                .map(|n| n.get().clamp(2, 8))
-                .unwrap_or(4)
-                .min(candidates.len());
-            let mut flags = vec![false; candidates.len()];
-            let cursor = AtomicUsize::new(0);
-
-            // 通过原子索引游标动态分片，避免多线程间克隆数千条 `DownloadItem`。
-            let results: Vec<bool> = std::thread::scope(|s| {
-                let items_ref = &candidates;
-                let cursor_ref = &cursor;
-                let mut handles = Vec::with_capacity(worker_count);
-                for _ in 0..worker_count {
-                    handles.push(s.spawn(move || {
-                        let mut local = Vec::new();
-                        loop {
-                            let idx = cursor_ref.fetch_add(1, Ordering::Relaxed);
-                            if idx >= items_ref.len() {
-                                break;
-                            }
-                            local.push((idx, verify(&items_ref[idx])));
-                        }
-                        local
-                    }));
-                }
-                for h in handles {
-                    if let Ok(pairs) = h.join() {
-                        for (idx, ok) in pairs {
-                            flags[idx] = ok;
-                        }
-                    }
-                }
-                flags
-            });
-
-            return Ok(candidates
-                .into_iter()
-                .zip(results)
-                .filter_map(|(item, ok)| (!ok).then_some(item))
-                .collect());
-        }
-
-        Ok(candidates
-            .into_iter()
-            .filter(|item| !verify(item))
-            .collect())
+        scan::collect(self, &root, candidates, verify_hashes)
     }
 
     fn enumerate_expected_files(
@@ -286,7 +227,8 @@ impl SharedPool {
                 push_unique(DownloadItem {
                     url: format!("{MOJANG_RESOURCES_BASE_URL}/{prefix}/{hash}"),
                     asset_kind: AssetKind::Asset,
-                    dest_path: self.asset_object_path(&hash)?,
+                    // 哈希仅含 40 个十六进制字符；扫描线程逐段绑定并校验实际路径。
+                    dest_path: self.assets_dir().join("objects").join(prefix).join(&hash),
                     hash: Some(HashSpec::Sha1(hash)),
                     expected_size: Some(obj.size),
                     allow_mirrors: true,

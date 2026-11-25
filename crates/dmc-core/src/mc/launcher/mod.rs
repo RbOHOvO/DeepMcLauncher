@@ -5,6 +5,7 @@
 
 /// JVM 参数与启动命令构造。
 pub mod command;
+mod log_redaction;
 /// 游戏日志脱敏与退出监护。
 pub mod log_stream;
 /// 共享的进程启动身份核验。
@@ -42,6 +43,8 @@ pub use log_stream::LogRedactorFn;
 /// 脚本生成、持久化与平台枚举。
 pub use script::{export_launch_script, write_launch_script_file, ScriptPlatform};
 
+/// 正常运行与自定义调用方使用的日志脱敏器。
+pub(crate) use log_redaction::GameLogRedactor;
 use log_stream::{spawn_log_and_exit_supervisor, LogSupervisorParams};
 use process_signals::{send_force_kill, send_graceful_terminate};
 
@@ -139,7 +142,7 @@ impl ProcessLauncher {
             clone_id,
             spec,
             secrets_to_scrub,
-            redactor,
+            GameLogRedactor::Callback(redactor),
             hook,
             &tokio_util::sync::CancellationToken::new(),
             || {},
@@ -156,7 +159,7 @@ impl ProcessLauncher {
         clone_id: Option<&str>,
         spec: &LaunchCommandSpec,
         secrets_to_scrub: Vec<String>,
-        redactor: LogRedactorFn,
+        redactor: GameLogRedactor,
         hook: Arc<dyn RunLifecycleHook>,
         cancel: &tokio_util::sync::CancellationToken,
         on_spawned: impl FnOnce(),

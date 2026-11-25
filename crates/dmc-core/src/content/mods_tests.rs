@@ -688,3 +688,10 @@ async fn mod_mutation_reports_lock_verified_before_fingerprints() {
         .unwrap();
     assert!(no_change.before_fingerprints.is_empty());
 }
+
+#[path = "mods_selective_tests.rs"]
+mod selective;
+
+pub(super) fn record_installed_hash() {
+    selective::HASHED.set(selective::HASHED.get() + 1);
+}

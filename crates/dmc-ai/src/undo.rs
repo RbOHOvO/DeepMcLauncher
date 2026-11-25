@@ -137,11 +137,12 @@ pub async fn execute_turn_undo(
     core: &AppCore,
     turn_ref: &mut TurnSnapshotRefRecord,
 ) -> DmcResult<TurnUndoOutcome> {
-    if !evaluate_can_undo(core, turn_ref).await? {
+    if !check_eligibility(core, turn_ref, false).await? {
         return Ok(interrupted(turn_ref));
     }
     let expected = turn_ref.clone();
     let reader = core.clone();
+    // 核心在可能的远端暂存前和最终提交前分别调用守卫；实例锁无法阻止外部编辑器改盘。
     let outcome = core
         .rollback_instance_snapshot_guarded(
             &turn_ref.instance_id,
@@ -156,13 +157,21 @@ pub async fn execute_turn_undo(
     })
 }
 
-/// 为会话视图和撤回入口使用同一份运行态、修订号及文件校验。
+/// 只读检查会话锚点，包括正式实例与基线快照的文件指纹。
 pub(crate) async fn evaluate_can_undo(core: &AppCore, anchor: &TurnSnapshotRef) -> DmcResult<bool> {
+    check_eligibility(core, anchor, true).await
+}
+
+async fn check_eligibility(
+    core: &AppCore,
+    anchor: &TurnSnapshotRef,
+    verify_files: bool,
+) -> DmcResult<bool> {
     if anchor.interrupted_by_external_write {
         return Ok(false);
     }
     let (core, anchor) = (core.clone(), anchor.clone());
-    tokio::task::spawn_blocking(move || {
+    crate::blocking::run(move || {
         let root = core.instance_dir(&anchor.instance_id)?;
         if !core
             .db()?
@@ -174,21 +183,26 @@ pub(crate) async fn evaluate_can_undo(core: &AppCore, anchor: &TurnSnapshotRef) 
                 "实例正在运行或有未完成的写入，暂不能撤回。",
             ));
         }
-        matches_current_state(&core, &root, &anchor)
+        if verify_files {
+            matches_current_state(&core, &root, &anchor)
+        } else {
+            revision_matches(&core, &anchor)
+        }
     })
     .await
-    .map_err(|_| DmcError::internal("撤回状态核验任务异常结束"))?
 }
 
-fn matches_current_state(core: &AppCore, root: &Path, anchor: &TurnSnapshotRef) -> DmcResult<bool> {
+fn revision_matches(core: &AppCore, anchor: &TurnSnapshotRef) -> DmcResult<bool> {
     let current = match core.load_instance(&anchor.instance_id) {
         // 已校验实例 ID；无效参数来自读取到的实例配置，缺失或 I/O 错误继续向上传递。
         Err(error) if error.code == ErrorCode::InvalidParams => return Ok(false),
         result => result?,
     };
-    if !can_undo_turn(anchor, current.mutation_rev, false, false)
-        || !fingerprints_match(root, anchor)?
-    {
+    Ok(can_undo_turn(anchor, current.mutation_rev, false, false))
+}
+
+fn matches_current_state(core: &AppCore, root: &Path, anchor: &TurnSnapshotRef) -> DmcResult<bool> {
+    if !revision_matches(core, anchor)? || !fingerprints_match(root, anchor)? {
         return Ok(false);
     }
     match core.snapshot_manager().untouched_snapshot_matches(

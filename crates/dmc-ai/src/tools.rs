@@ -1,7 +1,7 @@
 //! 会话级冻结工具表、双向名称映射与递归 JSON 键序规范。
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use serde_json::{json, Value};
 
@@ -17,43 +17,53 @@ pub struct FrozenTools {
 }
 
 impl FrozenTools {
-    /// 读取冻结工具对应的参数定义。
-    pub(crate) fn parameters(&self, tool: &str) -> Option<Value> {
+    /// 借用冻结工具的规范参数定义；所有会话共享同一份定义。
+    pub(crate) fn parameters(&self, tool: &str) -> Option<&'static Value> {
         let command = self.tool_to_cmd.get(tool)?;
-        definitions()
-            .into_iter()
-            .find_map(|(name, (_, schema))| (name == command).then_some(schema))
+        catalog().parameters.get(command.as_str())
     }
 
     /// 构造固定的核心工具表。执行门禁的状态变化不改变定义。
     pub fn build_default() -> Self {
-        let definitions: BTreeMap<_, _> = definitions().into_iter().collect();
-        let cmd_to_tool: BTreeMap<_, _> = definitions
-            .keys()
-            .map(|name| ((*name).to_owned(), encode_tool_name(name)))
-            .collect();
-        let tool_to_cmd: BTreeMap<_, _> = cmd_to_tool
-            .iter()
-            .map(|(command, tool)| (tool.clone(), command.clone()))
-            .collect();
-        let tools: Vec<_> = tool_to_cmd
-            .iter()
-            .map(|(tool, command)| {
-                let (description, parameters) = &definitions[command.as_str()];
-                canonical_json(json!({
-                    "type": "function",
-                    "function": { "name": tool, "description": description, "parameters": parameters }
-                }))
-            })
-            .collect();
-        Self {
-            tools_json: serde_json::to_vec(&tools)
-                .expect("静态工具定义可序列化")
-                .into(),
-            tool_to_cmd,
-            cmd_to_tool,
-        }
+        catalog().tools.clone()
     }
+}
+
+struct Catalog {
+    parameters: BTreeMap<&'static str, Value>,
+    tools: FrozenTools,
+}
+
+fn catalog() -> &'static Catalog {
+    static CATALOG: OnceLock<Catalog> = OnceLock::new();
+    CATALOG.get_or_init(|| {
+        let mut parameters = BTreeMap::new();
+        let mut cmd_to_tool = BTreeMap::new();
+        let mut tool_to_cmd = BTreeMap::new();
+        let mut tools = BTreeMap::new();
+        for (command, (description, schema)) in definitions() {
+            let name = encode_tool_name(command);
+            let schema = canonical_json(schema);
+            let tool = canonical_json(json!({
+                "type": "function",
+                "function": { "name": name, "description": description, "parameters": schema }
+            }));
+            parameters.insert(command, schema);
+            cmd_to_tool.insert(command.to_owned(), name.clone());
+            tool_to_cmd.insert(name.clone(), command.to_owned());
+            tools.insert(name, tool);
+        }
+        Catalog {
+            parameters,
+            tools: FrozenTools {
+                tools_json: serde_json::to_vec(&tools.into_values().collect::<Vec<_>>())
+                    .expect("静态工具定义可序列化")
+                    .into(),
+                tool_to_cmd,
+                cmd_to_tool,
+            },
+        }
+    })
 }
 
 /// 将核心点分名称编码为 OpenAI 允许的名称。

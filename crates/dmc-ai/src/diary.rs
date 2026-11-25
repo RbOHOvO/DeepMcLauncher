@@ -6,7 +6,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
-use dmc_core::security::{resolve_in_sandbox, RedactionExit, Redactor};
+use dmc_core::security::{resolve_in_sandbox, Redactor};
 use dmc_core::storage::{validate_id, FsPaths};
 use dmc_core::{DmcError, DmcResult, SandboxAccessMode};
 use schemars::JsonSchema;
@@ -234,6 +234,8 @@ pub struct SessionDiary {
     path: PathBuf,
     redactor: Redactor,
     next_seq: u64,
+    expected_len: u64,
+    consumed: u64,
     write_failed: bool,
 }
 
@@ -266,18 +268,24 @@ impl SessionDiary {
 
     /// 脱敏并追加一个事件，立即刷新后返回逻辑序号。
     pub fn append(&mut self, event: &DiaryEvent) -> DmcResult<u64> {
+        self.append_record(event).map(|(seq, _)| seq)
+    }
+
+    /// 返回实际落盘的脱敏记录，供分叉和恢复复用。
+    pub(crate) fn append_record(&mut self, event: &DiaryEvent) -> DmcResult<(u64, Value)> {
         if self.write_failed {
             return Err(DmcError::internal("会话日记写入中断，请重新打开后恢复"));
         }
         if matches!(event, DiaryEvent::SessionMeta { .. }) != (self.next_seq == 0) {
             return Err(DmcError::invalid_params("会话封面只能出现在第一行"));
         }
-        let mut line = serde_json::to_vec(&redact_event(&self.redactor, event)?)?;
+        let record = redact_event(&self.redactor, event)?;
+        let mut line = serde_json::to_vec(&record)?;
         line.push(b'\n');
         self.write_line(&line)?;
         let seq = self.next_seq;
         self.next_seq += 1;
-        Ok(seq)
+        Ok((seq, record))
     }
 
     /// 排他创建指定路径的会话日记。
@@ -302,10 +310,14 @@ impl SessionDiary {
         }
         let file = options.open(path)?;
         let path = path.canonicalize()?;
-        if !WRITERS.lock().expect("会话登记锁").insert(path.clone()) {
+        let mut writers = WRITERS.lock().expect("会话登记锁");
+        let expected_len = file.metadata()?.len();
+        if !writers.insert(path.clone()) {
             return Err(DmcError::instance_busy("会话日记已有写者"));
         }
         Ok(Self {
+            expected_len,
+            consumed: 0,
             file,
             path,
             redactor: redactor.clone(),
@@ -334,9 +346,35 @@ impl SessionDiary {
         Ok(())
     }
 
+    /// 接纳核验完整前缀后的外部追加，恢复逻辑序号并封存半行。
+    pub(crate) fn accept_verified_append(
+        &mut self,
+        len: u64,
+        seq: usize,
+        torn: bool,
+    ) -> DmcResult<()> {
+        self.expected_len = len;
+        self.resume_at(seq as u64, torn)?;
+        self.consumed = self.expected_len;
+        Ok(())
+    }
+
+    /// 返回活跃历史已读偏移和单写者预计长度。
+    pub(crate) fn offsets(&self) -> (u64, u64) {
+        (self.consumed, self.expected_len)
+    }
+
+    /// 记录已验证的完整行边界。
+    pub(crate) fn consume_through(&mut self, offset: u64) {
+        self.consumed = offset;
+    }
+
     fn write_line(&mut self, bytes: &[u8]) -> io::Result<()> {
         let result = self.file.write_all(bytes).and_then(|()| self.file.flush());
         self.write_failed = result.is_err();
+        if result.is_ok() {
+            self.expected_len += bytes.len() as u64;
+        }
         result
     }
 }
@@ -355,39 +393,6 @@ pub(crate) fn now() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-/// 在保留日记协议结构的前提下脱敏事件。
-pub(crate) fn redact_event(redactor: &Redactor, event: &DiaryEvent) -> DmcResult<Value> {
-    let mut tree = serde_json::to_value(event)?;
-    // 字段名和枚举标签属于固定协议，递归只清洗载荷及载荷的自定义键。
-    if let Some(fields) = tree.as_object_mut() {
-        for (key, value) in fields.iter_mut() {
-            if matches!(key.as_str(), "type" | "decision" | "status") {
-                continue;
-            }
-            if key == "scope" {
-                if let Some(id) = value.get_mut("instance_id") {
-                    redact_value(redactor, RedactionExit::SessionJsonl, id)?;
-                }
-            } else {
-                if key == "content" && matches!(event, DiaryEvent::ToolResult { .. }) {
-                    redact_value(redactor, RedactionExit::ToolResult, value)?;
-                }
-                redact_value(redactor, RedactionExit::SessionJsonl, value)?;
-            }
-        }
-    }
-    if let DiaryEvent::AssistantReasoning {
-        reasoning_content,
-        redacted,
-        ..
-    } = event
-    {
-        let masked = tree["reasoning_content"].as_str().unwrap_or_default();
-        tree["redacted"] = Value::Bool(*redacted || masked != reasoning_content);
-    }
-    Ok(tree)
-}
-
 mod redaction;
 /// 按指定出口脱敏结构化 JSON。
-pub(crate) use redaction::redact_value;
+pub(crate) use redaction::{redact_event, redact_value};

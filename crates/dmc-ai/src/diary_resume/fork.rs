@@ -57,7 +57,8 @@ pub fn fork_session(
                 "目标会话的分叉来源或历史前缀不完整或不匹配。",
             ));
         }
-        copy_artifacts(paths, session_id, new_session_id, &existing[1..=end])?;
+        let ids = existing[1..=end].iter().filter_map(artifact_id).collect();
+        copy_artifacts(paths, session_id, new_session_id, ids)?;
         diary.resume_at(existing.len() as u64, torn_tail)?;
         return Ok(diary);
     }
@@ -65,18 +66,23 @@ pub fn fork_session(
     let temp = dest.with_file_name(format!(".fork-{}.tmp", Ulid::new()));
     let mut staged = SessionDiary::create_at(&temp, redactor)?;
     let result = (|| {
-        staged.append(&DiaryEvent::SessionMeta {
+        let (_, cover) = staged.append_record(&DiaryEvent::SessionMeta {
             session_id: new_session_id.to_owned(),
             scope: scope.clone(),
             forked_from: Some(origin),
             created_at: now(),
         })?;
+        serde_json::from_value::<DiaryEvent>(cover)?;
+        let mut ids = BTreeSet::new();
         for event in prefix {
-            staged.append(event)?;
+            let (_, record) = staged.append_record(event)?;
+            let redacted = serde_json::from_value(record)?;
+            if let Some(id) = artifact_id(&redacted) {
+                ids.insert(id);
+            }
         }
         staged.file().sync_all()?;
-        let staged_events = read_session(staged.path())?;
-        copy_artifacts(paths, session_id, new_session_id, &staged_events[1..])?;
+        copy_artifacts(paths, session_id, new_session_id, ids)?;
         Ok::<_, DmcError>(())
     })();
     drop(staged);
@@ -107,28 +113,30 @@ fn prefix_matches(
     Ok(true)
 }
 
+fn artifact_id(event: &DiaryEvent) -> Option<String> {
+    match event {
+        DiaryEvent::ToolResult {
+            artifact_id,
+            content,
+            ..
+        } => artifact_id
+            .as_deref()
+            .or_else(|| {
+                content
+                    .get("artifact_id")
+                    .and_then(serde_json::Value::as_str)
+            })
+            .map(str::to_owned),
+        _ => None,
+    }
+}
+
 fn copy_artifacts(
     paths: &FsPaths,
     source: &str,
     dest: &str,
-    events: &[DiaryEvent],
+    ids: BTreeSet<String>,
 ) -> DmcResult<()> {
-    let ids: BTreeSet<_> = events
-        .iter()
-        .filter_map(|event| match event {
-            DiaryEvent::ToolResult {
-                artifact_id,
-                content,
-                ..
-            } => artifact_id.as_deref().or_else(|| {
-                content
-                    .get("artifact_id")
-                    .and_then(serde_json::Value::as_str)
-            }),
-            _ => None,
-        })
-        .map(str::to_owned)
-        .collect();
     if !ids.is_empty() {
         let store = ArtifactStore::new(&paths.data_root);
         let ids: Vec<_> = ids.into_iter().collect();

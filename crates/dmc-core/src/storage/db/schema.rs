@@ -79,6 +79,7 @@ ALTER TABLE active_runs ADD COLUMN exit_code INTEGER;
 ALTER TABLE active_runs ADD COLUMN stopped_by_user INTEGER NOT NULL DEFAULT 0 CHECK (stopped_by_user IN (0, 1));
 ";
 
+/// 初始化数据库连接并升级到受支持的持久化结构。
 pub(super) fn initialize(connection: &mut Connection) -> DmcResult<()> {
     connection.busy_timeout(Duration::from_secs(5))?;
     let mode: String = connection.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
@@ -104,6 +105,10 @@ pub(super) fn initialize(connection: &mut Connection) -> DmcResult<()> {
             )))
         }
     }
+    migration.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_active_runs_open
+         ON active_runs(started_at, run_id) WHERE state != 'EXITED'",
+    )?;
     migration.commit()?;
     Ok(())
 }

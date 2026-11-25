@@ -245,3 +245,99 @@ fn fork_copies_inclusive_prefix_and_leaves_source_untouched() {
     assert!(session_path(&paths, &scope, "../escape").is_err());
     assert_eq!(fs::read(original.path()).unwrap(), untouched);
 }
+
+#[test]
+fn active_turn_reads_only_new_bytes_and_matches_full_history() {
+    let (_dir, paths) = paths();
+    let redactor = Redactor::with_home("");
+    let mut diary = SessionDiary::create(&paths, "tail", SessionScope::Global, &redactor).unwrap();
+    let path = diary.path().to_owned();
+    diary.append(&user("past", &"p".repeat(32 * 1024))).unwrap();
+    drop(diary);
+    let mut resumed = resume_session(&path, &redactor).unwrap();
+    let mut offset = fs::metadata(&path).unwrap().len();
+    for event in [
+        user("turn", "go"),
+        call("turn", "c", 0),
+        super::result("turn", "c", 0),
+        DiaryEvent::Compaction {
+            summary_card: card(),
+            compacted_through_seq: 1,
+            created_at: 2,
+        },
+    ] {
+        let seq = resumed.diary.append(&event).unwrap();
+        assert_eq!(seq, resumed.events.len() as u64);
+        let end = fs::metadata(&path).unwrap().len();
+        assert_eq!(resumed.refresh_events().unwrap(), end - offset);
+        assert_eq!(resumed.events, read_session(&path).unwrap());
+        assert_eq!(resumed.refresh_events().unwrap(), 0);
+        offset = end;
+    }
+    assert_eq!(resumed.compaction_index, Some(5));
+
+    let extra = serde_json::to_vec(&reply("turn", "verified")).unwrap();
+    let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+    file.write_all(&extra).unwrap();
+    file.write_all(b"\n").unwrap();
+    assert_eq!(
+        resumed.refresh_events().unwrap(),
+        fs::metadata(&path).unwrap().len()
+    );
+    assert_eq!(resumed.events, read_session(&path).unwrap());
+    let seq = resumed
+        .diary
+        .append(&user("next", "after fallback"))
+        .unwrap();
+    assert_eq!(seq, resumed.events.len() as u64);
+    resumed.refresh_events().unwrap();
+
+    let bytes = fs::read(&path).unwrap();
+    let replacement = path.with_extension("tmp");
+    fs::write(&replacement, bytes).unwrap();
+    fs::rename(replacement, &path).unwrap();
+    assert_eq!(
+        resumed.refresh_events().unwrap_err().code,
+        dmc_core::ErrorCode::Conflict
+    );
+}
+
+#[test]
+fn active_turn_rejects_truncation_and_validates_mismatched_history() {
+    let (_dir, paths) = paths();
+    let redactor = Redactor::with_home("");
+    let mut diary = SessionDiary::create(&paths, "short", SessionScope::Global, &redactor).unwrap();
+    let path = diary.path().to_owned();
+    let cover_len = fs::metadata(&path).unwrap().len();
+    diary.append(&user("turn", "original")).unwrap();
+    drop(diary);
+    let mut resumed = resume_session(&path, &redactor).unwrap();
+    let mut file = OpenOptions::new().append(true).open(path).unwrap();
+    file.set_len(cover_len).unwrap();
+    assert_eq!(
+        resumed.refresh_events().unwrap_err().code,
+        dmc_core::ErrorCode::Conflict
+    );
+    file.write_all(b"bad\n").unwrap();
+    assert_eq!(
+        resumed.refresh_events().unwrap_err().code,
+        dmc_core::ErrorCode::InvalidParams
+    );
+}
+
+#[test]
+fn fork_rejects_invalid_redacted_cover_before_publication() {
+    let (_dir, paths) = paths();
+    let redactor = Redactor::with_home("");
+    let scope = SessionScope::Global;
+    let diary = SessionDiary::create(&paths, "parent", scope.clone(), &redactor).unwrap();
+    redactor.register_batch(&[("secret", "from_seq")]);
+    assert!(fork_session(diary.path(), 0, "child", &paths, &redactor).is_err());
+    assert!(!session_path(&paths, &scope, "child").unwrap().exists());
+    assert_eq!(
+        fs::read_dir(diary.path().parent().unwrap())
+            .unwrap()
+            .count(),
+        1
+    );
+}

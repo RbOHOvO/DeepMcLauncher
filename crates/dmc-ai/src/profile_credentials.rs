@@ -1,5 +1,7 @@
 //! 校验模型服务地址，并将加密凭据绑定到规范化的服务源。
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use dmc_core::security::{CredentialVault, VaultOp};
 use dmc_core::{AiProfileMeta, AppCore, DmcError, DmcResult, RedactedSecret};
 use url::Url;
@@ -63,6 +65,57 @@ pub(crate) async fn save_key(
     Ok(())
 }
 
+/// 批量核对展示用的来源绑定，只返回按档案原序排列的密钥可用状态。
+pub(crate) fn key_presence(
+    profiles: &[AiProfileMeta],
+    lookup: impl FnOnce(BTreeSet<&str>) -> DmcResult<BTreeMap<String, RedactedSecret>>,
+) -> Vec<bool> {
+    let bindings: Vec<_> = profiles
+        .iter()
+        .map(|p| {
+            if p.cred_key.trim().is_empty() {
+                return None;
+            }
+            Some((
+                p.cred_key.as_str(),
+                origin_key(&p.cred_key),
+                canonical_origin(&p.base_url).ok()?,
+            ))
+        })
+        .collect();
+    let keys: BTreeSet<_> = bindings
+        .iter()
+        .flatten()
+        .flat_map(|(key, binding, _)| [*key, binding.as_str()])
+        .collect();
+    if keys.is_empty() {
+        return vec![false; profiles.len()];
+    }
+    let entries = lookup(keys).unwrap_or_default();
+    bindings
+        .into_iter()
+        .map(|binding| {
+            binding.is_some_and(|(key, binding, origin)| {
+                has_bound_key(&entries, key, &binding, &origin)
+            })
+        })
+        .collect()
+}
+
+fn has_bound_key(
+    entries: &BTreeMap<String, RedactedSecret>,
+    key: &str,
+    binding: &str,
+    origin: &str,
+) -> bool {
+    entries
+        .get(binding)
+        .is_some_and(|saved| saved.expose_secret() == origin)
+        && entries
+            .get(key)
+            .is_some_and(|saved| !saved.expose_secret().is_empty())
+}
+
 /// 读取与请求源匹配的凭据，拒绝服务源无法证明的旧密钥。
 pub(crate) fn load_key(
     core: &AppCore,
@@ -75,16 +128,8 @@ pub(crate) fn load_key(
     let origin = canonical_origin(requested_base)?;
     let binding = origin_key(&saved.cred_key);
     let mut entries = core.vault()?.get_many([&saved.cred_key, &binding])?;
-    let stored_origin_matches = entries
-        .get(&binding)
-        .is_some_and(|value| value.expose_secret() == origin);
-    if stored_origin_matches {
-        if let Some(key) = entries
-            .remove(&saved.cred_key)
-            .filter(|key| !key.expose_secret().is_empty())
-        {
-            return Ok(Some(key));
-        }
+    if has_bound_key(&entries, &saved.cred_key, &binding, &origin) {
+        return Ok(entries.remove(&saved.cred_key));
     }
     Err(DmcError::invalid_params(
         "模型凭据缺失或服务源无法确认，请为当前服务重新填写 API Key。",

@@ -17,22 +17,20 @@ pub(super) use mirror_select::ensure_mc_mirror;
 /// 读取或下载已校验的游戏版本详情清单。
 pub(super) use pool_metadata::{load_or_download_version_json, read_cached_version};
 
-use std::path::PathBuf;
-
 use serde_json::{json, Value};
 use ulid::Ulid;
 
 use crate::java::HostPlatform;
 use crate::mc::{
     FabricLoader, ForgeLoader, NeoForgeLoader, QuiltLoader, RuleContext, SharedPool, VanillaLoader,
-    VersionJson, VersionManifestV2, FABRIC_META_BASE_URL, FORGE_MAVEN_BASE_URL,
-    MOJANG_VERSION_MANIFEST_V2_URL, NEOFORGE_MAVEN_BASE_URL, QUILT_META_BASE_URL,
+    VersionManifestV2, FABRIC_META_BASE_URL, FORGE_MAVEN_BASE_URL, MOJANG_VERSION_MANIFEST_V2_URL,
+    NEOFORGE_MAVEN_BASE_URL, QUILT_META_BASE_URL,
 };
 use crate::net::DEFAULT_BMCLAPI_BASE_URL;
 use crate::storage::locks::validate_version_segment;
 use crate::types::{
-    AssetKind, InstanceConfig, JavaMode, LoaderInstallRequest, LoaderKind, LoaderLibrary,
-    LoaderProfilePatch, LoaderVersion,
+    AssetKind, InstanceConfig, LoaderInstallRequest, LoaderKind, LoaderLibrary, LoaderProfilePatch,
+    LoaderVersion,
 };
 use crate::{DmcResult, ModLoader};
 
@@ -104,8 +102,7 @@ pub(super) async fn mc_install_instance(
     ensure_mc_mirror(ctx.core().mirrors())?;
     let version = load_or_download_version_json(&ctx, &pool, &game.mc_version).await?;
     let asset_index = load_asset_index(&ctx, &pool, &version).await?;
-    let (extra_libs, companion_mods, _) =
-        resolve_loader_patch(&ctx, &instance, &pool, &version).await?;
+    let (extra_libs, companion_mods, _) = resolve_loader_patch(&ctx, &instance, &pool).await?;
 
     let mut missing = pool
         .collect_missing_files_async(
@@ -164,7 +161,6 @@ pub(in crate::commands) async fn resolve_loader_patch(
     ctx: &Invocation<'_>,
     instance: &InstanceConfig,
     pool: &SharedPool,
-    version: &VersionJson,
 ) -> DmcResult<(Vec<LoaderLibrary>, Vec<String>, Option<LoaderProfilePatch>)> {
     let game = &instance.game;
     if game.loader == LoaderKind::Vanilla {
@@ -176,7 +172,8 @@ pub(in crate::commands) async fn resolve_loader_patch(
         mc_version: game.mc_version.clone(),
         loader_version: game.loader_version.clone(),
         pool_dir: pool.pool_root().to_owned(),
-        java_path: resolve_loader_java(ctx, instance, version).await,
+        // 四种内置加载器仅解析元数据，实际 JVM 由启动或脚本导出阶段匹配。
+        java_path: None,
     };
     let cancel = &ctx.cancel;
     let req = &req;
@@ -238,27 +235,4 @@ fn build_loader(kind: LoaderKind, http: reqwest::Client, use_bmclapi: bool) -> B
         )),
         LoaderKind::Quilt => Box::new(QuiltLoader::with_base_url(http, QUILT_META_BASE_URL)),
     }
-}
-
-/// 推导加载器安装器可以使用的本地 Java 路径。
-pub(in crate::commands) async fn resolve_loader_java(
-    ctx: &Invocation<'_>,
-    instance: &InstanceConfig,
-    version: &VersionJson,
-) -> Option<PathBuf> {
-    if instance.runtime.java_mode == JavaMode::Custom
-        && !instance.runtime.java_path.trim().is_empty()
-    {
-        return Some(PathBuf::from(&instance.runtime.java_path));
-    }
-    let plan = tokio::select! {
-        biased;
-        () = ctx.cancel.cancelled() => return None,
-        res = ctx.core().match_java_for_mc(
-            &instance.game.mc_version,
-            version.required_java_major(),
-            version.java_component(),
-        ) => res.ok()?,
-    };
-    plan.existing_match.map(|j| j.path)
 }

@@ -298,3 +298,39 @@ fn detached_stop_signals_exact_native_process_identity() {
     assert_eq!(run.state, RunState::Exited);
     assert!(run.stopped_by_user);
 }
+
+#[test]
+fn open_run_query_uses_partial_index_after_existing_db_upgrade() -> DmcResult<()> {
+    let temp = tempdir()?;
+    let path = temp.path().join("v2.db");
+    let db = AppDb::open(&path)?;
+    db.insert_run_starting("old", "formal", None)?;
+    db.mark_run_exited("old")?;
+    db.insert_run_starting("live", "formal", None)?;
+    // 模拟升级前已经是 v2 且有数据的数据库。
+    db.conn()?
+        .execute_batch("DROP INDEX idx_active_runs_open")?;
+    drop(db);
+    for _ in 0..2 {
+        let db = AppDb::open(&path)?;
+        let conn = db.conn()?;
+        let mut explain = conn.prepare(
+            "EXPLAIN QUERY PLAN SELECT * FROM active_runs WHERE state != 'EXITED'
+             ORDER BY started_at, run_id",
+        )?;
+        let details = explain
+            .query_map([], |row| row.get::<_, String>(3))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert!(
+            details
+                .iter()
+                .any(|step| step.contains("idx_active_runs_open")),
+            "{details:?}"
+        );
+        assert!(!details.iter().any(|step| step.contains("TEMP B-TREE")));
+        drop(explain);
+        drop(conn);
+        assert_eq!(db.list_non_exited_runs()?[0].run_id, "live");
+    }
+    Ok(())
+}

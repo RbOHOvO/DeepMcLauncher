@@ -801,7 +801,7 @@ async fn cancellation_after_starting_record_prevents_process_spawn() {
             None,
             &spec,
             Vec::new(),
-            Arc::new(str::to_owned),
+            GameLogRedactor::Callback(Arc::new(str::to_owned)),
             hook.clone(),
             &cancel,
             || panic!("cancelled launch spawned a process"),
