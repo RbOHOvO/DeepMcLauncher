@@ -12,7 +12,10 @@ use sysinfo::{Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System}
 use crate::error::{DmcError, DmcResult};
 use crate::types::{ActiveRunRecord, RunState};
 
+mod m2_tables;
 mod schema;
+
+pub use m2_tables::*;
 
 /// 嵌入式 SQLite 状态库句柄（内部以互斥锁串行化单连接访问，启动时自动执行迁移与崩溃进程对账）。
 #[derive(Debug)]

@@ -1,11 +1,15 @@
-//! Minecraft 模组加载器元数据拉取与安装补丁生成（一加载器一文件，M2 直接平铺新增 `forge.rs` / `quilt.rs`）。
+//! Minecraft 模组加载器元数据拉取与安装补丁生成（一加载器一文件）。
 //!
 //! 为各加载器提供统一的取消感知 HTTP 文本拉取、脱敏错误封装及通用启动配置 JSON 反序列化模型。
 
 pub mod fabric;
+pub mod forge;
 pub mod neoforge;
+pub mod quilt;
 pub mod vanilla;
 
+#[cfg(test)]
+mod m2_tests;
 #[cfg(test)]
 mod tests;
 
@@ -16,10 +20,15 @@ use crate::error::{DmcError, DmcResult};
 use crate::net::{redact_url_userinfo, sanitize_reqwest_error, NetClient, DEFAULT_REQUEST_TIMEOUT};
 
 pub use fabric::{FabricLoader, FABRIC_MAVEN_BASE_URL, FABRIC_META_BASE_URL};
+pub use forge::{
+    forge_matches_mc_version, parse_forge_promotions_versions, ForgeLoader, FORGE_MAVEN_BASE_URL,
+    FORGE_PROMOTIONS_URL,
+};
 pub use neoforge::{
     neoforge_matches_mc_version, parse_maven_metadata_versions, NeoForgeLoader,
     NEOFORGE_MAVEN_BASE_URL,
 };
+pub use quilt::{QuiltLoader, QUILT_MAVEN_BASE_URL, QUILT_META_BASE_URL};
 pub use vanilla::VanillaLoader;
 
 /// 返回由 [`NetClient::default`] 构造的标准 `reqwest::Client`（自带合规 `User-Agent`、连接超时与可选 DoH）。

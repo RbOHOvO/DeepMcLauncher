@@ -6,6 +6,7 @@
 
 pub mod app;
 pub mod auth;
+pub mod commands;
 pub mod content;
 pub mod error;
 pub mod events;
@@ -18,6 +19,10 @@ pub mod traits;
 pub mod types;
 
 pub use app::AppCore;
+pub use commands::{
+    export_command_schemas, is_forbidden_http_command, CommandDispatcher, DispatchChannel,
+    L3ApprovalHandler, L3ApprovalRequest, L3Decision,
+};
 pub use error::{DmcError, DmcResult, ErrorCode};
 pub use events::{
     AppCapabilitiesEvent, DmcEventEnvelope, EventBus, McLogBatch, McProcessStateEvent,

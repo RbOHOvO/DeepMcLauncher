@@ -1,0 +1,495 @@
+//! 纯规则门禁与本地实例文件事务的离线夹具。
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use super::*;
+use crate::app::AppCore;
+use crate::content::inspector::VersionRange;
+use crate::content::search::{ModrinthClient, ModrinthVersion};
+use crate::content::{Change, Mutation, Replacement};
+use crate::error::ErrorCode;
+use crate::storage::{compute_toml_fingerprint, FsPaths};
+use crate::types::{GameSpec, InstanceConfig, LoaderKind};
+
+const MC: &str = "1.21.1";
+const ID: &str = "m2_fixture";
+
+fn file(name: &str, sha: &str) -> ModrinthFile {
+    ModrinthFile {
+        filename: name.into(),
+        url: format!("https://cdn.modrinth.com/data/archive/{name}"),
+        primary: true,
+        size: 1,
+        hashes: BTreeMap::from([("sha512".into(), sha.into())]),
+    }
+}
+
+fn version(
+    project: &str,
+    id: &str,
+    number: &str,
+    date: &str,
+    file: ModrinthFile,
+) -> ModrinthVersion {
+    ModrinthVersion {
+        id: id.into(),
+        project_id: project.into(),
+        version_number: number.into(),
+        date_published: date.into(),
+        game_versions: vec![MC.into()],
+        loaders: vec!["fabric".into()],
+        files: vec![file],
+    }
+}
+
+fn candidate(project: &str, slug: &str, number: &str, day: u8) -> CandidateVersionMatch {
+    CandidateVersionMatch {
+        slug: slug.into(),
+        mod_ids: Vec::new(),
+        version: version(
+            project,
+            &format!("{project}-{day}"),
+            number,
+            &format!("2025-01-{day:02}T00:00:00Z"),
+            file("candidate.jar", &"a".repeat(128)),
+        ),
+    }
+}
+
+#[test]
+fn dependency_gate_deduplicates_projects_and_rejects_ambiguous_or_unverified() {
+    let range = VersionRange::parse_semver(">=1.0.0 <2.0.0").unwrap();
+    let first = candidate("one", "dep-test", "1.1.0", 10);
+    let newest = candidate("one", "dep-test", "1.8.0", 11);
+    let too_new = candidate("two", "dep_test", "2.0.0", 12);
+    let decide = |candidates: &[CandidateVersionMatch]| {
+        evaluate_missing_dep_candidates(
+            "dep_test",
+            false,
+            Some(&range),
+            LoaderKind::Fabric,
+            MC,
+            candidates,
+        )
+    };
+    match decide(&[first.clone(), newest.clone(), too_new]) {
+        MissingDepDecision::Ready(item) => assert_eq!(item.candidate, newest),
+        other => panic!("unexpected decision {other:?}"),
+    }
+    let mut second = candidate("two", "different-slug", "1.8.0", 12);
+    second.mod_ids.push("dep_test".into());
+    let all = [first.clone(), second];
+    let MissingDepDecision::Ambiguous(evidence) = decide(&all) else {
+        panic!("expected ambiguity");
+    };
+    assert_eq!(evidence.candidates, all);
+    assert!(matches!(
+        evaluate_missing_dep_candidates(
+            "dep_test",
+            false,
+            None,
+            LoaderKind::Fabric,
+            MC,
+            std::slice::from_ref(&first),
+        ),
+        MissingDepDecision::Ambiguous(_)
+    ));
+    assert!(matches!(
+        evaluate_missing_dep_candidates(
+            "java",
+            false,
+            Some(&range),
+            LoaderKind::Fabric,
+            MC,
+            &[first],
+        ),
+        MissingDepDecision::SkippedVirtual
+    ));
+}
+
+#[tokio::test]
+async fn impossible_and_virtual_dependencies_need_no_network() {
+    let mut report = crate::content::inspector::InspectionReport::default();
+    for (target_mod_id, is_virtual_env) in [("java", true), ("unverified", false)] {
+        report.anomalies.push(
+            crate::content::inspector::InspectionAnomaly::MissingDependency {
+                target_mod_id: target_mod_id.into(),
+                is_virtual_env,
+                required_by: vec![],
+                required_ranges: vec![">2".into(), "<1".into()],
+                intersected_range: None,
+            },
+        );
+    }
+    let client = ModrinthClient::with_base_url(reqwest::Client::new(), "invalid local fixture");
+    let plan = plan_missing_deps_zero_ai(
+        &report,
+        LoaderKind::Fabric,
+        MC,
+        &client,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(plan.skipped_virtual, ["java"]);
+    assert_eq!(plan.ambiguous_or_unverified[0].mod_id, "unverified");
+    assert!(plan.ready_to_install.is_empty());
+}
+
+#[test]
+fn update_plan_keeps_local_only_and_requires_current_file_hash_and_project() {
+    let first = "a".repeat(128);
+    let second = "b".repeat(128);
+    let unknown = "c".repeat(128);
+    let entry = |name: &str, sha: &str| InstalledModEntry {
+        file_name: name.into(),
+        rel_path: format!("mods/{name}"),
+        enabled: false,
+        size_bytes: 1,
+        sha256: String::new(),
+        sha1: String::new(),
+        sha512: sha.into(),
+        modified_at: None,
+    };
+    let installed = [
+        entry("old.jar.disabled", &first),
+        entry("same.jar.disabled", &second),
+        entry("local.jar.disabled", &unknown),
+    ];
+    let current = version(
+        "project",
+        "old",
+        "1.0.0",
+        "2025-01-01T00:00:00Z",
+        file("old.jar", &first),
+    );
+    let latest = version(
+        "project",
+        "new",
+        "2.0.0",
+        "2025-02-01T00:00:00Z",
+        file("new.jar", &second),
+    );
+    let current_map = BTreeMap::from([
+        (first.clone(), current.clone()),
+        (second.clone(), latest.clone()),
+        (unknown.clone(), current),
+    ]);
+    let latest_map = BTreeMap::from([(first, latest.clone()), (second, latest)]);
+    let plan = compute_batch_update_plan(&installed, &current_map, &latest_map);
+    assert_eq!(plan.updatable.len(), 1);
+    assert_eq!(plan.updatable[0].installed, installed[0]);
+    assert_eq!(plan.up_to_date, ["same.jar.disabled"]);
+    assert_eq!(plan.unmatched_local, ["local.jar.disabled"]);
+}
+
+async fn fixture() -> (tempfile::TempDir, AppCore, PathBuf) {
+    let temp = tempfile::tempdir().unwrap();
+    let core = AppCore::open(FsPaths::from_roots(
+        temp.path().join("app"),
+        temp.path().join("data"),
+    ))
+    .unwrap();
+    let config = InstanceConfig::new(
+        ID,
+        "M2",
+        "2025-01-01T00:00:00Z",
+        GameSpec {
+            mc_version: MC.into(),
+            loader: LoaderKind::Fabric,
+            loader_version: "0.16.10".into(),
+        },
+    );
+    core.create_instance(&config).await.unwrap();
+    let root = core.instance_dir(ID).unwrap().canonicalize().unwrap();
+    (temp, core, root)
+}
+
+fn put(root: &Path, rel: &str, bytes: &[u8]) {
+    let path = root.join(rel);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, bytes).unwrap();
+}
+
+#[tokio::test]
+async fn mod_toggle_remove_and_rollback_share_snapshots_and_revisions() {
+    let (_temp, core, root) = fixture().await;
+    put(&root, "mods/a.jar", b"abc");
+    put(&root, "mods/notes.txt", b"not an archive");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(root.join("mods/a.jar"), root.join("mods/link.jar")).unwrap();
+    let entries = core.list_instance_mods(ID).await.unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].sha1, "a9993e364706816aba3e25717850c26c9cd0d89d");
+    assert_eq!(entries[0].sha256, compute_toml_fingerprint(b"abc"));
+    assert_eq!(entries[0].sha512.len(), 128);
+    let toggle = core.toggle_instance_mod(ID, "a.jar", false).await.unwrap();
+    assert_eq!(toggle.mutation_rev, 1);
+    assert!(!root.join("mods/a.jar").exists());
+    assert_eq!(fs::read(root.join("mods/a.jar.disabled")).unwrap(), b"abc");
+    #[cfg(unix)]
+    let old_inode = {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(root.join("mods/a.jar.disabled"))
+            .unwrap()
+            .ino()
+    };
+    let removed = core
+        .remove_instance_mod(ID, "a.jar.disabled", false)
+        .await
+        .unwrap();
+    assert_eq!(removed.mutation_rev, 2);
+    assert!(!root.join(".dmc/pending_op.json").exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let blobs = core.db().unwrap().list_trash_entries().unwrap();
+        let moved = blobs
+            .iter()
+            .find(|entry| entry.original_rel_path == "mods/a.jar.disabled")
+            .unwrap();
+        let blob = core
+            .paths()
+            .unwrap()
+            .data_root
+            .join("trash/blobs")
+            .join(&moved.blob_filename);
+        assert_eq!(fs::metadata(blob).unwrap().ino(), old_inode);
+        assert!(!moved.has_remote_source);
+    }
+    let snapshot = removed.pre_snapshot_id.unwrap();
+    let preflight = core
+        .preflight_instance_rollback(ID, &snapshot)
+        .await
+        .unwrap();
+    assert!(preflight
+        .restorable_from_trash
+        .contains(&"mods/a.jar.disabled".into()));
+    core.rollback_instance_snapshot(ID, &snapshot, false)
+        .await
+        .unwrap();
+    assert_eq!(core.load_instance(ID).unwrap().mutation_rev, 3);
+    assert_eq!(fs::read(root.join("mods/a.jar.disabled")).unwrap(), b"abc");
+}
+
+#[tokio::test]
+async fn busy_and_unsafe_writes_leave_instance_unchanged() {
+    let (_temp, core, root) = fixture().await;
+    put(&root, "mods/a.jar", b"abc");
+    let code = core
+        .toggle_instance_mod(ID, "../a.jar", false)
+        .await
+        .unwrap_err()
+        .code;
+    assert_eq!(code, ErrorCode::InvalidParams);
+    core.db()
+        .unwrap()
+        .insert_run_starting("run-busy", ID, None)
+        .unwrap();
+    let code = core
+        .remove_instance_mod(ID, "a.jar", false)
+        .await
+        .unwrap_err()
+        .code;
+    assert_eq!(code, ErrorCode::InstanceBusy);
+    assert_eq!(
+        core.workspace_write(ID, "config/options.txt", "x")
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::InstanceBusy
+    );
+    core.db().unwrap().mark_run_exited("run-busy").unwrap();
+    put(&root, ".dmc/pending_op.json", b"{}");
+    assert_eq!(
+        core.remove_instance_mod(ID, "a.jar", false)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::InstanceBusy
+    );
+    assert_eq!(core.load_instance(ID).unwrap().mutation_rev, 0);
+    assert_eq!(fs::read(root.join("mods/a.jar")).unwrap(), b"abc");
+}
+
+#[tokio::test]
+async fn verified_install_and_interrupted_batch_restore_original_content() {
+    let (temp, core, root) = fixture().await;
+    let source = temp.path().join("test.jar");
+    fs::write(&source, b"new").unwrap();
+    put(&root, "mods/a.jar", b"old");
+    let db = core.db().unwrap();
+    let snapshots = core.snapshot_manager();
+    let trash = core.trash_store().unwrap();
+    let bad_hash = "0".repeat(64);
+    let guard = core
+        .instance_locks()
+        .acquire_for_write(ID, db)
+        .await
+        .unwrap();
+    assert_eq!(
+        install_verified_mod_file(
+            &root, ID, "a.jar", &source, &bad_hash, None, &snapshots, &trash, db
+        )
+        .unwrap_err()
+        .code,
+        ErrorCode::HashMismatch
+    );
+    let first = install_verified_mod_file(
+        &root,
+        ID,
+        "a.jar",
+        &source,
+        &compute_toml_fingerprint(b"new"),
+        None,
+        &snapshots,
+        &trash,
+        db,
+    )
+    .unwrap();
+    assert_eq!(first.mutation_rev, 1);
+    let context = Mutation {
+        root: &root,
+        id: ID,
+        snapshots: &snapshots,
+        trash: &trash,
+        db,
+    };
+    let changes = vec![
+        Change {
+            rel: "mods/a.jar".into(),
+            old: Some(compute_toml_fingerprint(b"new")),
+            new: None,
+            remote: None,
+        },
+        Change {
+            rel: "mods/b.jar".into(),
+            old: None,
+            new: Some(Replacement::File(source, bad_hash)),
+            remote: None,
+        },
+    ];
+    assert_eq!(
+        context
+            .commit("test_interruption", changes)
+            .unwrap_err()
+            .code,
+        ErrorCode::HashMismatch
+    );
+    assert!(!root.join("mods/a.jar").exists());
+    drop(guard);
+    assert!(matches!(
+        core.recover_instance_pending_op(ID).await.unwrap(),
+        crate::storage::PendingOpRecoveryOutcome::Recovered { .. }
+    ));
+    assert_eq!(fs::read(root.join("mods/a.jar")).unwrap(), b"new");
+    assert!(!root.join(".dmc/pending_op.json").exists());
+    assert_eq!(core.load_instance(ID).unwrap().mutation_rev, 1);
+}
+
+#[tokio::test]
+async fn workspace_revisions_and_log_redaction_and_l3_save_gate() {
+    let (_temp, core, root) = fixture().await;
+    core.workspace_write(ID, "config/text.txt", "older")
+        .await
+        .unwrap();
+    core.workspace_edit(ID, "config/text.txt", "older", "newer")
+        .await
+        .unwrap();
+    assert_eq!(
+        core.workspace_read(ID, "config/text.txt", 0, 1, None)
+            .await
+            .unwrap(),
+        "newer"
+    );
+    core.workspace_delete(ID, "config/text.txt").await.unwrap();
+    assert_eq!(core.load_instance(ID).unwrap().mutation_rev, 3);
+    assert_eq!(
+        core.workspace_write(ID, "../instance.toml", "x")
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::SandboxViolation
+    );
+    core.redactor().register("fixture", "private-fixture-value");
+    put(
+        &root,
+        ".dmc/game_logs/session.log",
+        b"first\nsecond\nprivate-fixture-value\n",
+    );
+    let logs = core.read_run_log(ID, "session", 2).await.unwrap();
+    assert_eq!(logs, ["second", "<REDACTED:fixture>"]);
+    assert!(core.read_run_log(ID, "../session", 2).await.is_err());
+    put(&root, "saves/test/level.dat", b"world");
+    assert_eq!(
+        core.delete_instance_save(ID, "test", false)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::GuiNotConnected
+    );
+    let backup = core.backup_instance_save(ID, "test").await.unwrap();
+    core.delete_instance_save(ID, "test", true).await.unwrap();
+    core.restore_instance_save(ID, &backup.backup_path, "test")
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::read(root.join("saves/test/level.dat")).unwrap(),
+        b"world"
+    );
+}
+
+#[tokio::test]
+async fn crash_facade_maps_stack_frames_and_exports_redacted_bundle() {
+    use std::io::{Read, Write};
+    use zip::write::SimpleFileOptions;
+
+    let (temp, core, root) = fixture().await;
+    fs::create_dir_all(root.join("mods")).unwrap();
+    let mut jar = zip::ZipWriter::new(fs::File::create(root.join("mods/fixture.jar")).unwrap());
+    jar.start_file("fabric.mod.json", SimpleFileOptions::default())
+        .unwrap();
+    jar.write_all(
+        br#"{"schemaVersion":1,"id":"fixture_mod","version":"1.0.0","name":"Fixture Mod"}"#,
+    )
+    .unwrap();
+    jar.start_file("fixture/example/Crash.class", SimpleFileOptions::default())
+        .unwrap();
+    jar.write_all(b"placeholder").unwrap();
+    jar.finish().unwrap();
+
+    core.redactor().register("fixture", "private-crash-fixture");
+    put(
+        &root,
+        "logs/latest.log",
+        b"java.lang.IllegalStateException: private-crash-fixture
+  at fixture.example.Crash.run(Crash.java:42)
+",
+    );
+    let report = core
+        .analyze_instance_crash(ID, Some(1), None, None)
+        .await
+        .unwrap();
+    assert_eq!(report.suspect_mods[0].mod_id, "fixture_mod");
+    let path = temp.path().join("crash.zip");
+    core.export_instance_crash_bundle(ID, None, Some(1), &path)
+        .await
+        .unwrap();
+    let mut archive = zip::ZipArchive::new(fs::File::open(path).unwrap()).unwrap();
+    for name in [
+        "summary.txt",
+        "mods_list.txt",
+        "instance_safe.toml",
+        "crash_and_logs/logs/latest.log",
+    ] {
+        let mut entry = archive.by_name(name).unwrap();
+        let mut text = String::new();
+        entry.read_to_string(&mut text).unwrap();
+        assert!(!text.contains("private-crash-fixture"));
+        if name.ends_with("latest.log") {
+            assert!(text.contains("<REDACTED:fixture>"));
+        }
+    }
+}

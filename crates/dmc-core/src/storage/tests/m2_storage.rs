@@ -1,0 +1,574 @@
+//! M2 存储、快照、回收区与工作区的回归测试。
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use tempfile::TempDir;
+
+use super::*;
+use crate::error::ErrorCode;
+use crate::types::{GameSpec, InstanceConfig, LoaderKind};
+
+struct Fixture {
+    _temp: TempDir,
+    paths: FsPaths,
+    root: PathBuf,
+    db: Arc<AppDb>,
+    trash: TrashStore,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = FsPaths::from_roots(temp.path().join("app"), temp.path().join("data"));
+        paths.ensure_app_dirs().unwrap();
+        paths.ensure_data_dirs().unwrap();
+        let db = Arc::new(AppDb::open(paths.db_path()).unwrap());
+        let trash = TrashStore::new(paths.clone(), db.clone());
+        let root = paths.instances_dir().join("lane-s2");
+        fs::create_dir_all(root.join("mods")).unwrap();
+        fs::create_dir(root.join("config")).unwrap();
+        let config = InstanceConfig::new(
+            "lane-s2",
+            "Lane S2",
+            "2026-11-25T00:00:00Z",
+            GameSpec {
+                mc_version: "1.21.1".to_owned(),
+                loader: LoaderKind::Vanilla,
+                loader_version: String::new(),
+            },
+        );
+        fs::write(
+            root.join("instance.toml"),
+            toml::to_string(&config).unwrap(),
+        )
+        .unwrap();
+        Self {
+            _temp: temp,
+            paths,
+            root,
+            db,
+            trash,
+        }
+    }
+
+    fn write(&self, rel: &str, bytes: &[u8]) {
+        fs::write(self.root.join(rel), bytes).unwrap();
+    }
+
+    fn read(&self, rel: &str) -> Vec<u8> {
+        fs::read(self.root.join(rel)).unwrap()
+    }
+
+    fn trash(&self, rel: &str, remote: bool) -> TrashEntryRecord {
+        self.trash
+            .move_to_trash(&self.root.join(rel), "lane-s2", rel, remote)
+            .unwrap()
+    }
+
+    fn snapshot(&self, manager: &SnapshotManager) -> SnapshotManifest {
+        manager
+            .create_snapshot(&self.root, 0, "test", &BTreeMap::new())
+            .unwrap()
+    }
+}
+
+#[test]
+fn dictionary_batches_trigram_escapes_and_trigger_updates() {
+    let fixture = Fixture::new();
+    let records: Vec<_> = (0..513)
+        .map(|idx| ZhModRecord {
+            modrinth_slug: Some(format!("mod-{idx}")),
+            curseforge_id: Some(idx),
+            mcmod_id: None,
+            en_name: format!("Mod {idx}"),
+            zh_name: match idx {
+                0 => "机械动力",
+                511 => "钠",
+                512 => "连锁采集",
+                _ => "普通模组",
+            }
+            .to_owned(),
+            aliases: if idx == 0 {
+                "create %_\\ gears".to_owned()
+            } else {
+                String::new()
+            },
+            updated_at: "2026-11-25".to_owned(),
+        })
+        .collect();
+    let db = &fixture.db;
+    assert_eq!(db.upsert_zh_mod_batch(&records).unwrap(), 513);
+    assert_eq!(db.zh_mod_count().unwrap(), 513);
+    for (query, expected) in [
+        (" 机械动力 ", 0),
+        ("械动力", 0),
+        ("钠", 511),
+        ("连锁", 512),
+        ("%", 0),
+        ("_", 0),
+        ("\\", 0),
+        ("%_", 0),
+    ] {
+        let hits = db.search_zh_mods(query, 10).unwrap();
+        assert_eq!(hits.len(), 1, "{query}");
+        assert_eq!(hits[0].curseforge_id, Some(expected));
+        assert_eq!(hits[0].score < 0.0, query.trim().chars().count() >= 3);
+    }
+    assert!(db.search_zh_mods("   ", 10).unwrap().is_empty());
+    assert!(db.search_zh_mods("机\"械动", 10).unwrap().is_empty());
+    let mut updated = records[0].clone();
+    updated.modrinth_slug = None;
+    updated.zh_name = "齿轮机械".to_owned();
+    db.upsert_zh_mod_batch(&[updated]).unwrap();
+    assert_eq!(db.zh_mod_count().unwrap(), 513);
+    assert!(db.search_zh_mods("械动力", 10).unwrap().is_empty());
+    assert_eq!(db.search_zh_mods("齿轮机", 10).unwrap().len(), 1);
+    assert_eq!(
+        db.lookup_zh_mod_by_slug("mod-0").unwrap().unwrap().zh_name,
+        "齿轮机械"
+    );
+}
+
+#[test]
+fn trash_restore_eviction_order_and_pending_protection() {
+    let f = Fixture::new();
+    for (rel, data) in [
+        ("mods/a.jar", b"local"),
+        ("mods/b.jar", b"miror"),
+        ("mods/c.jar", b"guard"),
+    ] {
+        f.write(rel, data);
+    }
+    let local = f.trash("mods/a.jar", false);
+    let remote = f.trash("mods/b.jar", true);
+    let protected = f.trash("mods/c.jar", true);
+    assert!(!f.root.join("mods/a.jar").exists());
+    assert_eq!(
+        f.db.find_trash_by_sha256(&local.sha256).unwrap().unwrap(),
+        local
+    );
+    assert_eq!(f.db.list_trash_entries().unwrap().len(), 3);
+    for _ in 0..2 {
+        f.trash
+            .restore_blob_to(&local.sha256, &f.root.join("mods/a.jar"))
+            .unwrap();
+        assert_eq!(f.read("mods/a.jar"), b"local");
+    }
+    write_pending_op(
+        &f.root,
+        &PendingOpJournal {
+            pre_snapshot_id: "snap_protected".to_owned(),
+            op_kind: "remove_mod".to_owned(),
+            created_at: 0,
+            items: vec![old_mod(&protected, None)],
+        },
+    )
+    .unwrap();
+    let report = f.trash.evict(10, i64::MAX, 0).unwrap();
+    assert_eq!(report.evicted_entries, 1);
+    assert_eq!(report.remaining_bytes, 10);
+    assert!(!f.trash.has_valid_blob(&remote.sha256).unwrap());
+    assert!(f.trash.has_valid_blob(&local.sha256).unwrap());
+    let report = f.trash.evict(0, 0, i64::MAX).unwrap();
+    assert_eq!(report.evicted_entries, 1);
+    assert_eq!(report.remaining_bytes, 5);
+    assert!(f.trash.has_valid_blob(&protected.sha256).unwrap());
+    assert!(f
+        .trash
+        .collect_protected_trash_blobs()
+        .unwrap()
+        .contains(&protected.blob_filename));
+}
+
+#[tokio::test]
+async fn rollback_offline_and_missing_mod_leaves_instance_untouched() {
+    let f = Fixture::new();
+    let manager = SnapshotManager::new();
+    f.write("mods/local.jar", b"v1");
+    f.write("config/create.toml", b"a = 1\n");
+    let snap = f.snapshot(&manager);
+    let old = f.trash("mods/local.jar", false);
+    f.write("mods/local.jar", b"v2");
+    f.write("mods/new.jar", b"new");
+    f.write("config/create.toml", b"a = 2\n");
+    f.write("config/added.txt", b"added");
+    let preflight = manager
+        .preflight_rollback(&f.root, &snap.snapshot_id, &f.trash)
+        .unwrap();
+    assert_eq!(preflight.restorable_from_trash, ["mods/local.jar"]);
+    assert_eq!(preflight.config_files_count, 2);
+    manager
+        .rollback_snapshot(&f.root, "lane-s2", &snap.snapshot_id, &f.trash, false)
+        .await
+        .unwrap();
+    assert_eq!(f.read("mods/local.jar"), b"v1");
+    assert_eq!(f.read("config/create.toml"), b"a = 1\n");
+    assert!(!f.root.join("mods/new.jar").exists());
+    assert!(!f.root.join("config/added.txt").exists());
+    assert!(!f.root.join(".dmc/pending_op.json").exists());
+    let restored_cfg = f.read("instance.toml");
+    let decoded: InstanceConfig =
+        toml::from_str(std::str::from_utf8(&restored_cfg).unwrap()).unwrap();
+    assert_eq!(decoded.mutation_rev, 1);
+    assert_eq!(manager.list_snapshots(&f.root).unwrap().len(), 2);
+
+    f.trash("mods/local.jar", false);
+    f.trash.evict(0, 0, i64::MAX).unwrap();
+    assert!(!f.trash.has_valid_blob(&old.sha256).unwrap());
+    f.write("config/create.toml", b"a = 3\n");
+    f.write("mods/untouched.jar", b"untouched");
+    assert_eq!(
+        manager
+            .rollback_snapshot(&f.root, "lane-s2", &snap.snapshot_id, &f.trash, false)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::RollbackMissingFiles
+    );
+    assert_eq!(f.read("instance.toml"), restored_cfg);
+    assert_eq!(f.read("config/create.toml"), b"a = 3\n");
+    assert_eq!(f.read("mods/untouched.jar"), b"untouched");
+    assert_eq!(manager.list_snapshots(&f.root).unwrap().len(), 2);
+    assert!(!f.root.join(".dmc/pending_op.json").exists());
+}
+
+#[tokio::test]
+async fn recovery_preflights_unknown_files_and_missing_backups_before_writing() {
+    let f = Fixture::new();
+    let manager = SnapshotManager::new();
+    f.write("mods/old.jar", b"old");
+    f.write("config/create.toml", b"old settings");
+    let snap = f.snapshot(&manager);
+    let old_mod_record = f.trash("mods/old.jar", false);
+    f.write("mods/new.jar", b"new mod");
+    f.write("config/create.toml", b"external editor");
+    let journal = PendingOpJournal {
+        pre_snapshot_id: snap.snapshot_id.clone(),
+        op_kind: "update".to_owned(),
+        created_at: 0,
+        items: vec![
+            old_mod(&old_mod_record, None),
+            PendingOpItem {
+                rel_path: "mods/new.jar".to_owned(),
+                existed_before: false,
+                old_backup_ref: None,
+                old_sha256: None,
+                expected_new_sha256: Some(snapshots_io::fingerprint(b"new mod")),
+            },
+            PendingOpItem {
+                rel_path: "config/create.toml".to_owned(),
+                existed_before: true,
+                old_backup_ref: Some("configs.tar.zst::config/create.toml".to_owned()),
+                old_sha256: Some(snapshots_io::fingerprint(b"old settings")),
+                expected_new_sha256: Some(snapshots_io::fingerprint(b"new settings")),
+            },
+        ],
+    };
+    write_pending_op(&f.root, &journal).unwrap();
+    let pending_bytes = f.read(".dmc/pending_op.json");
+    assert_eq!(
+        manager.recover_pending_op(&f.root, &f.trash).await.unwrap(),
+        PendingOpRecoveryOutcome::NeedsUserConfirmation {
+            snapshot_id: snap.snapshot_id.clone(),
+            unknown_files: vec!["config/create.toml".to_owned()],
+            missing_backups: vec![],
+        }
+    );
+    assert_eq!(f.read(".dmc/pending_op.json"), pending_bytes);
+    assert_eq!(f.read("mods/new.jar"), b"new mod");
+    assert_eq!(f.read("config/create.toml"), b"external editor");
+    assert!(!f.root.join("mods/old.jar").exists());
+
+    let blob = f
+        .paths
+        .data_root
+        .join("trash/blobs")
+        .join(&old_mod_record.blob_filename);
+    f.write("config/create.toml", b"new settings");
+    fs::write(&blob, b"bad").unwrap();
+    assert_eq!(
+        manager.recover_pending_op(&f.root, &f.trash).await.unwrap(),
+        PendingOpRecoveryOutcome::NeedsUserConfirmation {
+            snapshot_id: snap.snapshot_id.clone(),
+            unknown_files: vec![],
+            missing_backups: vec!["mods/old.jar".to_owned()],
+        }
+    );
+    assert_eq!(f.read("mods/new.jar"), b"new mod");
+    assert_eq!(f.read("config/create.toml"), b"new settings");
+    fs::write(blob, b"old").unwrap();
+    assert_eq!(
+        manager.recover_pending_op(&f.root, &f.trash).await.unwrap(),
+        PendingOpRecoveryOutcome::Recovered {
+            snapshot_id: snap.snapshot_id,
+            restored_files: 2,
+            removed_new_files: 1,
+        }
+    );
+    assert_eq!(f.read("mods/old.jar"), b"old");
+    assert_eq!(f.read("config/create.toml"), b"old settings");
+    assert!(!f.root.join("mods/new.jar").exists());
+    assert_eq!(
+        manager.recover_pending_op(&f.root, &f.trash).await.unwrap(),
+        PendingOpRecoveryOutcome::NoPendingOp
+    );
+}
+
+fn old_mod(record: &TrashEntryRecord, expected: Option<String>) -> PendingOpItem {
+    PendingOpItem {
+        rel_path: record.original_rel_path.clone(),
+        existed_before: true,
+        old_backup_ref: Some(format!("trash/blobs/{}", record.blob_filename)),
+        old_sha256: Some(record.sha256.clone()),
+        expected_new_sha256: expected,
+    }
+}
+
+#[test]
+fn workspace_pagination_edit_search_and_protected_paths() {
+    let f = Fixture::new();
+    let store = WorkspaceStore::new(&f.root);
+    let written = store
+        .write_text("config/create.toml", "first\nCaseSensitive\nlast")
+        .unwrap();
+    assert_eq!(written.before_sha256, None);
+    assert_eq!(
+        store.read_text("config/create.toml", 1, 1, None).unwrap(),
+        "CaseSensitive\n"
+    );
+    assert_eq!(
+        store
+            .read_text("config/create.toml", 0, 1, Some(4))
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidParams
+    );
+    let edited = store
+        .edit_text("config/create.toml", "last", "done")
+        .unwrap();
+    assert_eq!(edited.before_sha256, Some(written.after_sha256));
+    store.write_text(".dmc/PROJECT.md", "# 计划").unwrap();
+    assert_eq!(
+        store.read_text(".dmc/PROJECT.md", 0, 1, None).unwrap(),
+        "# 计划"
+    );
+    assert_eq!(
+        store.list_dir("config").unwrap()[0].rel_path,
+        "config/create.toml"
+    );
+    let found = store
+        .search_text("config", "CASESENSITIVE", true, 10, 10)
+        .unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].line_number, 2);
+    assert!(store
+        .search_text("config", "CASESENSITIVE", false, 10, 10)
+        .unwrap()
+        .is_empty());
+    assert!(store
+        .search_text("config", "CASESENSITIVE", true, 0, 10)
+        .unwrap()
+        .is_empty());
+    for path in [
+        "instance.toml",
+        ".dmc/pending_op.json",
+        ".dmc/snapshots/data",
+        ".dmc/sessions/session.jsonl",
+        "Saves/world1/level.dat",
+        "SAVES/world1/level.dat",
+        "../escape.txt",
+    ] {
+        assert_eq!(
+            store.write_text(path, "x").unwrap_err().code,
+            ErrorCode::SandboxViolation
+        );
+        assert_eq!(
+            store.read_text(path, 0, 1, None).unwrap_err().code,
+            ErrorCode::SandboxViolation
+        );
+        assert_eq!(
+            store.delete_entry(path).unwrap_err().code,
+            ErrorCode::SandboxViolation
+        );
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&f.paths.app_dir, f.root.join("config/outside")).unwrap();
+        assert_eq!(
+            store
+                .write_text("config/outside/escape", "x")
+                .unwrap_err()
+                .code,
+            ErrorCode::SandboxViolation
+        );
+    }
+    store.delete_entry("config/create.toml").unwrap();
+    assert!(!f.root.join("config/create.toml").exists());
+}
+
+#[test]
+fn endpoint_round_trip_masking_pid_and_private_mode() {
+    let f = Fixture::new();
+    assert_eq!(read_api_endpoint(&f.paths.app_dir).unwrap(), None);
+    let token = generate_api_token();
+    assert_eq!(token.len(), 64);
+    assert!(token
+        .bytes()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+    assert_ne!(token, generate_api_token());
+    let info = ApiEndpointInfo {
+        port: 54321,
+        token,
+        pid: 48150,
+        version: "0.1.0".to_owned(),
+    };
+    let debug = format!("{info:?}");
+    assert!(!debug.contains(&info.token));
+    assert!(debug.contains("<REDACTED:api_token>"));
+    let path = write_api_endpoint(&f.paths.app_dir, &info).unwrap();
+    assert_eq!(path, f.paths.app_dir.join("run/api.json"));
+    assert_eq!(
+        read_api_endpoint(&f.paths.app_dir).unwrap(),
+        Some(info.clone())
+    );
+    remove_api_endpoint_if_pid(&f.paths.app_dir, info.pid + 1).unwrap();
+    assert!(path.exists());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            read_api_endpoint(&f.paths.app_dir).unwrap_err().code,
+            ErrorCode::CredentialsInsecurePermissions
+        );
+        let real = path.with_file_name("real-endpoint");
+        fs::rename(&path, &real).unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink(&real, &path).unwrap();
+        assert_eq!(
+            read_api_endpoint(&f.paths.app_dir).unwrap_err().code,
+            ErrorCode::CredentialsInsecurePermissions
+        );
+        write_api_endpoint(&f.paths.app_dir, &info).unwrap();
+    }
+    remove_api_endpoint_if_pid(&f.paths.app_dir, info.pid).unwrap();
+    assert_eq!(read_api_endpoint(&f.paths.app_dir).unwrap(), None);
+}
+
+#[tokio::test]
+async fn pending_and_starting_runs_block_rollback() {
+    let f = Fixture::new();
+    let manager = SnapshotManager::new();
+    let snap = f.snapshot(&manager);
+    f.db.insert_run_starting("lane-s2-test-run", "lane-s2", None)
+        .unwrap();
+    assert_eq!(
+        manager
+            .rollback_snapshot(&f.root, "lane-s2", &snap.snapshot_id, &f.trash, false)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::InstanceBusy
+    );
+    assert_eq!(
+        manager
+            .recover_pending_op(&f.root, &f.trash)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::InstanceBusy
+    );
+    f.db.mark_run_exited("lane-s2-test-run").unwrap();
+    f.write(".dmc/pending_op.json", b"malformed journal");
+    assert_eq!(
+        manager
+            .rollback_snapshot(&f.root, "lane-s2", &snap.snapshot_id, &f.trash, false)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::InstanceBusy
+    );
+    assert_eq!(f.read(".dmc/pending_op.json"), b"malformed journal");
+    assert_eq!(manager.list_snapshots(&f.root).unwrap().len(), 1);
+}
+
+#[test]
+fn snapshot_bounds_configs_and_ignores_symlinks() {
+    let f = Fixture::new();
+    let manager = SnapshotManager::new();
+    #[cfg(unix)]
+    {
+        let outside = f.paths.app_dir.join("outside.txt");
+        fs::write(&outside, b"outside snapshot").unwrap();
+        std::os::unix::fs::symlink(&outside, f.root.join("config/outside.txt")).unwrap();
+        std::os::unix::fs::symlink(&outside, f.root.join("mods/outside.jar")).unwrap();
+        let snap = f.snapshot(&manager);
+        assert!(snap.mods.is_empty());
+        assert_eq!(snap.configs.len(), 1);
+    }
+    f.write("config/file.txt", &vec![0; (4 * 1024 * 1024) + 1]);
+    assert!(manager
+        .create_snapshot(&f.root, 0, "test", &BTreeMap::new())
+        .is_err());
+    fs::remove_file(f.root.join("config/file.txt")).unwrap();
+    for i in 0..4 {
+        f.write(&format!("config/big-{i}.txt"), &vec![0; 4 * 1024 * 1024]);
+    }
+    assert!(manager
+        .create_snapshot(&f.root, 0, "test", &BTreeMap::new())
+        .is_err());
+}
+
+#[tokio::test]
+async fn rollback_uses_remote_source_when_no_local_copy_exists() {
+    let f = Fixture::new();
+    let manager = SnapshotManager::new();
+    let listener = match tokio::net::TcpListener::bind("127.0.0.1:0").await {
+        Ok(listener) => Some(listener),
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => None,
+        Err(err) => panic!("loopback test listener: {err}"),
+    };
+    let port = listener
+        .as_ref()
+        .map_or(9, |l| l.local_addr().unwrap().port());
+    let rel = "mods/remote.jar";
+    f.write(rel, b"remote content");
+    let hints = BTreeMap::from([(
+        rel.to_owned(),
+        Some(format!("http://127.0.0.1:{port}/mod.jar")),
+    )]);
+    let snap = manager
+        .create_snapshot(&f.root, 0, "remote", &hints)
+        .unwrap();
+    fs::remove_file(f.root.join(rel)).unwrap();
+    let plan = manager
+        .preflight_rollback(&f.root, &snap.snapshot_id, &f.trash)
+        .unwrap();
+    assert_eq!(plan.downloadable_from_remote, [rel]);
+
+    // Some verification sandboxes disallow loopback sockets.
+    let Some(listener) = listener else { return };
+    let router = axum::Router::new().route(
+        "/mod.jar",
+        axum::routing::get(|| async { "remote content" }),
+    );
+    let server = tokio::spawn(async { axum::serve(listener, router).await.unwrap() });
+    manager
+        .rollback_snapshot(&f.root, "lane-s2", &snap.snapshot_id, &f.trash, false)
+        .await
+        .unwrap();
+    assert_eq!(f.read(rel), b"remote content");
+    assert_eq!(
+        fs::read_dir(f.root.join(".dmc/snapshots")).unwrap().count(),
+        2
+    );
+    server.abort();
+}

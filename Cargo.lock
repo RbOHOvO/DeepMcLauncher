@@ -522,10 +522,16 @@ dependencies = [
 name = "dmc-cli"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "clap",
  "dmc-core",
+ "futures-util",
+ "reqwest",
+ "serde",
  "serde_json",
+ "tempfile",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]

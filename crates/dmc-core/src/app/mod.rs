@@ -14,6 +14,8 @@ mod adapters;
 mod instances;
 mod java_tools;
 mod launch;
+mod m2_content;
+mod m2_storage;
 
 use std::fmt;
 use std::path::PathBuf;

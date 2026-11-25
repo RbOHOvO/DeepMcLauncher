@@ -5,6 +5,7 @@
 
 pub mod command;
 pub mod log_stream;
+pub mod script;
 
 #[cfg(test)]
 mod tests;
@@ -29,6 +30,7 @@ pub use command::{
     LaunchCommandSpec,
 };
 pub use log_stream::LogRedactorFn;
+pub use script::{export_launch_script, write_launch_script_file, ScriptPlatform};
 
 use log_stream::{spawn_log_and_exit_supervisor, LogSupervisorParams};
 

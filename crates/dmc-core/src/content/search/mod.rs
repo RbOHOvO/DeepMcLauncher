@@ -1,0 +1,212 @@
+//! 中文本地词典与 Modrinth 市场搜索的聚合入口。
+
+/// Modrinth v2 客户端与响应模型。
+pub mod modrinth;
+/// 内置词典与本地反查。
+pub mod zh_index;
+
+use std::collections::BTreeSet;
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
+
+use crate::error::{DmcError, DmcResult, ErrorCode};
+use crate::storage::{AppDb, ZhModSearchHit};
+use crate::types::LoaderKind;
+
+use super::mods::{compute_batch_update_plan, BatchUpdatePlan, InstalledModEntry, ModUpdateItem};
+
+pub use modrinth::*;
+pub use zh_index::*;
+
+/// 市场搜索与兼容性过滤条件。
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct ContentSearchRequest {
+    /// 用户输入的关键词。
+    pub query: String,
+    /// Minecraft 版本过滤条件。
+    pub mc_version: Option<String>,
+    /// 加载器过滤条件。
+    pub loader: Option<LoaderKind>,
+    /// Modrinth 项目类型。
+    pub project_type: Option<String>,
+    /// 最多返回多少条项目记录。
+    pub limit: usize,
+}
+
+impl Default for ContentSearchRequest {
+    fn default() -> Self {
+        Self {
+            query: String::new(),
+            mc_version: None,
+            loader: None,
+            project_type: None,
+            limit: 20,
+        }
+    }
+}
+
+/// 一个市场项目及其可选的词典扩展信息。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ContentSearchHit {
+    /// Modrinth 稳定项目 ID。
+    pub project_id: String,
+    /// Modrinth 项目标识。
+    #[serde(default, deserialize_with = "modrinth::nullable_text")]
+    pub slug: String,
+    /// 展示标题，词典命中后为双语。
+    pub title: String,
+    /// 项目简介。
+    #[serde(default)]
+    pub description: String,
+    /// Modrinth 项目类型。
+    #[serde(default)]
+    pub project_type: String,
+    /// 项目下载数。
+    #[serde(default)]
+    pub downloads: u64,
+    /// 项目图标地址。
+    #[serde(default)]
+    pub icon_url: Option<String>,
+    /// 已核对的 MC 百科页面。
+    #[serde(default)]
+    pub mcmod_url: Option<String>,
+}
+
+/// 市场搜索结果、本地词典命中及远端连接状态。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ContentSearchOutcome {
+    /// 去重后的 Modrinth 项目。
+    pub hits: Vec<ContentSearchHit>,
+    /// 本地词典候选，未验证远端兼容性。
+    pub local_hits: Vec<ZhModSearchHit>,
+    /// 至少一次市场查询因网络错误未完成。
+    pub offline: bool,
+}
+
+/// 先反查中文词条、再按 slug 查询市场，保留断网时的本地结果。
+pub async fn search_content_with_zh_index(
+    db: &AppDb,
+    client: &ModrinthClient,
+    req: &ContentSearchRequest,
+    cancel: CancellationToken,
+) -> DmcResult<ContentSearchOutcome> {
+    check_cancel(&cancel)?;
+    let limit = req.limit.min(100);
+    let local_hits = if contains_cjk(&req.query)
+        && req.project_type.as_deref().is_none_or(|kind| kind == "mod")
+    {
+        search_zh_local(db, &req.query, limit)?
+    } else {
+        Vec::new()
+    };
+    let queries: Vec<_> = if local_hits.is_empty() {
+        vec![req.query.as_str()]
+    } else {
+        let mut seen = BTreeSet::new();
+        local_hits
+            .iter()
+            .map(|hit| hit.modrinth_slug.as_deref().unwrap_or(&hit.en_name))
+            .filter(|query| seen.insert(*query))
+            .collect()
+    };
+    let mut outcome = ContentSearchOutcome {
+        hits: Vec::new(),
+        local_hits: Vec::new(),
+        offline: false,
+    };
+    for query in queries {
+        let lookup = ContentSearchRequest {
+            query: query.into(),
+            limit,
+            ..req.clone()
+        };
+        match client.search_projects(&lookup, cancel.clone()).await {
+            Ok(mut hits) => {
+                hits.sort_by_key(|hit| !hit.slug.eq_ignore_ascii_case(query));
+                outcome.hits.extend(hits);
+            }
+            Err(error) if error.code == ErrorCode::NetworkError => {
+                outcome.offline = true;
+                break;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    check_cancel(&cancel)?;
+    let mut seen = BTreeSet::new();
+    outcome
+        .hits
+        .retain(|hit| seen.insert(hit.project_id.clone()));
+    // 把词典明确命中的项目排在各关键词的模糊匹配之前。
+    let slugs: BTreeSet<_> = local_hits
+        .iter()
+        .filter_map(|hit| hit.modrinth_slug.as_deref())
+        .collect();
+    outcome
+        .hits
+        .sort_by_key(|hit| !slugs.contains(hit.slug.as_str()));
+    outcome.hits.truncate(limit);
+    enrich_hits_with_zh_index(db, &mut outcome.hits)?;
+    outcome.local_hits = local_hits;
+    Ok(outcome)
+}
+
+pub(crate) fn check_cancel(cancel: &CancellationToken) -> DmcResult<()> {
+    if cancel.is_cancelled() {
+        return Err(DmcError::cancelled("Modrinth operation cancelled"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;
+
+pub(crate) fn public_mod_url(input: &str) -> bool {
+    url::Url::parse(input).is_ok_and(|url| {
+        url.scheme() == "https"
+            && url.host().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+    })
+}
+
+/// 批量识别已安装模组并查询实例兼容更新。
+pub async fn plan_batch_mod_updates_zero_ai(
+    installed: &[InstalledModEntry],
+    loader: LoaderKind,
+    mc_version: &str,
+    client: &ModrinthClient,
+    cancel: CancellationToken,
+) -> DmcResult<BatchUpdatePlan> {
+    let hashes: Vec<_> = installed.iter().map(|entry| entry.sha512.clone()).collect();
+    let current = client
+        .lookup_versions_by_hashes(&hashes, cancel.clone())
+        .await?;
+    let known: Vec<_> = current
+        .keys()
+        .filter(|hash| hashes.contains(hash))
+        .cloned()
+        .collect();
+    let mut latest = client
+        .lookup_latest_updates(&known, &[loader], &[mc_version.into()], cancel)
+        .await?;
+    latest.retain(|_, version| version.supports(loader, mc_version));
+    Ok(compute_batch_update_plan(installed, &current, &latest))
+}
+
+pub(crate) fn published(
+    version: &ModrinthVersion,
+) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+    chrono::DateTime::parse_from_rfc3339(&version.date_published).ok()
+}
+
+pub(crate) fn old_remote(item: &ModUpdateItem) -> Option<String> {
+    modrinth::current_file(&item.current, &item.installed.sha512)
+        .filter(|f| modrinth::downloadable(f))
+        .map(|f| f.url.clone())
+}

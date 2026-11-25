@@ -1,0 +1,449 @@
+//! 离线规则、堆栈归属、证据读取边界与崩溃 ZIP 脱敏回归。
+
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::Path;
+use std::time::{Duration, SystemTime};
+
+use tempfile::tempdir;
+use zip::ZipArchive;
+
+use super::rules::{evaluate, Evidence};
+use super::*;
+
+fn findings(log: &str) -> Vec<CrashFinding> {
+    evaluate(&[Evidence {
+        text: log.to_owned(),
+        native_report: false,
+    }])
+}
+
+#[test]
+fn all_fifteen_rules_detect_and_extract() {
+    use CrashRuleId::*;
+    use SuggestedActionKind::*;
+
+    let cases: &[(CrashRuleId, _, _, &[_])] = &[
+        (HeapOom, "java.lang.OutOfMemoryError: Java heap space", IncreaseHeap, &[]),
+        (MetaspaceOrDirectOom, "java.lang.OutOfMemoryError: Metaspace", TuneJvmArguments, &[]),
+        (JavaVersionMismatch, "UnsupportedClassVersionError: compiled by a more recent version (class file version 69.0), this version only recognizes class file versions up to 65.0", AutoSelectJava, &[("class_major", "69"), ("required_java_major", "25")]),
+        (MissingDependency, "net.fabricmc.loader.impl.discovery.ModResolutionException\n- Mod 'Example' requires version 2.0 or later of mod 'Fabric API' (fabric-api), which is missing!", InstallMissingDependency, &[("mod_id", "fabric-api"), ("version_requirement", "version 2.0 or later")]),
+        (LoaderOrMcTooOld, "Missing or unsupported mandatory dependencies\nMod ID: 'neoforge', Requested by: 'example', Expected range: '[21.1,)', Actual version: '21.0'", UpgradeLoader, &[("mod_id", "neoforge"), ("version_requirement", "[21.1,)")]),
+        (DuplicateModId, "Duplicate mod ID: sample\nmods/sample-1.jar and mods/sample-2.jar", DisableOlderMod, &[("mod_id", "sample"), ("jar", "sample-1.jar"), ("second_jar", "sample-2.jar")]),
+        (CorruptedJar, "java.util.zip.ZipException: zip END header not found for ./mods/bad.jar", TrashAndRedownload, &[("jar", "bad.jar")]),
+        (MixinConflict, "MixinApplyError: sample.mixins.json:Render -> net.minecraft.Render", CheckModCompatibility, &[("mixin_source", "sample.mixins.json:Render"), ("target_class", "net.minecraft.Render")]),
+        (MissingClassOrMethod, "java.lang.NoSuchMethodError: 'void example.lib.Tools.run()'", CheckModCompatibility, &[("symbol", "void example.lib.Tools.run()")]),
+        (GpuOrOpenGlError, "GLFW error 65542: WGL: The driver does not appear to support OpenGL", UpdateGpuDriver, &[]),
+        (MacOsThreadOrArchMismatch, "java.lang.IllegalStateException: On macOS please add -XstartOnFirstThread", AddFirstThreadArgument, &[]),
+        (SaveSessionLocked, "net.minecraft.world.level.storage.SessionLockException: already locked (possibly by other Minecraft instance)", CloseDuplicateGame, &[]),
+        (TickingEntityOrBlock, "Description: Ticking entity\nEntity Type: minecraft:zombie (Zombie)\nEntity's Exact location: 12.5, 64.00, -8.25", RestoreSaveBackup, &[("entity", "minecraft:zombie (Zombie)"), ("coordinates", "(12.5, 64.00, -8.25)")]),
+        (BrokenConfigSyntax, "Failed loading config file 'config/My Mod/common.toml'\nCaused by: com.electronwill.nightconfig.core.io.ParsingException: invalid value", OpenConfig, &[("config_path", "config/My Mod/common.toml")]),
+        (NativeJvmCrash, "# EXCEPTION_ACCESS_VIOLATION (0xc0000005)\n# Problematic frame:\n# C  [nvoglv64.dll+0x12345]", CheckNativeDriver, &[("native_library", "nvoglv64.dll")]),
+    ];
+    for (id, text, action, extracted) in cases {
+        let output = findings(text);
+        assert_eq!(output.len(), 1, "{id:?}: {output:?}");
+        let finding = &output[0];
+        assert_eq!(finding.rule_id, *id);
+        assert!(!finding.evidence.is_empty());
+        assert_eq!(finding.suggested_actions[0].kind, *action);
+        for (key, expected) in *extracted {
+            assert_eq!(
+                finding.extracted.get(*key).map(String::as_str),
+                Some(*expected),
+                "{id:?}: {key}"
+            );
+        }
+    }
+}
+
+#[test]
+fn recognizes_variants_without_matching_ordinary_startup() {
+    use CrashRuleId::*;
+    let ordinary = "Java options: [-XstartOnFirstThread]\nLoading Minecraft with Fabric Loader\nOpenGL vendor: Example\nUsing WGL-independent renderer";
+    assert!(findings(ordinary).is_empty());
+    assert!(findings("Installing signal handler for SIGSEGV").is_empty());
+    for (major, java) in [(52, "8"), (61, "17"), (65, "21"), (69, "25")] {
+        assert_eq!(
+            findings(&format!("class file version {major}.0"))[0].extracted["required_java_major"],
+            java
+        );
+    }
+    let indirect = findings("Caused by: java.lang.OutOfMemoryError: Direct buffer memory");
+    assert_eq!(indirect[0].rule_id, MetaspaceOrDirectOom);
+    let arch =
+        findings("UnsatisfiedLinkError: dlopen\n mach-o, but wrong architecture (have 'x86_64')");
+    assert_eq!(
+        arch[0].suggested_actions[0].kind,
+        SuggestedActionKind::UseRosettaJava
+    );
+    let ticking = findings("Ticking block entity\nBlock: Block{minecraft:chest}\nBlock location: World: (12,64,-8), Section: (0,4,-1)");
+    assert_eq!(ticking[0].extracted["coordinates"], "(12, 64, -8)");
+}
+
+fn put(root: &Path, relative: &str, text: impl AsRef<[u8]>) {
+    let path = root.join(relative);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, text).unwrap();
+}
+
+fn input(root: &Path) -> CrashAnalyzeInput {
+    CrashAnalyzeInput {
+        instance_root: root.to_owned(),
+        exit_code: Some(1),
+        run_id: Some("run_test".to_owned()),
+        ..Default::default()
+    }
+}
+
+fn mapping(id: &str, packages: &[&str]) -> ModPackageMapping {
+    ModPackageMapping {
+        mod_id: id.to_owned(),
+        file_name: format!("{id}.jar"),
+        display_name: None,
+        packages: packages
+            .iter()
+            .map(|package| (*package).to_owned())
+            .collect(),
+    }
+}
+
+#[test]
+fn attributes_only_unique_longest_mod_package_and_removes_secrets() {
+    let dir = tempdir().unwrap();
+    let redactor = Redactor::with_home("/home/crash-player");
+    redactor.register("api_key", "private-config-value");
+    let mut input = input(dir.path());
+    input.package_index = vec![
+        mapping("base", &["dev.sample"]),
+        mapping("render", &["dev.sample.render."]),
+        mapping("fake", &["net.minecraft", "java", "org.spongepowered.asm"]),
+        mapping("one", &["dev.sample.shared"]),
+        mapping("two", &["dev.sample.shared"]),
+    ];
+    put(dir.path(), "logs/latest.log", concat!(
+        "at net.minecraft.client.Client.run(Client.java:1)\n",
+        "at java.base/java.lang.Thread.run(Thread.java:2)\n",
+        "at org.spongepowered.asm.mixin.Mixin.run(Mixin.java:3)\n",
+        "at dev.samplex.Class.run(Class.java:4)\n",
+        "ordinary status at dev.sample.render.Render.run(Render.java:1)\n",
+        "at dev.sample.shared.Shared.run(Shared.java:5)\n",
+        "[12:34:56] [Render thread/ERROR]: at TRANSFORMER/render@1.0/dev.sample.render.Render.run(/home/crash-player/Render.java:7)\n",
+        "Caused by: dev.sample.render.RenderException: private-config-value\n",
+    ));
+    put(
+        dir.path(),
+        ".dmc/game_logs/run_test.log",
+        "Caused by: dev.sample.render.RenderException: private-config-value",
+    );
+    let report = analyze_crash(&input, &redactor).unwrap();
+    assert_eq!(report.suspect_mods.len(), 1);
+    let suspect = &report.suspect_mods[0];
+    assert_eq!(suspect.mod_id, "render");
+    assert_eq!(suspect.hit_count, 2);
+    assert_eq!(suspect.confidence_label, "高度嫌疑 Mod");
+    assert!(suspect
+        .matched_frames
+        .iter()
+        .any(|line| line.contains("<USER_HOME>")));
+    assert!(suspect
+        .matched_frames
+        .iter()
+        .any(|line| line.contains("<REDACTED:api_key>")));
+    assert!(report.ai_handoff_recommended);
+}
+
+#[test]
+fn combines_fresh_files_and_prioritizes_exact_roots() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+    put(root, "crash-reports/z-old.txt", "Duplicate mod ID: old");
+    File::open(root.join("crash-reports/z-old.txt"))
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    put(
+        root,
+        "crash-reports/a-new.txt",
+        "Caused by: MixinApplyError",
+    );
+    put(
+        root,
+        "logs/hs_err_pid2345.log",
+        "# SIGSEGV\n# Problematic frame:\n# C  [nvoglv64.dll+0x12345]",
+    );
+    put(root, "hs_err_pid0001.log", "Duplicate mod ID: old");
+    File::open(root.join("hs_err_pid0001.log"))
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    put(
+        root,
+        ".dmc/game_logs/run_test.log",
+        "UnsupportedClassVersionError (class file version 69.0)",
+    );
+    let report = analyze_crash(&input(root), &Redactor::with_home("")).unwrap();
+    assert_eq!(report.exit_code, Some(1));
+    assert_eq!(
+        report
+            .findings
+            .iter()
+            .map(|finding| finding.rule_id)
+            .collect::<Vec<_>>(),
+        [
+            CrashRuleId::JavaVersionMismatch,
+            CrashRuleId::NativeJvmCrash,
+            CrashRuleId::MixinConflict
+        ]
+    );
+    assert_eq!(
+        report.findings[1].extracted["native_library"],
+        "nvoglv64.dll"
+    );
+    assert!(report.ai_handoff_recommended);
+    let mut input = input(root);
+    let empty = tempdir().unwrap();
+    input.instance_root = empty.path().to_owned();
+    input.extra_log_tail = Some("OutOfMemoryError: Java heap space".to_owned());
+    let isolated = analyze_crash(&input, &Redactor::with_home("")).unwrap();
+    assert!(!isolated.ai_handoff_recommended);
+}
+
+fn request(root: &Path, redactor: &Redactor) -> CrashBundleRequest {
+    CrashBundleRequest {
+        instance_root: root.to_owned(),
+        output_zip_path: root.join("export.zip"),
+        run_id: Some("run_test".to_owned()),
+        exit_code: Some(1),
+        analysis: analyze_crash(&input(root), redactor).unwrap(),
+        mods_report_text: None,
+    }
+}
+
+fn unzip(path: &Path) -> BTreeMap<String, String> {
+    let mut zip = ZipArchive::new(File::open(path).unwrap()).unwrap();
+    let mut text = BTreeMap::new();
+    for index in 0..zip.len() {
+        let mut entry = zip.by_index(index).unwrap();
+        assert!(entry.enclosed_name().is_some());
+        let mut body = String::new();
+        entry.read_to_string(&mut body).unwrap();
+        assert!(text.insert(entry.name().to_owned(), body).is_none());
+    }
+    text
+}
+
+#[test]
+fn golden_bundle_redacts_all_entries_and_structured_config() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let redactor = Redactor::with_home(r"C:\Users\张三");
+    redactor.register("secret", "sk-abc123");
+    redactor.register("secret", "sk-abc123XYZ999");
+    redactor.register("api_key", r#"provider"key\value"#);
+    let private = concat!(
+        "key=sk-abc123XYZ999 --accessToken eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig_part_12345\n",
+        "proxy=http://user:p@ss@proxy:8080 Authorization: Bearer tok_98765\n",
+        "C:\\Users\\张三\\mods {\"p\":\"C:\\\\Users\\\\张三\"} file:///C:/Users/%E5%BC%A0%E4%B8%89/a",
+    );
+    for file in [
+        "logs/latest.log",
+        ".dmc/game_logs/run_test.log",
+        "crash-reports/crash-1.txt",
+        "hs_err_pid1234.log",
+    ] {
+        put(
+            root,
+            file,
+            format!("OutOfMemoryError: Java heap space {private}"),
+        );
+    }
+    let mut table = toml::Table::new();
+    table.insert("name".to_owned(), toml::Value::String(private.to_owned()));
+    table.insert(
+        "custom_field".to_owned(),
+        toml::Value::String(r#"provider"key\value"#.to_owned()),
+    );
+    table.extend("[hooks]\npre_launch = 'PRIVATE_HOOK_START'\npost_exit = 'PRIVATE_HOOK_END'\n[account]\noverride_account_id = 'LOCAL_ACCOUNT_BINDING'\n".parse::<toml::Table>().unwrap());
+    put(root, "instance.toml", toml::to_string(&table).unwrap());
+    let mut req = request(root, &redactor);
+    req.analysis.summary_zh = private.to_owned();
+    req.mods_report_text = Some(private.to_owned());
+    let result = export_redacted_crash_bundle(&req, &redactor).unwrap();
+    assert_eq!(result.file_count, 7);
+    let files = unzip(&result.output_zip_path);
+    assert_eq!(files.len(), 8);
+    assert!(files.contains_key("crash_and_logs/"));
+    for path in [
+        "summary.txt",
+        "mods_list.txt",
+        "instance_safe.toml",
+        "crash_and_logs/crash-reports/crash-1.txt",
+        "crash_and_logs/logs/latest.log",
+        "crash_and_logs/hs_err_pid1234.log",
+        "crash_and_logs/game_log.txt",
+    ] {
+        let body = &files[path];
+        assert!(body.contains("key=<REDACTED:secret>"), "{path}");
+        assert!(body.contains("--accessToken <REDACTED:mc_token>"), "{path}");
+        assert!(
+            body.contains("http://<REDACTED:proxy_auth>@proxy:8080"),
+            "{path}"
+        );
+        assert!(body.contains("Bearer <REDACTED:token>"), "{path}");
+        assert!(body.contains("<USER_HOME>"), "{path}");
+        for secret in [
+            "eyJhbGciOiJIUzI1NiJ9",
+            "sk-abc123",
+            "XYZ999",
+            "provider",
+            "user:p@ss",
+            "tok_98765",
+            "张三",
+            "%E5%BC%A0%E4%B8%89",
+            "[hooks]",
+            "PRIVATE_HOOK_START",
+            "PRIVATE_HOOK_END",
+            "override_account_id",
+            "LOCAL_ACCOUNT_BINDING",
+        ] {
+            assert!(!body.contains(secret), "{path} contains {secret}");
+        }
+    }
+    let config = files["instance_safe.toml"].parse::<toml::Table>().unwrap();
+    assert_eq!(config["custom_field"].as_str(), Some("<REDACTED:api_key>"));
+}
+
+#[test]
+fn bundle_limits_file_count_and_selects_recent_reports() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let old_time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+    for file in ["crash-reports/z-old.txt", "hs_err_pid9999.log"] {
+        put(root, file, "STALE_DIAGNOSTIC");
+        File::open(root.join(file))
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+    }
+    for file in [
+        "crash-reports/a.txt",
+        "crash-reports/b.txt",
+        "crash-reports/c.txt",
+        "hs_err_pid0010.log",
+        "logs/hs_err_pid0011.log",
+    ] {
+        put(root, file, "RECENT_DIAGNOSTIC");
+    }
+    put(root, "mods/enabled.jar", [1, 2, 3]);
+    put(root, "mods/disabled.jar.disabled", [1, 2]);
+    put(root, "mods/readme.txt", []);
+    let redactor = Redactor::with_home("");
+    let result = export_redacted_crash_bundle(&request(root, &redactor), &redactor).unwrap();
+    assert_eq!(result.file_count, 8);
+    let files = unzip(&result.output_zip_path);
+    assert!(!files.values().any(|text| text.contains("STALE_DIAGNOSTIC")));
+    assert_eq!(
+        files["mods_list.txt"],
+        "disabled.jar.disabled\t2 B\nenabled.jar\t3 B\n"
+    );
+}
+
+#[test]
+fn byte_and_line_caps_hide_fragments_and_preserve_log_tail() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let mut head = vec![b'a'; (4 * 1024 * 1024) - 12];
+    head.extend(b"\nprivate-boundary-key\nignored remainder");
+    put(root, "crash-reports/crash.txt", &head);
+    let mut tail = File::create({
+        fs::create_dir_all(root.join("logs")).unwrap();
+        root.join("logs/latest.log")
+    })
+    .unwrap();
+    tail.write_all(b"Missing dependency: outside_tail\n")
+        .unwrap();
+    for _ in 0..8 {
+        tail.write_all(&vec![b'x'; 700 * 1024]).unwrap();
+    }
+    tail.write_all(b"\nCaused by: OutOfMemoryError: Java heap space\n")
+        .unwrap();
+    drop(tail);
+    let redactor = Redactor::with_home("");
+    redactor.register("api_key", "private-boundary-key");
+    let req = request(root, &redactor);
+    assert_eq!(req.analysis.findings[0].rule_id, CrashRuleId::HeapOom);
+    assert_eq!(req.analysis.findings.len(), 1);
+    let result = export_redacted_crash_bundle(&req, &redactor).unwrap();
+    let files = unzip(&result.output_zip_path);
+    assert!(!files["crash_and_logs/crash-reports/crash.txt"].contains("private"));
+    assert!(files["crash_and_logs/crash-reports/crash.txt"].contains("<REDACTED:oversized_line>"));
+    assert!(files["crash_and_logs/logs/latest.log"].contains("Java heap space"));
+    assert!(!files["crash_and_logs/logs/latest.log"].contains("outside_tail"));
+}
+
+#[test]
+fn malformed_config_exports_redacted_comments_and_omits_sensitive_sections() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let redactor = Redactor::with_home("");
+    put(root, "instance.toml", "name = [ \"http://user:p@ss@proxy:8080\"\n[\"h\\u006foks\"]\npre_launch = 'SENSITIVE_SCRIPT'\n[account]\noverride_account_id = 'PRIVATE_BINDING'\n");
+    let result = export_redacted_crash_bundle(&request(root, &redactor), &redactor).unwrap();
+    let files = unzip(&result.output_zip_path);
+    let config = &files["instance_safe.toml"];
+    assert!(config.contains("解析失败"));
+    assert!(config.contains("http://<REDACTED:proxy_auth>@proxy:8080"));
+    for secret in ["p@ss", "SENSITIVE_SCRIPT", "PRIVATE_BINDING"] {
+        assert!(!config.contains(secret));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn skips_link_files_and_link_ancestors_and_rejects_invalid_run_id() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempdir().unwrap();
+    let other = tempdir().unwrap();
+    let root = dir.path();
+    put(
+        other.path(),
+        "latest.log",
+        "OutOfMemoryError: Java heap space",
+    );
+    put(other.path(), "crash.txt", "Duplicate mod ID: external");
+    put(other.path(), "example.jar", [1, 2, 3]);
+    symlink(other.path(), root.join("logs")).unwrap();
+    symlink(other.path(), root.join("mods")).unwrap();
+    fs::create_dir(root.join("crash-reports")).unwrap();
+    symlink(
+        other.path().join("crash.txt"),
+        root.join("crash-reports/crash.txt"),
+    )
+    .unwrap();
+    let redactor = Redactor::with_home("");
+    let req = request(root, &redactor);
+    assert!(req.analysis.findings.is_empty());
+    let result = export_redacted_crash_bundle(&req, &redactor).unwrap();
+    assert_eq!(result.file_count, 3);
+    let mut input = input(root);
+    input.run_id = Some("..\\outside".to_owned());
+    assert_eq!(
+        analyze_crash(&input, &redactor).unwrap_err().code,
+        crate::error::ErrorCode::InvalidParams
+    );
+}
+
+#[test]
+fn zip_publish_error_cleans_same_directory_temporary_file() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let redactor = Redactor::with_home("");
+    let req = request(root, &redactor);
+    fs::create_dir(&req.output_zip_path).unwrap();
+    assert!(export_redacted_crash_bundle(&req, &redactor).is_err());
+    assert_eq!(fs::read_dir(root).unwrap().count(), 1);
+    assert!(req.output_zip_path.is_dir());
+}
