@@ -110,6 +110,17 @@ impl SnapshotManager {
         inspect_sources(root, &manifest, trash, self.db.as_deref())
     }
 
+    /// 在调用方持实例写锁时安全删除单份轻快照（拒绝存在未完成事务或软链篡改）。
+    pub fn delete_snapshot(&self, root: &Path, snapshot_id: &str) -> DmcResult<()> {
+        super::validate_id(snapshot_id)?;
+        require_idle(root)?;
+        let snapshots = Rc::new(metadata(root)?).child("snapshots")?;
+        let dir = snapshots.child(snapshot_id)?;
+        let _manifest = read_manifest(&dir, snapshot_id)?;
+        drop(dir);
+        snapshots.remove_dir_tree_bound(snapshot_id)
+    }
+
     /// 在实例写锁内完整回滚，并推进当前修订号。
     pub async fn rollback_snapshot(
         &self,

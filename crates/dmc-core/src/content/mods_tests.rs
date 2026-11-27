@@ -154,6 +154,14 @@ fn update_plan_keeps_local_only_and_requires_current_file_hash_and_project() {
         sha1: String::new(),
         sha512: sha.into(),
         modified_at: None,
+        mod_id: None,
+        display_name: None,
+        version: None,
+        description: None,
+        authors: Vec::new(),
+        icon_data_url: None,
+        mcmod_url: None,
+        modrinth_url: None,
     };
     let installed = [
         entry("old.jar.disabled", &first),
@@ -199,6 +207,14 @@ fn newer_mod_with_multiple_non_primary_jars_needs_manual_selection() {
         sha1: String::new(),
         sha512: installed_sha.clone(),
         modified_at: None,
+        mod_id: None,
+        display_name: None,
+        version: None,
+        description: None,
+        authors: Vec::new(),
+        icon_data_url: None,
+        mcmod_url: None,
+        modrinth_url: None,
     };
     let current = version(
         "project",

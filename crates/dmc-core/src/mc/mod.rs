@@ -17,6 +17,8 @@ pub mod launcher;
 pub mod loaders;
 /// 官方版本清单与库坐标。
 pub mod manifest;
+/// 本地整合包解析与安全解包（Modrinth / CurseForge / MCBBS / MultiMC）。
+pub mod modpack;
 /// 共享公共池与文件完整性检查。
 pub mod pool;
 /// 版本清单的运行规则求值。
@@ -37,10 +39,11 @@ pub use launcher::{
 };
 /// 加载器实现与版本匹配函数。
 pub use loaders::{
-    forge_matches_mc_version, neoforge_matches_mc_version, parse_forge_promotions_versions,
-    parse_maven_metadata_versions, FabricLoader, ForgeLoader, NeoForgeLoader, QuiltLoader,
-    VanillaLoader, FABRIC_MAVEN_BASE_URL, FABRIC_META_BASE_URL, FORGE_MAVEN_BASE_URL,
-    FORGE_PROMOTIONS_URL, NEOFORGE_MAVEN_BASE_URL, QUILT_MAVEN_BASE_URL, QUILT_META_BASE_URL,
+    filter_neoforge_versions, forge_matches_mc_version, neoforge_matches_mc_version,
+    parse_forge_promotions_versions, parse_maven_metadata_versions, FabricLoader, ForgeLoader,
+    NeoForgeLoader, QuiltLoader, VanillaLoader, FABRIC_MAVEN_BASE_URL, FABRIC_META_BASE_URL,
+    FORGE_MAVEN_BASE_URL, FORGE_PROMOTIONS_URL, NEOFORGE_MAVEN_BASE_URL, QUILT_MAVEN_BASE_URL,
+    QUILT_META_BASE_URL,
 };
 /// 版本清单模型与解析辅助。
 pub use manifest::{

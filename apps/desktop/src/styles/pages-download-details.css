@@ -1,0 +1,49 @@
+/** 锁定稿的下载详情、版本条目与安装步骤。 */
+.dl-head-card {display:flex;align-items:center;gap:13px;padding-bottom:11px;border-bottom:1px solid var(--rule-soft);flex:none}
+.dl-head-card h2 {margin:0;font-size:24px;line-height:1.15}
+.dl-head-card .micro {display:block;margin-top:3px}
+.dl-field {display:flex;flex-direction:column;gap:5px;flex:none}
+.dl-field label {font-size:13px;font-weight:700;color:var(--ink-muted)}
+.dl-field input {min-height:36px!important;height:36px;padding:6px 11px!important;font-size:14.5px!important;font-family:"IBM Plex Mono",ui-monospace,monospace}
+.loader-grid {display:grid;grid-template-columns:1fr 1fr;gap:8px;flex:none}
+.loader-card {position:relative;display:flex;align-items:center;gap:10px;padding:9px 11px;border:1.5px solid var(--rule-soft);border-radius:6px;background:var(--surface-1);text-align:left;transition:border-color .12s,background .12s}
+.loader-card:hover {border-color:var(--ink);background:var(--surface-3)}
+.loader-card.sel {border-color:var(--sig);background:var(--surface-2);box-shadow:inset 3px 0 var(--sig)}
+.loader-card.full {grid-column:1/-1}
+.loader-card b {display:block;font-size:14px;line-height:1.2}
+.loader-card small {display:block;font-size:12px;color:var(--ink-muted);margin-top:2px}
+.loader-card .sel-dot {margin-left:auto;width:7px;height:7px;background:var(--sig);flex:none}
+.dl-extras {display:flex;flex-direction:column;gap:7px;flex:none}
+.dl-check-row {display:flex;align-items:center;gap:10px;padding:8px 11px;border:1px solid var(--rule-soft);border-radius:5px;background:var(--surface-2);cursor:pointer;font-size:13.5px}
+.dl-check-row:hover {border-color:var(--rule-strong)}
+.dl-check-row small {color:var(--ink-muted);font-size:12px;margin-left:auto}
+.dl-spec-grid {display:grid;grid-template-columns:1fr 1fr;gap:6px 14px;padding:10px 12px;background:var(--surface-2);border:1px solid var(--rule-soft);border-radius:5px;flex:none}
+.dl-spec-cell span {display:block;font-size:11.5px;color:var(--ink-muted)}
+.dl-spec-cell b {display:block;font:600 13px/1.35 "IBM Plex Mono",ui-monospace,monospace;margin-top:2px}
+.dl-tagbar {display:flex;align-items:center;gap:6px;margin-top:9px;margin-bottom:6px;flex:none;flex-wrap:wrap}
+.dl-tag-chip {height:30px;padding:0 11px;border:1.5px solid var(--rule-soft);border-radius:6px;font-size:13px;font-weight:700;color:var(--ink-muted);display:inline-flex;align-items:center;justify-content:center;white-space:nowrap}
+.dl-tag-chip:hover {border-color:var(--ink);color:var(--ink)}
+.dl-tag-chip.sel {border-color:var(--sig);color:var(--sig);background:var(--surface-2)}
+.resource-row {display:grid!important;grid-template-columns:42px 1fr auto!important;align-items:center;gap:13px!important;padding:11px 12px!important}
+.resource-row-main {min-width:0}
+.resource-row-main strong {display:block;font-size:15.5px;line-height:1.25}
+.resource-row-main .row-desc {display:block;font-size:13px;color:var(--ink-muted);margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.resource-row-right {display:flex;flex-direction:column;align-items:flex-end;gap:5px;flex:none}
+.compat-tag {font:700 11.5px/1 "IBM Plex Mono",monospace;padding:3px 7px;border-radius:3px;border:1px solid currentColor;white-space:nowrap}
+.compat-tag.ok {color:var(--ok);background:var(--ok-bg)}
+.compat-tag.warn {color:var(--warn);background:var(--warn-bg)}
+.compat-tag.bad {color:var(--danger);background:var(--danger-bg)}
+.compat-tag.info {color:var(--sig);background:var(--surface-2)}
+.dl-rel-list {display:flex;flex-direction:column;gap:6px;flex:none}
+.dl-rel-item {display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 11px;border:1.5px solid var(--rule-soft);border-radius:5px;background:var(--surface-1);text-align:left;transition:border-color .12s,background .12s}
+.dl-rel-item:hover {border-color:var(--ink);background:var(--surface-3)}
+.dl-rel-item.sel {border-color:var(--sig);background:var(--surface-2);box-shadow:inset 3px 0 var(--sig)}
+.dl-rel-item b {font:700 13.5px/1.2 "IBM Plex Mono",monospace}
+.dl-rel-item small {display:block;font-size:12px;color:var(--ink-muted);margin-top:2px}
+.dl-steps {display:flex;flex-direction:column;gap:8px;flex:none}
+.dl-step-item {display:flex;align-items:flex-start;gap:10px;padding:9px 11px;background:var(--surface-2);border:1px solid var(--rule-soft);border-radius:5px}
+.dl-step-num {font:700 12px/1 "IBM Plex Mono",monospace;color:var(--sig);padding-top:2px;flex:none}
+.dl-step-item b {display:block;font-size:13.5px;line-height:1.25}
+.dl-step-item small {display:block;font-size:12px;color:var(--ink-muted);margin-top:2px}
+.btn-blocked:disabled {border:1.5px dashed var(--rule-strong);background:var(--surface-2);color:var(--ink-muted);border-radius:10px;min-height:46px;width:100%;opacity:1;font-size:15px}
+.d-detail .cta {width:100%;margin-top:auto}.d-detail .tail {margin-top:auto;flex:none}

@@ -4,6 +4,7 @@ use crate::error::DmcResult;
 use crate::storage::{AppDb, ZhModRecord, ZhModSearchHit};
 
 // 手工整理项目名称与公开百科编号，仅收录名称、别名和标识。
+#[rustfmt::skip]
 const RECORDS: &[(&str, i64, &str, &str, &str)] = &[
     ("create", 2021, "Create", "机械动力", "jxdl 齿轮"),
     ("sodium", 2785, "Sodium", "钠", "na 渲染优化"),
@@ -159,6 +160,44 @@ const RECORDS: &[(&str, i64, &str, &str, &str)] = &[
     ),
     ("balm", 4485, "Balm", "Balm 前置库", "qzk balm"),
     ("chunky", 6239, "Chunky", "区块预生成", "qkysc 预生成"),
+    ("continuity", 5074, "Continuity", "连接纹理", "ljwl 玻璃连接"),
+    ("lambdynamiclights", 3098, "LambDynamicLights", "动态光源", "dtgy 手持光源"),
+    ("simple-voice-chat", 4820, "Simple Voice Chat", "简单语音聊天", "yylt 语音"),
+    ("distanthorizons", 5736, "Distant Horizons", "遥远的地平线", "yydpx lod 视距"),
+    ("xaeros-world-map", 1702, "Xaero's World Map", "Xaero 的世界地图", "sjdt 世界地图"),
+    ("3dskinlayers", 4880, "3D Skin Layers", "3D 皮肤层", "3dpfc 立体皮肤"),
+    ("entitytexturefeatures", 6493, "Entity Texture Features", "实体纹理特性", "etf 实体贴图"),
+    ("entity-model-features", 9048, "Entity Model Features", "实体模型特性", "emf 实体模型"),
+    ("waystones", 1126, "Waystones", "传送石碑", "cssb 传送点"),
+    ("sophisticated-backpacks", 3452, "Sophisticated Backpacks", "精妙背包", "jmbb 背包"),
+    ("fallingtree", 2955, "FallingTree", "连锁砍树", "lsks 砍树"),
+    ("zoomify", 6506, "Zoomify", "视角缩放", "sjsf 望远镜放大"),
+    ("sound-physics-remastered", 5645, "Sound Physics Remastered", "真实物理声效重制", "wlsx 回声"),
+    ("eating-animation", 4642, "Eating Animation", "进食动画", "jsdh 吃东西"),
+    ("not-enough-animations", 5541, "Not Enough Animations", "更多人物动作", "gdrwdz 动作"),
+    ("controlling", 2059, "Controlling", "按键冲突优化", "ajct 按键搜索"),
+    ("clumps", 1597, "Clumps", "经验球合并", "jyqhb 经验优化"),
+    ("carry-on", 1323, "Carry On", "搬运", "by 搬箱子"),
+    ("natures-compass", 1168, "Nature's Compass", "自然罗盘", "zrlp 群系指南针"),
+    ("explorers-compass", 4082, "Explorer's Compass", "探险家指南针", "txjznz 结构指南针"),
+    ("better-combat", 7488, "Better Combat", "更好的战斗", "ghdzd 战斗动作"),
+    ("supplementaries", 3580, "Supplementaries", "锦致装饰", "jzzs 装饰"),
+    ("quark", 533, "Quark", "夸克", "kk 原版拓展"),
+    ("biomes-o-plenty", 50, "Biomes O' Plenty", "超多生物群系", "cdswqx bop"),
+    ("terralith", 6278, "Terralith", "泰拉地形", "tldx 地形生成 数据包"),
+    ("tectonic", 9743, "Tectonic", "板块构造地形", "bkgz 山脉地形 数据包"),
+    ("dungeons-and-taverns", 10437, "Dungeons and Taverns", "地牢与酒馆", "dlyjg 结构 数据包"),
+    ("towns-and-towers", 7265, "Towns and Towers", "城镇与高塔", "czygt 村庄 数据包"),
+    ("incendium", 6279, "Incendium", "炽热下界", "crxj 下界地形 数据包"),
+    ("nullscape", 6280, "Nullscape", "虚无末地", "xwmd 末地地形 数据包"),
+    ("veinminer", 12989, "VeinMiner", "连锁挖矿", "lswk 连锁挖矿 数据包"),
+    ("complementary-reimagined", 8566, "Complementary Shaders - Reimagined", "互补光影 · 重构", "hbgy 光影"),
+    ("complementary-unbound", 8566, "Complementary Shaders - Unbound", "互补光影 · 无界", "hbgy 无界光影"),
+    ("bsl-shaders", 4039, "BSL Shaders", "BSL 光影", "bsl 光影"),
+    ("photon-shader", 11938, "Photon Shaders", "光子光影", "gzgy 光影"),
+    ("fresh-animations", 5546, "Fresh Animations", "鲜活动画", "xhdh 实体动画 资源包"),
+    ("bare-bones", 4895, "Bare Bones", "极简材质", "jjcz 官方宣传片 资源包"),
+    ("fabulously-optimized", 5094, "Fabulously Optimized", "极致优化整合包", "jzyh fo 整合包"),
 ];
 
 /// 返回随程序分发的中文词典快照。
@@ -172,14 +211,14 @@ pub fn builtin_zh_mod_records() -> Vec<ZhModRecord> {
             en_name: en.into(),
             zh_name: zh.into(),
             aliases: format!("{aliases} {slug}"),
-            updated_at: "2026-11-25T00:00:00Z".into(),
+            updated_at: "2026-11-26T00:00:00Z".into(),
         })
         .collect()
 }
 
-/// 在空词典上灌入内置记录，返回写入条数。
+/// 在空词典或旧版词典上灌入内置记录，返回写入条数。
 pub fn seed_builtin_zh_index(db: &AppDb) -> DmcResult<usize> {
-    if db.zh_mod_count()? != 0 {
+    if db.zh_mod_count()? >= RECORDS.len() {
         return Ok(0);
     }
     db.upsert_zh_mod_batch(&builtin_zh_mod_records())

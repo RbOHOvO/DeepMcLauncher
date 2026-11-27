@@ -93,15 +93,27 @@ pub(super) async fn resolve_mod_download(
         .as_deref()
         .map(str::trim)
         .filter(|id| !id.is_empty());
-    let versions = if version_id.is_some() {
-        ctx.core()
-            .modrinth_client()
-            .list_project_versions(proj, &[], &[], ctx.cancel.clone())
-            .await?
+    let versions = if let Some(vid) = version_id {
+        // 优先命中详情抽屉刚拉取的兼容版本缓存，实现点击「安装」0ms 零额外元数据请求。
+        if let Some(cached) = ctx
+            .core()
+            .peek_cached_modrinth_versions(
+                proj,
+                &[game.loader],
+                std::slice::from_ref(&game.mc_version),
+            )
+            .await
+            .filter(|list| list.iter().any(|v| v.id == vid))
+        {
+            cached
+        } else {
+            ctx.core()
+                .list_modrinth_versions_cached(proj, &[], &[], ctx.cancel.clone())
+                .await?
+        }
     } else {
         ctx.core()
-            .modrinth_client()
-            .list_project_versions(
+            .list_modrinth_versions_cached(
                 proj,
                 &[game.loader],
                 std::slice::from_ref(&game.mc_version),

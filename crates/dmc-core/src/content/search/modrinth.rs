@@ -107,23 +107,34 @@ impl ModrinthClient {
         }
     }
 
+    /// 根据文本、分类、排序与分页条件查询市场项目列表（含总数）。
+    pub async fn search_projects_page(
+        &self,
+        req: &ContentSearchRequest,
+        cancel: CancellationToken,
+    ) -> DmcResult<SearchResponse> {
+        check_cancel(&cancel)?;
+        if req.limit == 0 {
+            return Ok(SearchResponse::default());
+        }
+        let params = [
+            ("query", req.query.clone()),
+            ("facets", build_modrinth_facets(req).to_string()),
+            ("index", resolve_modrinth_index(req).to_owned()),
+            ("offset", req.offset.to_string()),
+            ("limit", req.limit.min(100).to_string()),
+        ];
+        let request = self.http.get(self.endpoint(&["search"])?).query(&params);
+        self.send::<SearchResponse>(request, cancel).await
+    }
+
     /// 根据文本和兼容条件查询市场项目。
     pub async fn search_projects(
         &self,
         req: &ContentSearchRequest,
         cancel: CancellationToken,
     ) -> DmcResult<Vec<ContentSearchHit>> {
-        check_cancel(&cancel)?;
-        if req.limit == 0 {
-            return Ok(Vec::new());
-        }
-        let params = [
-            ("query", req.query.clone()),
-            ("facets", build_modrinth_facets(req).to_string()),
-            ("limit", req.limit.min(100).to_string()),
-        ];
-        let request = self.http.get(self.endpoint(&["search"])?).query(&params);
-        Ok(self.send::<SearchResponse>(request, cancel).await?.hits)
+        Ok(self.search_projects_page(req, cancel).await?.hits)
     }
 
     /// 按 ID 或 slug 获取项目详情。
@@ -262,10 +273,20 @@ pub(super) fn nullable_text<'de, D: Deserializer<'de>>(
 }
 
 /// 搜索项目列表响应。
-#[derive(Deserialize)]
-pub(crate) struct SearchResponse {
+#[derive(Default, Deserialize)]
+pub struct SearchResponse {
     /// 当前页项目列表。
-    pub(crate) hits: Vec<ContentSearchHit>,
+    #[serde(default)]
+    pub hits: Vec<ContentSearchHit>,
+    /// 符合条件的远端总项目数。
+    #[serde(default)]
+    pub total_hits: usize,
+    /// 远端返回的偏移量。
+    #[serde(default)]
+    pub offset: usize,
+    /// 远端返回的页大小。
+    #[serde(default)]
+    pub limit: usize,
 }
 
 fn parse<T: DeserializeOwned>(response: &str) -> DmcResult<T> {
@@ -288,17 +309,58 @@ pub fn parse_modrinth_hash_map(response: &str) -> DmcResult<BTreeMap<String, Mod
     parse(response)
 }
 
-/// 构造游戏版本、加载器、项目类型之间按 AND 组合的 facets。
+/// 将筛选排序映射为 Modrinth `index`：综合排序无关键词时采用高人气收藏推荐（对齐 PCL 推荐逻辑），有关键词时按相关性排序。
+pub fn resolve_modrinth_index(req: &ContentSearchRequest) -> &'static str {
+    match req.sort.as_deref().map(str::trim) {
+        Some("downloads") => "downloads",
+        Some("updated") => "updated",
+        Some("newest") => "newest",
+        Some("follows") => "follows",
+        _ if req.query.trim().is_empty() => "follows",
+        _ => "relevance",
+    }
+}
+
+/// 判断当前是否为 PCL 风格「无关键词默认综合推荐模组」模式：排除纯前置库，优先展示可玩高人气模组。
+fn is_default_mod_recommendation(req: &ContentSearchRequest) -> bool {
+    matches!(
+        req.sort.as_deref().map(str::trim),
+        None | Some("" | "default" | "relevance")
+    ) && req.project_type.as_deref() == Some("mod")
+        && req.query.trim().is_empty()
+        && req.category.as_deref().is_none_or(|c| c.trim().is_empty())
+        && req.extra_categories.iter().all(|c| c.trim().is_empty())
+}
+
+/// 构造游戏版本、加载器、分类与项目类型之间按 AND 组合的 facets。
 pub fn build_modrinth_facets(req: &ContentSearchRequest) -> serde_json::Value {
+    fn trimmed(opt: &Option<String>) -> Option<&str> {
+        opt.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    }
     let mut filters = Vec::new();
-    if let Some(version) = &req.mc_version {
+    if let Some(version) = trimmed(&req.mc_version) {
         filters.push([format!("versions:{version}")]);
     }
     if let Some(loader) = req.loader {
         filters.push([format!("categories:{loader}")]);
     }
-    if let Some(kind) = &req.project_type {
+    if let Some(category) = trimmed(&req.category) {
+        filters.push([format!("categories:{category}")]);
+    }
+    for extra in req
+        .extra_categories
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        filters.push([format!("categories:{extra}")]);
+    }
+    if let Some(kind) = trimmed(&req.project_type) {
         filters.push([format!("project_type:{kind}")]);
+    }
+    if is_default_mod_recommendation(req) {
+        filters.push(["categories!=library".to_owned()]);
     }
     json!(filters)
 }

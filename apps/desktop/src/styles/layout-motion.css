@@ -1,0 +1,241 @@
+/** 锁定稿的构造主义转场、壁纸视差与常驻微动效。 */
+/* Smooth keep-alive page transition (zero ghosting, zero text displacement, zero button flicker) */
+@keyframes dmc-fade-in {
+  from { opacity:.86 }
+  to   { opacity:1 }
+}
+@keyframes dmc-page-in {
+  from { opacity:.82 }
+  to   { opacity:1 }
+}
+@keyframes dmc-underline-in {
+  from { transform:scaleX(.35) }
+  to   { transform:scaleX(1) }
+}
+@keyframes dmc-surface-pop {
+  from { opacity:0; transform:scale(.985) }
+  to   { opacity:1; transform:scale(1) }
+}
+.page {
+  opacity:1;
+  visibility:visible;
+}
+.page.page-active {
+  animation:dmc-page-in 100ms ease-out backwards;
+}
+#home.page-active {
+  animation:none;
+}
+.page.page-hidden {
+  opacity:0;
+  visibility:hidden;
+  pointer-events:none;
+  animation:none;
+}
+.tab-fade,.settings-workspace .st-canvas { animation:dmc-fade-in 100ms ease-out backwards }
+.tab.sel::after,.st-tabs button[aria-pressed="true"]::after {
+  transform-origin:left center;
+  animation:dmc-underline-in 180ms cubic-bezier(.22,1,.36,1) backwards;
+}
+.sw-menu,.a-sess-menu,.pop,#shot-modal {
+  transform-origin:top center;
+  animation:dmc-surface-pop 120ms cubic-bezier(.22,1,.36,1) backwards;
+}
+.btn,.cta,.pcl-btn,.catalog-entry,.flat,.st-choice,.st-palette,.a-sess-row {
+  transition:background-color 120ms ease,border-color 120ms ease,color 120ms ease;
+}
+.toggle span { transition:background-color 160ms ease,color 160ms ease }
+.cross { transition:transform 200ms cubic-bezier(.22,1,.36,1) }
+.cross.tick { transform:translate(-50%,-50%) rotate(90deg) }
+.cross.cross-r.tick, #home > .cross[style*="right:"].tick { transform:translateY(-50%) rotate(90deg) }
+/* Flat screen tints for the layered home prints. */
+#dmc-hero-sculpture {
+  shape-rendering:geometricPrecision;
+  contain:layout paint style;
+  isolation:isolate;
+  transform:translateZ(0);
+  z-index:0;
+  --wp-light:var(--paper); --wp-dark:var(--ink); --wp-rule:var(--ink);
+  --wp-accent:var(--sig); --wp-rim:none;
+  --wp-facet:color-mix(in srgb,var(--wp-dark),var(--wp-light) 9%);
+  --wp-fold:color-mix(in srgb,var(--wp-dark),var(--wp-light) 16%);
+  --wp-lid:color-mix(in srgb,var(--wp-light),var(--wp-accent) 7%);
+  --wp-violet-lit:color-mix(in srgb,var(--wp-accent),var(--wp-light) 21%);
+  --wp-violet-fold:color-mix(in srgb,var(--wp-accent),var(--wp-dark) 29%);
+  --wp-violet-shadow:color-mix(in srgb,var(--wp-accent),var(--wp-dark) 58%);
+  --wp-redshade:color-mix(in srgb,var(--wp-accent),var(--wp-dark) 13%);
+}
+:root[data-theme="oled-cobalt"] #dmc-hero-sculpture { --wp-graphite:#1B1E2A }
+:root[data-theme="oled-emerald"] #dmc-hero-sculpture { --wp-graphite:#16221B }
+:root[data-theme="oled-purple"] #dmc-hero-sculpture { --wp-graphite:#241D30; --wp-seam-strength:72% }
+:root[data-theme="oled-vermilion"] #dmc-hero-sculpture { --wp-graphite:#241A1A }
+:root[data-theme="oled-ochre"] #dmc-hero-sculpture { --wp-graphite:#221E18 }
+
+:root[data-theme^="oled-"] #dmc-hero-sculpture {
+  --wp-dark:var(--wp-graphite); --wp-light:var(--ink); --wp-rule:var(--ink);
+  --sculpt-seam:color-mix(in srgb,var(--ink) var(--wp-seam-strength,52%),transparent);
+  --wp-rim:var(--sculpt-seam);
+}
+[data-plate="blaze-head"], .st-print[data-print="ochre"] { --blaze-eye:#171411 }
+:root[data-theme="oled-ochre"] [data-plate="blaze-head"], .st-print[data-print="ochre"][data-mode="oled"] { --blaze-eye:#000 }
+.st-print[data-print="ochre"][data-mode="oled"] { --em-dark:#221E18 }
+.nether-joint { stroke:var(--wp-light); stroke-width:1.65; stroke-linejoin:bevel }
+.nether-fragment { stroke:var(--wp-rule); stroke-width:.7; stroke-linejoin:bevel }
+.wp-rim { stroke:var(--wp-rim); stroke-width:.8; stroke-linejoin:bevel; paint-order:stroke fill }
+.st-print { background:var(--paper); overflow:hidden; --em-dark:var(--ink); --em-rim:none; --em-light:var(--paper); --em-facet:color-mix(in srgb,var(--em-dark),var(--em-light) 17%); --em-eye:color-mix(in srgb,var(--sig),white 36%) }
+.st-print[data-mode="oled"] { --wp-graphite:color-mix(in srgb,#1B1C20,var(--sig) 8%); --em-dark:var(--wp-graphite); --em-rim:#AAA7AD; --em-light:var(--ink) }
+.st-print[data-print="cobalt"][data-mode="oled"] { --em-dark:#1B1E2A }
+.st-print .em-dark { fill:var(--em-dark); stroke:var(--em-rim); stroke-width:.7; stroke-linejoin:miter; paint-order:stroke fill }
+@media (hover:hover) and (pointer:fine) and (prefers-reduced-motion:no-preference) {
+  :root:not([data-reduce="on"]) #dmc-hero-sculpture .sc-layer {
+    translate:calc(var(--plate-x,0px) * var(--d)) calc(var(--plate-y,0px) * var(--d));
+    transition:translate 220ms cubic-bezier(.22,1,.36,1);
+  }
+  #dmc-hero-sculpture [data-axis="x"], #dmc-hero-sculpture [data-axis="diag"] { --plate-x:var(--pointer-x,0px) }
+  #dmc-hero-sculpture [data-axis="y"], #dmc-hero-sculpture [data-axis="diag"] { --plate-y:var(--pointer-y,0px) }
+}
+.sc-layer { shape-rendering:geometricPrecision }
+#dmc-hero-sculpture .sc-layer[data-depth="1"] { --d:1 }
+#dmc-hero-sculpture .sc-layer[data-depth="2"] { --d:2 }
+#dmc-hero-sculpture .sc-layer[data-depth="3"] { --d:3 }
+#dmc-hero-sculpture .sc-layer[data-depth="4"] { --d:4 }
+#dmc-hero-sculpture .sc-layer[data-depth="5"] { --d:5 }
+#dmc-hero-sculpture .sc-layer[data-axis="x"]    { --sc-dx:22px; --sc-dy:0px }
+#dmc-hero-sculpture .sc-layer[data-axis="y"]    { --sc-dx:0px;  --sc-dy:18px }
+#dmc-hero-sculpture .sc-layer[data-axis="diag"] { --sc-dx:20px; --sc-dy:-12px }
+@keyframes dmc-layer-register {
+  from { opacity:.01; transform:translate(var(--sc-dx,16px),var(--sc-dy,0px)) }
+  to   { opacity:1;   transform:translate(0,0) }
+}
+#dmc-hero-sculpture.wall-enter .sc-layer {
+  animation:dmc-layer-register 240ms cubic-bezier(.22,1,.36,1) backwards;
+  animation-delay:calc((var(--d,1) - 1) * 28ms);
+}
+@keyframes dmc-index-stamp {
+  from { opacity:.72 }
+  to   { opacity:1 }
+}
+.index.stamp-enter { animation:dmc-index-stamp 120ms ease-out backwards }
+#dmc-hero-sculpture.ver-shift .sc-layer[data-axis="x"]    { --sc-dx:8px; --sc-dy:0px }
+#dmc-hero-sculpture.ver-shift .sc-layer[data-axis="y"]    { --sc-dx:0px; --sc-dy:6px }
+#dmc-hero-sculpture.ver-shift .sc-layer[data-axis="diag"] { --sc-dx:7px; --sc-dy:-4px }
+@keyframes dmc-layer-shift {
+  from { transform:translate(var(--sc-dx,6px),var(--sc-dy,0px)) }
+  to   { transform:translate(0,0) }
+}
+#dmc-hero-sculpture.ver-shift .sc-layer {
+  animation:dmc-layer-shift 240ms cubic-bezier(.22,1,.36,1) backwards;
+  animation-delay:calc((var(--d,1) - 1) * 22ms);
+}
+
+  /* Content-matched subtle ambient micro-motion (2D vector transforms avoid WebKit 1x bitmap rasterization on scaled SVG) */
+  #dmc-hero-sculpture .amb { transform-box: fill-box; }
+  #sheet:not([data-mode="home"]) #dmc-hero-sculpture .amb { animation-play-state: paused !important; }
+
+  /* 1. Cobalt (深蓝领航): gentle wind sway on hair, calm breathing, micro-gravity cubes, soft beacon pulse */
+  @keyframes dmc-amb-hair {
+    0%, 100% { transform: translate(0, 0) rotate(0deg); }
+    50%      { transform: translate(2.2px, 1.4px) rotate(-0.55deg); }
+  }
+  @keyframes dmc-amb-nav {
+    0%, 100% { transform: translate(0, 0); }
+    50%      { transform: translate(0, -2.0px); }
+  }
+  @keyframes dmc-amb-cube {
+    0%, 100% { transform: translate(0, 0); }
+    50%      { transform: translate(0, -4.2px); }
+  }
+  @keyframes dmc-amb-beacon {
+    0%, 100% { opacity: 1; }
+    50%      { opacity: .52; }
+  }
+  #dmc-hero-sculpture .amb-hair   { transform-origin: 36% 18%; animation: dmc-amb-hair 7.4s ease-in-out infinite; }
+  #dmc-hero-sculpture .amb-nav    { animation: dmc-amb-nav 6.8s ease-in-out infinite; }
+  #dmc-hero-sculpture .amb-cube   { animation: dmc-amb-cube var(--dur, 5.6s) ease-in-out var(--del, 0s) infinite; }
+  #dmc-hero-sculpture .amb-beacon { animation: dmc-amb-beacon 3.8s ease-in-out var(--del, 0s) infinite; }
+
+  /* 2. Emerald (苦力怕): calm steady charge-breath on Creeper prism, slow 45° solar drift */
+  @keyframes dmc-amb-creeper {
+    0%, 100% { transform: translate(0, 0) scale(1); }
+    50%      { transform: translate(0, -1.8px) scale(1.007); }
+  }
+  @keyframes dmc-amb-creeper-face {
+    0%, 100% { opacity: 1; }
+    50%      { opacity: .88; }
+  }
+  @keyframes dmc-amb-disc-diag {
+    0%, 100% { transform: translate(0, 0); }
+    50%      { transform: translate(2.0px, -2.0px); }
+  }
+  #dmc-hero-sculpture .amb-creeper      { transform-origin: 50% 62%; animation: dmc-amb-creeper 5.8s ease-in-out infinite; }
+  #dmc-hero-sculpture .amb-creeper-face { animation: dmc-amb-creeper-face 5.8s ease-in-out infinite; }
+  #dmc-hero-sculpture .amb-disc-diag    { animation: dmc-amb-disc-diag 8.2s ease-in-out infinite; }
+
+  /* 3. Purple (潜影贝): authentic subtle lid peek-lift & settle, floating Shulker Bullet cube, gentle sliced disc drift */
+  @keyframes dmc-amb-shulker-lid {
+    0%, 38%, 100% { transform: translate(0, 0); }
+    56%, 72%      { transform: translate(0, -5.2px); }
+  }
+  @keyframes dmc-amb-shulker-bullet {
+    0%, 100% { transform: translate(0, 0); }
+    50%      { transform: translate(0, -4.6px); }
+  }
+  #dmc-hero-sculpture .amb-shulker-lid    { animation: dmc-amb-shulker-lid 7.2s cubic-bezier(.45,.05,.55,.95) infinite; }
+  #dmc-hero-sculpture .amb-shulker-bullet { animation: dmc-amb-shulker-bullet 4.8s ease-in-out -1.1s infinite; }
+
+  /* 4. Vermilion (下界之门): portal energy hum, dimensional rift shimmer, staggered weightless debris blocks */
+  @keyframes dmc-amb-portal {
+    0%, 100% { opacity: 1; }
+    50%      { opacity: .86; }
+  }
+  @keyframes dmc-amb-rift {
+    0%, 100% { transform: translate(0, 0); opacity: 1; }
+    50%      { transform: translate(1.4px, -2.0px); opacity: .82; }
+  }
+  @keyframes dmc-amb-nether-block {
+    0%, 100% { transform: translate(0, 0); }
+    50%      { transform: translate(0, var(--amp, -4.5px)); }
+  }
+  #dmc-hero-sculpture .amb-portal       { animation: dmc-amb-portal 5.4s ease-in-out infinite; }
+  #dmc-hero-sculpture .amb-rift         { animation: dmc-amb-rift 4.6s ease-in-out -0.8s infinite; }
+  #dmc-hero-sculpture .amb-nether-block { animation: dmc-amb-nether-block var(--dur, 5.6s) ease-in-out var(--del, 0s) infinite; }
+
+  /* 5. Ochre (烈焰人): levitating Blaze head, 6 staggered orbiting Blaze rods, warm solar disc breath */
+  @keyframes dmc-amb-blaze-head {
+    0%, 100% { transform: translate(0, 0); }
+    50%      { transform: translate(0, -3.2px); }
+  }
+  @keyframes dmc-amb-blaze-rod {
+    0%, 100% { transform: translate(0, 0); }
+    25%      { transform: translate(var(--ox, 2.0px), var(--oy, -4.4px)); }
+    50%      { transform: translate(0, calc(var(--oy, -4.4px) * 0.4)); }
+    75%      { transform: translate(calc(var(--ox, 2.0px) * -1), var(--oy, -4.4px)); }
+  }
+  @keyframes dmc-amb-solar {
+    0%, 100% { transform: scale(1); }
+    50%      { transform: scale(1.012); }
+  }
+  #dmc-hero-sculpture .amb-blaze-head { animation: dmc-amb-blaze-head 5.2s ease-in-out infinite; }
+  #dmc-hero-sculpture .amb-blaze-rod  { animation: dmc-amb-blaze-rod var(--dur, 5.4s) ease-in-out var(--del, 0s) infinite; }
+  #dmc-hero-sculpture .amb-solar      { transform-origin: 50% 50%; animation: dmc-amb-solar 7.6s ease-in-out infinite; }
+
+:root[data-reduce="on"] .page,
+:root[data-reduce="on"] .tab-fade,
+:root[data-reduce="on"] .settings-workspace .st-canvas,
+:root[data-reduce="on"] .tab.sel::after,
+:root[data-reduce="on"] .st-tabs button[aria-pressed="true"]::after,
+:root[data-reduce="on"] .sw-menu,
+:root[data-reduce="on"] .a-sess-menu,
+:root[data-reduce="on"] .pop,
+:root[data-reduce="on"] #shot-modal,
+:root[data-reduce="on"] #dmc-hero-sculpture .sc-layer,
+:root[data-reduce="on"] #dmc-hero-sculpture .amb,
+:root[data-reduce="on"] .index.stamp-enter { animation:none!important; transition:none!important; clip-path:none!important; transform:none!important }
+@media(prefers-reduced-motion:reduce) {
+  .page, .tab-fade, .settings-workspace .st-canvas, .tab.sel::after, .st-tabs button[aria-pressed="true"]::after,
+  .sw-menu, .a-sess-menu, .pop, #shot-modal, #dmc-hero-sculpture .sc-layer, #dmc-hero-sculpture .amb, .index.stamp-enter {
+    animation:none!important; transition:none!important; clip-path:none!important; transform:none!important;
+  }
+  .cross, .rail-indicator { transition:none!important }
+}
+:root[data-reduce="on"] *,:root[data-reduce="on"] *::before,:root[data-reduce="on"] *::after{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:0s!important;scroll-behavior:auto!important}

@@ -10,6 +10,7 @@ use tokio_util::sync::CancellationToken;
 #[path = "m2_crash.rs"]
 mod crash_ops;
 
+use super::m2_cached::{compute_mods_fingerprint, enrich_installed_mods_zh};
 use super::AppCore;
 use crate::content::inspector::{inspect_instance, InspectInstanceRequest, InspectionReport};
 use crate::content::mods::{
@@ -19,8 +20,8 @@ use crate::content::mods::{
     ModMutationResult,
 };
 use crate::content::search::{
-    search_content_with_zh_index, search_zh_local, seed_builtin_zh_index, ContentSearchOutcome,
-    ContentSearchRequest, ModrinthClient,
+    search_zh_local, seed_builtin_zh_index, ContentSearchOutcome, ContentSearchRequest,
+    ModrinthClient,
 };
 use crate::content::{checked_path, is_link};
 use crate::error::{DmcError, DmcResult};
@@ -32,7 +33,12 @@ use crate::types::SandboxAccessMode;
 impl AppCore {
     /// 若词典为空则导入内置译名，返回本次导入条数。
     pub fn ensure_zh_mod_index_seeded(&self) -> DmcResult<usize> {
-        seed_builtin_zh_index(self.db()?)
+        if self.meta_cache().is_zh_seeded() {
+            return Ok(0);
+        }
+        let inserted = seed_builtin_zh_index(self.db()?)?;
+        self.meta_cache().mark_zh_seeded();
+        Ok(inserted)
     }
 
     /// 查找本地中文与别名词条。
@@ -50,21 +56,29 @@ impl AppCore {
         ModrinthClient::new(self.net_client.current_http())
     }
 
-    /// 查询 Modrinth 市场，以本地词典提供中文反查和断网结果。
+    /// 查询 Modrinth 市场，以本地词典提供中文反查、二级缓存复用和断网结果。
     pub async fn search_content(
         &self,
         req: &ContentSearchRequest,
         cancel: CancellationToken,
     ) -> DmcResult<ContentSearchOutcome> {
-        let db = Arc::clone(self.db()?);
-        m2_blocking(move || seed_builtin_zh_index(&db)).await?;
-        search_content_with_zh_index(self.db()?, &self.modrinth_client(), req, cancel).await
+        self.search_content_cached(req, cancel).await
     }
 
-    /// 读取正式实例配置，在阻塞池中执行三层套娃体检。
+    /// 读取正式实例配置，先比对 `instance.toml` + `mods/` 磁盘指纹命中热缓存，未变动时 0ms 返回；有改动时在阻塞池执行三层套娃体检。
     pub async fn inspect_instance_mods(&self, instance_id: &str) -> DmcResult<InspectionReport> {
-        self.with_inspection(instance_id, |_, request, _| inspect_instance(&request))
-            .await
+        let id_owned = instance_id.to_owned();
+        self.with_inspection(instance_id, move |core, request, toml_fp| {
+            let fp = compute_mods_fingerprint(&toml_fp, &request.mods_dir);
+            if let Some(hit) = core.meta_cache().get_inspection(&id_owned, &fp) {
+                return Ok(hit);
+            }
+            let report = inspect_instance(&request)?;
+            core.meta_cache()
+                .put_inspection(&id_owned, fp, report.clone());
+            Ok(report)
+        })
+        .await
     }
 
     /// 安全读取指定运行的日志尾段，按行再次脱敏后返回。
@@ -86,10 +100,17 @@ impl AppCore {
         .await
     }
 
-    /// 列出实例的已启用和已禁用模组及其文件指纹。
+    /// 列出实例的已启用和已禁用模组、文件指纹、展示名与内嵌图标（自动关联中文词典）。
     pub async fn list_instance_mods(&self, instance_id: &str) -> DmcResult<Vec<InstalledModEntry>> {
         let root = self.m2_root(instance_id)?;
-        m2_blocking(move || list_installed_mods(&root)).await
+        let _ = self.ensure_zh_seeded_fast().await;
+        let db = self.db_opt().cloned();
+        m2_blocking(move || {
+            let mut list = list_installed_mods(&root)?;
+            enrich_installed_mods_zh(db.as_deref(), &mut list);
+            Ok(list)
+        })
+        .await
     }
 
     /// 在实例写锁内切换一个模组的启用状态。
@@ -100,10 +121,13 @@ impl AppCore {
         enable: bool,
     ) -> DmcResult<ModMutationResult> {
         let name = file_name.to_owned();
-        self.with_m2_write(instance_id, move |c| {
-            toggle_mod_file(c.root, c.id, &name, enable, c.snapshots, c.trash, c.db)
-        })
-        .await
+        let res = self
+            .with_m2_write(instance_id, move |c| {
+                toggle_mod_file(c.root, c.id, &name, enable, c.snapshots, c.trash, c.db)
+            })
+            .await;
+        self.meta_cache().invalidate_inspection(instance_id);
+        res
     }
 
     /// 在实例写锁内移除模组并把旧包保留在回收区。
@@ -114,11 +138,14 @@ impl AppCore {
         has_remote_source: bool,
     ) -> DmcResult<ModMutationResult> {
         let name = file_name.to_owned();
-        self.with_m2_write(instance_id, move |c| {
-            let s = has_remote_source;
-            remove_mod_to_trash(c.root, c.id, &name, s, c.snapshots, c.trash, c.db)
-        })
-        .await
+        let res = self
+            .with_m2_write(instance_id, move |c| {
+                let s = has_remote_source;
+                remove_mod_to_trash(c.root, c.id, &name, s, c.snapshots, c.trash, c.db)
+            })
+            .await;
+        self.meta_cache().invalidate_inspection(instance_id);
+        res
     }
 
     /// 体检实例，规划有唯一远端匹配的缺失前置。
@@ -158,7 +185,9 @@ impl AppCore {
                 return Err(DmcError::instance_busy("Missing dependency plan changed"));
             }
         }
-        apply_missing_deps_zero_ai(target, plan, cancel).await
+        let res = apply_missing_deps_zero_ai(target, plan, cancel).await;
+        self.meta_cache().invalidate_inspection(instance_id);
+        res
     }
 
     /// 按实例环境及已安装模组指纹规划批量更新。
@@ -209,7 +238,9 @@ impl AppCore {
                 return Err(DmcError::instance_busy("Mod update plan changed"));
             }
         }
-        apply_batch_mod_updates_zero_ai(target, plan, cancel).await
+        let res = apply_batch_mod_updates_zero_ai(target, plan, cancel).await;
+        self.meta_cache().invalidate_inspection(instance_id);
+        res
     }
 
     /// 校验正式实例的规范路径与目录边界。

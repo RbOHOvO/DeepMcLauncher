@@ -1,0 +1,91 @@
+/** React 壳层新增控件的布局，与锁定稿样式独立维护。 */
+html,body,#sheet { user-select:none; -webkit-user-select:none; cursor:default }
+svg,svg text { user-select:none; -webkit-user-select:none }
+button,a[href],summary,select,input[type="checkbox"],input[type="radio"],input[type="range"],
+[role="button"],.st-check,.wizard-consent,.dl-check-row,.diffrow,.shot-thumb,.pcl-drop { cursor:pointer }
+button:disabled,select:disabled,input:disabled { cursor:default }
+input:not([type="checkbox"],[type="radio"],[type="range"],[type="button"],[type="submit"],[type="reset"]),
+textarea,[contenteditable="true"] { user-select:text; -webkit-user-select:text; cursor:text }
+.virtual-log,.virtual-log-line,.codebox,pre,.st-device-code,.st-path,
+.a-message p,.a-message li,.a-message code,.a-reasoning,.a-artifact pre,#feedback .toast-details {
+  user-select:text; -webkit-user-select:text; cursor:text;
+}
+#l3-modal .target { user-select:all; -webkit-user-select:all; cursor:text }
+#sheet[data-mode="sub"] :is(.rail,.stage) { height:100% }
+#sheet[data-mode="sub"] .dock { visibility:hidden; opacity:0; pointer-events:none }
+.win-drag { position:absolute; left:124px; right:108px; top:0; height:58px; z-index:18; -webkit-app-region:drag }
+#sheet[data-mode="sub"] .win-drag { right:112px; height:78px }
+.win-controls {
+  position:absolute; right:20px; top:41.9px; transform:translateY(-50%); z-index:35;
+  display:flex; align-items:center; gap:10px; -webkit-app-region:no-drag;
+}
+.win-btn {
+  width:34px; height:34px; display:grid; place-items:center;
+  border:1px solid transparent; border-radius:2px; color:var(--ink); background:transparent;
+  transition:background .14s,border-color .14s,color .14s;
+}
+.win-btn svg { width:29px; height:29px; display:block; transition:transform .18s cubic-bezier(.2,.85,.25,1) }
+.win-btn:hover { background:var(--surface-2); border-color:var(--sig); color:var(--sig) }
+.win-btn:focus-visible { outline:2px solid var(--sig); outline-offset:2px }
+.win-btn.win-close:hover { background:var(--danger-bg); border-color:var(--danger); color:var(--danger) }
+.win-btn.win-close:hover svg { transform:rotate(90deg) }
+.dock-actions.no-assistant { grid-template-columns:766fr 392fr }
+#panel[data-panel="account"] { left:44px }
+#quick-label { min-width:0; overflow:hidden; text-overflow:ellipsis; padding:0 8px }
+.account-text { min-width:0 }
+.account-text b { overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+#version-name { overflow:hidden; text-overflow:ellipsis }
+#feedback .close { float:right; margin:-3px -8px 0 12px; line-height:1 }
+#feedback .toast-details { clear:both; color:var(--ink); overflow-wrap:anywhere }
+#feedback .toast-details code { color:var(--danger) }
+#l3-modal .target { max-height:190px; overflow:auto; overflow-wrap:anywhere; white-space:pre-wrap }
+#l3-modal .bar > span { overflow-wrap:anywhere; min-width:0 }
+#l3-modal textarea {
+  border:1.5px solid var(--rule-strong); border-radius:6px; background:transparent; color:var(--ink);
+  padding:6px 13px; font:inherit; resize:vertical;
+}
+#l3-modal textarea:focus-visible { outline:2px solid var(--sig); outline-offset:2px }
+.wizard-layer {
+  position:absolute; inset:0; z-index:20; display:grid; place-items:center; background:rgba(0,0,0,.46);
+}
+.wizard-panel {
+  width:550px; max-height:90%; overflow:auto; outline:none; font-size:16px;
+  padding:22px 26px 24px; border:2px solid var(--ink); background:var(--surface-1);
+}
+.wizard-panel header { padding-bottom:14px; margin-bottom:14px; border-bottom:1.5px solid var(--ink) }
+.wizard-panel form,.wizard-field { display:grid; gap:10px }
+.wizard-panel form { gap:14px }
+.wizard-panel footer { display:flex; justify-content:flex-end; gap:12px }
+.wizard-panel input:not([type="checkbox"]) {
+  width:100%; min-height:36px; padding:6px 13px; border:1.5px solid var(--rule-strong);
+  border-radius:6px; background:var(--surface-1); color:var(--ink);
+}
+.wizard-panel .notice { margin-top:16px; flex-wrap:wrap; overflow-wrap:anywhere }
+.wizard-consent { display:flex; align-items:center; gap:8px }
+.wizard-disks { max-height:138px; overflow:auto; padding:8px 12px; border:1px solid var(--rule-soft) }
+.wizard-disks > div + div { margin-top:5px }
+.wizard-panel code { overflow-wrap:anywhere }
+.shell-page-body { display:grid; grid-template-columns:minmax(0, 1fr); justify-items:start; align-content:start; gap:14px; overflow:auto; padding:20px 0 }
+.shell-version { justify-content:flex-start }
+.shell-project-icon { width:24px; height:24px; flex:none; color:var(--sig) }
+.shell-list-row { width:min(100%, 580px); padding-bottom:8px; border-bottom:1px solid var(--rule-soft) }
+.st-print-host { display:contents }
+.virtual-log {
+  width:100%; border:1px solid var(--rule-soft); background:var(--surface-2); overflow:auto;
+}
+.virtual-log-line { padding:0 12px; line-height:25px; white-space:pre }
+.pack-drop-overlay {
+  position:absolute; inset:0; z-index:48; padding:28px; pointer-events:none;
+  background:color-mix(in srgb, var(--paper) 88%, transparent);
+  display:grid; place-items:center;
+}
+:root[data-theme^="oled"] .pack-drop-overlay { background:rgba(0,0,0,.84) }
+.pack-drop-frame {
+  width:100%; height:100%; border:3px dashed var(--sig); border-radius:12px;
+  background:color-mix(in srgb, var(--surface-1) 92%, transparent); display:flex; flex-direction:column;
+  align-items:center; justify-content:center; gap:14px; color:var(--ink);
+}
+.pack-drop-ico { width:56px; height:56px; color:var(--sig); display:grid; place-items:center }
+.pack-drop-ico svg { width:100%; height:100% }
+.pack-drop-frame strong { font-size:30px; font-weight:800; letter-spacing:-.02em }
+.pack-drop-frame p { font-size:13.5px; color:var(--ink-muted); letter-spacing:.08em }

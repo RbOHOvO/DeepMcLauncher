@@ -14,9 +14,11 @@ mod adapters;
 mod instances;
 mod java_tools;
 mod launch;
+mod m2_cached;
 mod m2_content;
 mod m2_storage;
 mod m3_clones;
+pub(crate) mod meta_cache;
 
 use std::fmt;
 use std::path::PathBuf;
@@ -90,6 +92,7 @@ pub struct AppCore {
     downloader: MultiSourceDownloader,
     instance_locks: InstanceLockManager,
     process_manager: ProcessManager,
+    meta_cache: meta_cache::MetaCache,
     persistent: Option<Arc<PersistentState>>,
 }
 
@@ -178,6 +181,7 @@ impl AppCore {
             downloader,
             instance_locks,
             process_manager,
+            meta_cache: meta_cache::MetaCache::default(),
             persistent: Some(Arc::new(PersistentState {
                 _app_lock: app_lock,
                 paths,
@@ -218,6 +222,7 @@ impl AppCore {
             downloader,
             instance_locks: InstanceLockManager,
             process_manager,
+            meta_cache: meta_cache::MetaCache::default(),
             persistent: None,
         }
     }
@@ -271,6 +276,16 @@ impl AppCore {
     /// 获取单实例/单副本异步锁管理器句柄。
     pub fn instance_locks(&self) -> InstanceLockManager {
         self.instance_locks
+    }
+
+    /// 获取进程内共享的公开元数据二级缓存与单飞合并器。
+    pub(crate) fn meta_cache(&self) -> &meta_cache::MetaCache {
+        &self.meta_cache
+    }
+
+    /// 可选获取持久化数据库引用（非持久化测试核心返回 `None`）。
+    pub(crate) fn db_opt(&self) -> Option<&Arc<AppDb>> {
+        self.persistent.as_ref().map(|p| &p.db)
     }
 
     /// 获取双根目录路径句柄（非持久化模式返回错误）。

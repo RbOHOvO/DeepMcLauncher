@@ -33,9 +33,17 @@ pub struct ContentSearchRequest {
     pub mc_version: Option<String>,
     /// 加载器过滤条件。
     pub loader: Option<LoaderKind>,
-    /// Modrinth 项目类型。
+    /// Modrinth 项目类型（mod / modpack / shader / resourcepack / datapack）。
     pub project_type: Option<String>,
-    /// 最多返回多少条项目记录。
+    /// PCL 风格单选内容分类（如 optimization / technology / worldgen）。
+    pub category: Option<String>,
+    /// 额外分类或引擎标签（如光影引擎 iris / optifine）。
+    pub extra_categories: Vec<String>,
+    /// 排序方式（default / relevance / downloads / updated / newest / follows）。
+    pub sort: Option<String>,
+    /// 分页偏移（从 0 开始）。
+    pub offset: usize,
+    /// 每页返回多少条项目记录。
     pub limit: usize,
 }
 
@@ -46,6 +54,10 @@ impl Default for ContentSearchRequest {
             mc_version: None,
             loader: None,
             project_type: None,
+            category: None,
+            extra_categories: Vec::new(),
+            sort: None,
+            offset: 0,
             limit: 20,
         }
     }
@@ -70,6 +82,18 @@ pub struct ContentSearchHit {
     /// 项目下载数。
     #[serde(default)]
     pub downloads: u64,
+    /// 项目收藏关注数。
+    #[serde(default)]
+    pub follows: u64,
+    /// 展示分类与加载器标签。
+    #[serde(default)]
+    pub display_categories: Vec<String>,
+    /// 声明适配的 Minecraft 版本列表。
+    #[serde(default)]
+    pub versions: Vec<String>,
+    /// 最近更新时间（ISO 8601）。
+    #[serde(default)]
+    pub date_modified: Option<String>,
     /// 项目图标地址。
     #[serde(default)]
     pub icon_url: Option<String>,
@@ -78,21 +102,30 @@ pub struct ContentSearchHit {
     pub mcmod_url: Option<String>,
 }
 
-/// 市场搜索结果、本地词典命中及远端连接状态。
+/// 市场搜索结果、本地词典命中、分页总数及远端连接状态。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ContentSearchOutcome {
-    /// 去重后的 Modrinth 项目。
+    /// 去重后的当前页 Modrinth 项目。
     pub hits: Vec<ContentSearchHit>,
     /// 本地词典候选，未验证远端兼容性。
     pub local_hits: Vec<ZhModSearchHit>,
     /// 至少一次市场查询因网络错误未完成。
     pub offline: bool,
+    /// 远端或聚合后的总命中数（用于分页切页）。
+    #[serde(default)]
+    pub total_hits: usize,
+    /// 本次分页偏移。
+    #[serde(default)]
+    pub offset: usize,
+    /// 本次每页条数。
+    #[serde(default)]
+    pub limit: usize,
 }
 
 const MAX_LOCAL_SLUG_FANOUT: usize = 5;
 const SEARCH_FANOUT_CONCURRENCY: usize = 4;
 
-/// 先反查本地中文/拼音词条、再按有界并发查询市场，保留断网时的本地结果。
+/// 先反查本地中文/拼音词条、再按有界并发查询市场，支持分页与断网保留本地结果。
 pub async fn search_content_with_zh_index(
     db: &AppDb,
     client: &ModrinthClient,
@@ -102,16 +135,15 @@ pub async fn search_content_with_zh_index(
     check_cancel(&cancel)?;
     let limit = req.limit.min(100);
     let trimmed = req.query.trim();
-    let local_hits =
-        if !trimmed.is_empty() && req.project_type.as_deref().is_none_or(|kind| kind == "mod") {
-            let query = trimmed.to_owned();
-            let db = db.clone();
-            tokio::task::spawn_blocking(move || search_zh_local(&db, &query, limit))
-                .await
-                .map_err(|err| DmcError::internal(format!("词典查询任务失败: {err}")))??
-        } else {
-            Vec::new()
-        };
+    let local_hits = if !trimmed.is_empty() {
+        let query = trimmed.to_owned();
+        let db = db.clone();
+        tokio::task::spawn_blocking(move || search_zh_local(&db, &query, limit.max(20)))
+            .await
+            .map_err(|err| DmcError::internal(format!("词典查询任务失败: {err}")))??
+    } else {
+        Vec::new()
+    };
     let mut queries = Vec::new();
     let mut seen_queries = BTreeSet::new();
     for hit in &local_hits {
@@ -130,21 +162,30 @@ pub async fn search_content_with_zh_index(
     {
         queries.push(req.query.clone());
     }
+    // 翻页（offset > 0）时直接按主查询向远端分页，避免多词扇出造成页间重复。
+    if req.offset > 0 && queries.len() > 1 {
+        queries.truncate(1);
+    }
+    let single_query = queries.len() == 1;
     let mut outcome = ContentSearchOutcome {
         hits: Vec::new(),
         local_hits: Vec::new(),
         offline: false,
+        total_hits: 0,
+        offset: req.offset,
+        limit,
     };
     let mut batches: Vec<_> = stream::iter(queries.into_iter().enumerate())
         .map(|(idx, query)| {
             let lookup = ContentSearchRequest {
                 query: query.clone(),
+                offset: if single_query { req.offset } else { 0 },
                 limit,
                 ..req.clone()
             };
             let cancel = cancel.clone();
             async move {
-                let res = client.search_projects(&lookup, cancel).await;
+                let res = client.search_projects_page(&lookup, cancel).await;
                 (idx, query, res)
             }
         })
@@ -154,9 +195,17 @@ pub async fn search_content_with_zh_index(
     batches.sort_by_key(|(idx, _, _)| *idx);
     for (_, query, res) in batches {
         match res {
-            Ok(mut hits) => {
-                hits.sort_by_key(|hit| !hit.slug.eq_ignore_ascii_case(&query));
-                outcome.hits.extend(hits);
+            Ok(mut page) => {
+                if single_query {
+                    outcome.total_hits = page.total_hits.max(page.hits.len());
+                } else {
+                    outcome.total_hits = outcome.total_hits.max(page.total_hits);
+                }
+                if !query.trim().is_empty() {
+                    page.hits
+                        .sort_by_key(|hit| !hit.slug.eq_ignore_ascii_case(&query));
+                }
+                outcome.hits.extend(page.hits);
             }
             Err(error) if error.code == ErrorCode::NetworkError => {
                 outcome.offline = true;
@@ -169,14 +218,19 @@ pub async fn search_content_with_zh_index(
     outcome
         .hits
         .retain(|hit| seen.insert(hit.project_id.clone()));
-    // 把词典明确命中的项目排在各关键词的模糊匹配之前。
-    let slugs: BTreeSet<_> = local_hits
-        .iter()
-        .filter_map(|hit| hit.modrinth_slug.as_deref())
-        .collect();
-    outcome
-        .hits
-        .sort_by_key(|hit| !slugs.contains(hit.slug.as_str()));
+    if !local_hits.is_empty() {
+        // 把词典明确命中的项目排在各关键词的模糊匹配之前。
+        let slugs: BTreeSet<_> = local_hits
+            .iter()
+            .filter_map(|hit| hit.modrinth_slug.as_deref())
+            .collect();
+        outcome
+            .hits
+            .sort_by_key(|hit| !slugs.contains(hit.slug.as_str()));
+    }
+    if !single_query {
+        outcome.total_hits = outcome.hits.len();
+    }
     outcome.hits.truncate(limit);
     if !outcome.hits.is_empty() {
         let db = db.clone();

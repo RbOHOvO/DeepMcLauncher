@@ -59,6 +59,7 @@ pub(in crate::commands) async fn install_java(
             (runtime, install_dir, "adoptium_temurin")
         }
     };
+    ctx.core().meta_cache().invalidate_java();
     Ok(json!({
         "java_path": installed.0.path,
         "install_dir": installed.1,

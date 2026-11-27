@@ -7,6 +7,7 @@ use chrono::Utc;
 use reqwest::StatusCode;
 use serde::Deserialize;
 use serde_json::json;
+use url::Url;
 use uuid::Uuid;
 
 use super::{launch_tokens, MicrosoftAuthProvider, MicrosoftLoginOutcome};
@@ -118,6 +119,7 @@ impl MicrosoftAuthProvider {
         account.ms_client_id = self.client_id.clone();
         account.username = profile.name;
         account.uuid = uuid.simple().to_string();
+        account.skin_url = active_skin_url(&profile.skins);
         account.updated_at = Utc::now().to_rfc3339();
         let tokens = launch_tokens(account.username.clone(), uuid, minecraft.access_token);
 
@@ -328,4 +330,51 @@ struct MinecraftToken {
 struct MinecraftProfile {
     id: String,
     name: String,
+    #[serde(default)]
+    skins: Vec<MinecraftProfileSkin>,
+}
+
+#[derive(Deserialize)]
+struct MinecraftProfileSkin {
+    #[serde(default)]
+    state: Option<String>,
+    url: String,
+}
+
+/// 从正版角色档案提取生效皮肤地址，并将官方纹理站 `http://` 升级为 `https://` 以符合桌面端 CSP。
+fn active_skin_url(skins: &[MinecraftProfileSkin]) -> Option<String> {
+    skins
+        .iter()
+        .find(|skin| {
+            skin.state
+                .as_deref()
+                .is_some_and(|state| state.eq_ignore_ascii_case("ACTIVE"))
+                && normalize_skin_url(&skin.url).is_some()
+        })
+        .or_else(|| {
+            skins
+                .iter()
+                .find(|skin| normalize_skin_url(&skin.url).is_some())
+        })
+        .and_then(|skin| normalize_skin_url(&skin.url))
+}
+
+fn normalize_skin_url(raw: &str) -> Option<String> {
+    let mut url = Url::parse(raw.trim()).ok()?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    match url.scheme() {
+        "https" => Some(url.into()),
+        "http"
+            if url
+                .host_str()
+                .is_some_and(|host| host.eq_ignore_ascii_case("textures.minecraft.net")) =>
+        {
+            url.set_scheme("https").ok()?;
+            Some(url.into())
+        }
+        "http" => Some(url.into()),
+        _ => None,
+    }
 }

@@ -1,0 +1,25 @@
+/** 补齐设置表单、运行时路径和锁定稿分区的局部布局。 */
+.settings-workspace .st-tabs { height: 54px; }
+.settings-workspace .st-lead { margin: 24px 0 14px; }
+.settings-workspace .st-canvas > .st-lead:first-child,
+.settings-workspace .st-columns > section > .st-lead:first-child { margin-top: 18px; }
+.settings-workspace .st-footer { min-height: 38px; }
+.settings-workspace > .st-canvas > .st-shell,
+.settings-workspace > .st-canvas > .st-shell > .st-canvas { display: contents; }
+.settings-workspace > .st-canvas > .st-shell > .st-tabs { display: none; }
+.settings-workspace .st-choice[aria-pressed=true] { box-shadow: none; border-bottom: 3px solid var(--sig); }
+.settings-workspace .st-pill-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.settings-workspace .st-fields { display: grid; gap: 0 16px; grid-template-columns: repeat(2,minmax(0,1fr)); }
+.settings-workspace .st-fields .st-field { margin: 8px 0; }
+.settings-workspace .st-inline { display: flex; align-items: end; gap: 12px; flex-wrap: wrap; }
+.settings-workspace .st-inline .st-field { flex: 1; min-width: 180px; margin: 0; }
+.settings-workspace .st-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+.settings-workspace .st-check { display: flex; gap: 10px; align-items: center; margin: 12px 0; }
+.settings-workspace .st-check input { width: auto; min-height: auto; accent-color: var(--sig); }
+.settings-workspace .st-path { white-space: normal; overflow-wrap: anywhere; }
+.settings-workspace .st-java-row { grid-template-columns: 110px 135px minmax(110px,1fr) minmax(190px,2fr) 92px; }
+.settings-workspace .st-device-code { display: block; font: 700 28px/1.5 ui-monospace, monospace; letter-spacing: .15em; }
+.settings-workspace .st-panel-note { margin: 12px 0; }
+.settings-workspace .st-diskbar span { min-width: 0; }
+.settings-workspace .st-provider-stack { display: flex; flex-direction: column; gap: 10px; }
+.settings-workspace .st-status[role=status] { display: block; margin-top: 12px; }

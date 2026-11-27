@@ -1,6 +1,6 @@
 ---
 doc_id: ecosystem
-title: 跨平台、国内生态与双程序同步更新规格（v1.0 精简版）
+title: 跨平台、国内生态与双程序同步更新规格
 phase: [1, 2]
 audience: [human, agent]
 applies_to_crates: [dmc-core, dmc-cli, desktop]
@@ -8,94 +8,84 @@ depends_on: [design, protocol, storage-schema]
 status: locked
 ---
 
-# DeepMinecraft 跨平台与国内生态工程规格（v1.0 精简版）
+# DeepMinecraft 跨平台、国内生态与更新规格
 
-> 🧭 导航：[返回总目录与名词词典](./README.md) · 上一篇：[体检算法与离线崩报](./INSPECTOR_CRASH_SPEC.md) · 下一篇：[服务器整合包同步](./SERVER_SYNC_SPEC.md)
->
-> **⚡ 30 秒看懂本篇**：
-> * **登录与运行时零卡壳**：微软双模式登录（支持开发测试 ID 覆盖）、外置登录拖链接秒配、按版本清单动态装 Java（直达 MC 26.1 的 Java 25，苹果 M 芯片 ≤1.18.2 自动切 Rosetta 2）。
-> * **国内网络稳又快**：BMCLAPI 合规加速 + 故障自动切官方源 + 0 毫秒开源中文词典反查（SQLite `trigram` FTS5）。
-> * **双程序同包更新不打断游戏**：桌面端 `DeepMinecraft` 与随包 `dmc` CLI 绑定更新 + Ed25519 验签，打游戏时静默就绪、退出后再无缝换新。
+> 导航：[返回总目录](./README.md) · 上一篇：[Mod 体检与离线崩报](./INSPECTOR_CRASH_SPEC.md) · 下一篇：[服务器整合包同步](./SERVER_SYNC_SPEC.md)
 
 ---
 
-## 1. 微软正版登录（`auth::microsoft`）怎么不卡开发又好用？
+## 1. 多账号管理与三类登录鉴权（`dmc_core::auth`）
 
-### 1.1 Azure Client ID（微软应用身份证）策略
-* **正式公开发布版**：使用项目申请并获批 Minecraft Xbox API 权限的官方 Client ID，打包编译时通过环境变量 `DMC_MS_CLIENT_ID` 注入，绝不把真实配置明文提交进仓库。
-* **开发测试不卡壳**：支持通过本地环境变量或高级设置填入开发者备用 Client ID，内部联调与验收零等待。
+### 1.1 同渠道多账号并存与生效优先级
+* **同渠道多账号并存**：启动器支持同时保存并登录多个微软正版账号（`Microsoft`）、多个 Yggdrasil 外置皮肤站账号（`Yggdrasil`，可来自同一或不同皮肤站地址）以及多个离线账号（`Offline`）。账号元数据列表与全局默认账号 `default_account_id` 存于 `<AppDir>/config.toml`，正版与外置令牌按各自的 `cred_key` 独立加密存入 `<AppDir>/credentials.enc`。
+* **全局默认与版本级覆写**：实例配置 `instance.toml` 的 `[account].override_account_id` 非空时优先使用该绑定账号，留空时自动回退至全局 `default_account_id`。
+* **按账号分桶并发刷新锁（`KeyedRefreshLocks`）**：启动前令牌验活与静默刷新按规范化 `cred_key` 加锁；同一账号并发启动时串行复用刷新结果，不同账号并发启动互不阻塞。鉴权 HTTP JSON 响应体统一限制 `2 MiB` 上限。
 
-### 1.2 两种登录姿势 + 人话报错
-* **桌面端默认（一键弹浏览器自动跳回 + PKCE 防劫持）**：本地临时开 `127.0.0.1` 随机端口发起 OAuth2 授权码流，**强制启用 PKCE（`S256` `code_challenge`）与一次性 CSPRNG 随机 `state` 参数**；系统浏览器点完“同意”跳回本地回调时，必须先严格校验 `state` 一致，再携带 `code_verifier` 换取令牌，杜绝本机授权码劫持与 CSRF；
-* **备用与命令行模式（8 位设备码）**：防火墙拦端口或纯终端用 `dmc` 时，一键切 8 位设备码模式，零端口依赖；
-* **完整换票链与脱敏**：微软令牌 → Xbox Live → XSTS → MC 正版令牌 → 校验游戏所有权与角色档案，常见坑直接给中文人话提示（如“尚未创建 Xbox 档案”“未成年账号需加入微软家庭组”“该账号未购买 Java 版”）；令牌存入仅本人可读的 `credentials.enc` 并立即注册进 5 出口脱敏词典。
+### 1.2 微软正版登录（`auth::microsoft`）
+* **Azure Client ID 注入策略（`INV-04`）**：仓库禁止硬编码真实微软 Client ID；正式发行构建通过编译/运行期环境变量 `DMC_MS_CLIENT_ID` 注入，本地开发联调支持通过环境变量或设置项指定自定义 Client ID，未配置时离线与外置登录仍完整可用（`INV-01`）。
+* **双授权流支持**：
+  * **系统浏览器授权码 + PKCE（桌面默认）**：在 `127.0.0.1` 随机端口启动临时回调监听，强制启用 PKCE（`S256` `code_challenge`）与一次性 CSPRNG 随机 `state`；回调时先严格比对 `state` 再提交 `code_verifier` 换取令牌，防范授权码劫持与本机 CSRF；
+  * **设备码流（备用与 CLI 模式）**：端口受限或纯终端运行 `dmc` 时使用 OAuth2 Device Code 流完成授权，不依赖本地监听端口。
+* **令牌交换链**：按序完成 Microsoft OAuth → Xbox Live → XSTS → Minecraft Services 令牌交换及正版所有权、角色档案校验；针对常见异常码返回明确原因（如未创建 Xbox 档案、未成年账号家庭组限制、当前微软账号未持有 Java 版授权）。获取到的令牌写入 `credentials.enc` 并同步注册至全局脱敏器。
+
+### 1.3 外置皮肤站登录（`auth::yggdrasil`）与离线登录（`auth::offline`）
+* **Yggdrasil 外置登录**：支持 LittleSkin、Blessing Skin 等标准 Yggdrasil 皮肤站；支持拖入或粘贴 `authlib-injector:yggdrasil-server:...` 链接自动解析 API 根地址；首次启动外置账号时自动下载并校验 `authlib-injector.jar` 存入 `<DataRoot>/pool/tools/`，启动参数自动注入 `-javaagent` 与预取元数据（`prefetched`）以减少进服握手耗时。
+* **离线登录**：按玩家名确定性派生 `OfflinePlayer:<name>` UUID（或使用用户显式指定的合法 UUID）与内置离线皮肤预设。
 
 ---
 
-## 2. 外置登录（LittleSkin / `authlib-injector`）
+## 2. 元数据驱动的 Java 运行时匹配（`INV-08`）
 
-* 完整支持国内常用的 LittleSkin 等 Yggdrasil 外置皮肤站；
-* **拖链接秒配置**：支持像 PCL2 一样把网页上的 `authlib-injector:yggdrasil-server:...` 链接直接拖进或粘贴到启动器自动识别；
-* 首次使用自动从官方源/BMCLAPI 下载 `authlib-injector.jar` 校验哈希放入 `<DataRoot>/pool/tools/`，启动时自动拼好 `-javaagent` 与预取元数据参数，加快进服速度。
-
----
-
-## 3. 按版本自动配 Java（永不过时，原生覆盖 MC 26.1 的 Java 25）
-
-坚决不把「Java 8 / 17 / 21」写死在代码里！每次装或启动一个实例，按 4 步动态决策：
+不硬编码固定的「MC 版本段 → Java 版本」静态映射表；每次安装或启动实例按以下 4 步解析运行时：
 
 ```text
-第 1 步：读取该 MC 版本官方清单里的 javaVersion.majorVersion（无论是 8、17、21，还是 26.1 所需的 25 及未来版本）
+1. 读取目标 MC 版本官方清单中的 javaVersion.majorVersion（覆盖 8 / 17 / 21 及 MC 26.1 所需的 Java 25 等后续版本）
         │
         ▼
-第 2 步：按操作系统与芯片架构选型
-  • Windows / Linux：匹配本机架构（x86_64 或 ARM64）
-  • macOS 苹果芯片（M1–M4）：
-      ├─ MC ≥ 1.19   ──▶ 选原生 ARM64 Java，帧率拉满
-      └─ MC ≤ 1.18.2 ──▶ 老版本无原生 ARM64 依赖库，自动选 x86_64 Java 走 Rosetta 2 稳定运行（未装 Rosetta 2 给出一句安装命令提示）
+2. 按操作系统与处理器架构确定目标二进制架构
+   • Windows / Linux：匹配宿主机架构（x86_64 或 ARM64）
+   • macOS Apple Silicon（ARM64）：
+       ├─ MC ≥ 1.19   ──▶ 选用原生 ARM64 Java
+       └─ MC ≤ 1.18.2 ──▶ 旧版原生依赖库缺失 ARM64 构建，自动选用 x86_64 Java 经 Rosetta 2 运行（未安装 Rosetta 2 时返回安装命令提示）
         │
         ▼
-第 3 步：先扫描本机已装与 <DataRoot>/pool/runtimes/ 里有无匹配版本，有则直接复用
-        │（本地没有）
+3. 扫描宿主机已安装运行时与 <DataRoot>/pool/runtimes/，命中主版本与架构要求则直接复用
+        │（未命中）
         ▼
-第 4 步：Mojang 官方运行时清单 + Adoptium (Temurin) API 双源补齐，走 BMCLAPI / 清华镜像加速，校验 SHA256 后入池
+4. 从 Mojang 官方运行时清单与 Adoptium (Temurin) API 拉取对应归档（支持镜像加速），校验 SHA-256 后解压入池
 ```
 
 ---
 
-## 4. 国内高速下载与 BMCLAPI 礼貌合规规则
+## 3. 多源下载与镜像切换规则（`dmc_core::net`）
 
-* **智能选源**：同时支持官方源与国内公益镜像 BMCLAPI，支持玩家在设置页随时开关（写 `config.toml`）。
-* **礼貌守规矩**：携带清晰规范的 `User-Agent: DeepMinecraft/<version>`，控制合理并发，遇 `429` 自动退避，绝不给公益站添堵。
-* **出错或关源秒切换**：每个文件强制校验官方 SHA1/SHA256 指纹；遇新版本镜像未同步（`404`）、`5xx`、哈希不符，或下载中途玩家手动关掉 BMCLAPI 开关时，**自动取消当前镜像连接并无感切回官方源续传**；仅当所有下载源全关时暂停为 `PAUSED_NO_MIRROR`。
-
----
-
-## 5. 搜「机械动力」0 延迟出结果怎么做到的？（`zh_mod_index`）
-
-完全沿用 **PCL2 / HMCL 验证过最稳最快的本地开源映射表方案**：
-1. **内置兜底 + 静默更新**：安装包内置一份开源社区整理的中文译名映射快照（断网也能查中文），平时每 7 天后台静默检查增量更新；
-2. **0 毫秒本地反查**：写入本地 SQLite `zh_mod_fts`（`tokenize='trigram'` 分词 + 1–2 字短词 `LIKE` 兜底）。搜“机械动力”或“连锁”时，本地 0 毫秒反查出英文 Slug / CurseForge ID，再去官方 API 拉列表，拼成 **`机械动力 (Create)`** 并附上 MC百科 直达链接；
-3. **详情页按需 AI 翻译（Phase 2）**：新 Mod 详情页提供手动「AI 翻译简介」按钮，点了才翻并缓存在 `cache_kv`，绝不偷跑 Token。
+* **源配置**：支持 Mojang/Modrinth 官方源与 BMCLAPI 镜像源，可在设置页实时开关并持久化至 `config.toml`。
+* **请求规范**：统一携带 `User-Agent: DeepMinecraft/<version>`，限制最大并发连接数，遇到 HTTP `429` 按 `Retry-After` 或指数退避重试。
+* **校验与故障切源（`INV-08`）**：所有下载文件强制核对官方清单 SHA-1 / SHA-256。若镜像返回 `404`（新版本尚未同步）、`5xx`、连接超时、哈希不匹配，或在下载途中用户关闭 BMCLAPI 开关，**立即取消当前镜像源活跃连接并切换至官方源续传**；当所有下载源均被关闭时，队列进入 `PAUSED_NO_MIRROR` 暂停状态。
 
 ---
 
-## 6. Windows / macOS / Linux 三大系统专属避坑清单
+## 4. 本地中文模组检索（`zh_mod_index`）
 
-| 系统 | 最容易踩的坑 | 我们提前定好的解法 |
+1. **离线快照与增量同步**：安装包内置开源社区维护的中文译名映射快照（支持离线检索），联网状态下每 7 天后台检查增量更新并按批写入本地库。
+2. **本地索引反查**：依托 SQLite `zh_mod_fts`（`trigram` 分词器，1–2 字短词回退 `LIKE` 匹配，详见 [STORAGE_SCHEMA.md](./STORAGE_SCHEMA.md) 第 4 节），输入中文名、简称或拼音时在本地毫秒级反查出对应的 Modrinth Slug / CurseForge ID，再合并远端项目列表展示为 `中文名 (原名)`。
+3. **按需简介翻译缓存（Phase 2）**：模组详情页仅在用户主动触发翻译时调用模型接口，并将结果按项目键写入 `cache_kv` 缓存，不在列表浏览时后台自动发起翻译请求。
+
+---
+
+## 5. 跨平台兼容性约束
+
+| 平台 | 平台特性与常见故障点 | 处理规范 |
 | :--- | :--- | :--- |
-| **macOS** | 1. 窗口必须在主线程启动否则秒崩；<br>2. M 芯片跑 ≤1.18.2 缺 ARM64 原生库；<br>3. 测试包访问系统钥匙串频繁弹密码框 | 1. 启动参数自动补 `-XstartOnFirstThread`（去重）；<br>2. ≥1.19 原生 ARM64，≤1.18.2 自动配 Rosetta 2 x86_64；<br>3. 凭据存私有 `0600` `credentials.enc`，零钥匙串弹窗 |
-| **Windows** | 1. 大整合包撑爆 C 盘；<br>2. 中文用户名乱码与超长路径报错；<br>3. 本机端口被其他用户或网页探测 | 1. 首次启动引导将 `DataRoot` 设到大容量硬盘；<br>2. 强制加 `-Dfile.encoding=UTF-8` 并兼容超长路径；<br>3. CLI 接口仅绑 `127.0.0.1`，`api.json` 锁当前用户 DACL 且拒浏览器 `Origin` |
-| **Linux** | 1. Wayland + N 卡上 WebView 偶发白屏；<br>2. 极简环境无 `$XDG_RUNTIME_DIR` 或系统钥匙串 | 1. 自动检测并提示渲染环境变量回退；<br>2. 无需折腾 Unix Socket，本机 CLI 统一走 `127.0.0.1` + `<AppDir>/run/api.json`（`0600`），凭据不依赖 `gnome-keyring` |
+| **macOS** | 1. LWJGL/GLFW 要求在主线程初始化窗口；<br>2. Apple Silicon 运行 ≤1.18.2 缺少 ARM64 原生库；<br>3. 未签名或频繁重签构建访问系统 Keychain 触发授权弹窗 | 1. 启动参数自动注入并去重 `-XstartOnFirstThread`；<br>2. ≥1.19 选 ARM64 Java，≤1.18.2 自动选 `x86_64` Java 走 Rosetta 2；<br>3. 凭据存于私有 `0600` `credentials.enc`，不调用系统 Keychain |
+| **Windows** | 1. 默认系统盘空间受限；<br>2. 非 UTF-8 代码页导致中文路径/日志乱码及 `MAX_PATH` 限制；<br>3. 多用户或浏览器页面探测本机回环端口 | 1. 引导将大容量 `DataRoot` 独立设置至非系统分区；<br>2. 启动参数固定注入 `-Dfile.encoding=UTF-8`，底层长路径补齐 `\\?\` 前缀；<br>3. 本机 API 仅绑定 `127.0.0.1`，`api.json` 限制当前用户 DACL 并拒绝携带 `Origin` 头的请求 |
+| **Linux** | 1. Wayland + NVIDIA 专有驱动下 WebKitGTK 偶发渲染异常；<br>2. 轻量桌面环境缺少 `$XDG_RUNTIME_DIR` 或 `gnome-keyring` | 1. 启动检测异常组合并提示回退渲染环境变量；<br>2. CLI 发现文件固定位于 `<AppDir>/run/api.json`（`0600`），凭据库不依赖桌面密钥环服务 |
 
 ---
 
-## 7. 双程序同包自动更新与「打游戏不中断」策略
+## 6. 双程序同包更新与运行期保护
 
-砍掉独立 Daemon 后，整个安装包只有 **2 个可执行程序**（桌面主程序 `DeepMinecraft` + 随包命令行 `dmc`），更新逻辑干净彻底：
-
-1. **双程序同包绑定 + Ed25519 验签**：`DeepMinecraft` 与 `dmc` 打包在同一安装包内（macOS/Linux 将包内 `dmc` 软链至 `PATH`，Windows 将安装目录加入 `PATH`），每次更新双程序原子同步换新；更新包强制校验内置公钥的 Ed25519 签名，篡改 1 字节即拒装。
-2. **打游戏时静默就绪，退游戏再无缝换新**：
-   * 发现新版本后后台静默下载验签，**绝不弹窗打断正在玩的游戏**；
-   * 当前无游戏运行时，点「立即更新重启」直接替换并重启新版；当前有游戏运行时，统一标为 **「更新已就绪，本局游戏退出后生效」**，等你正常退出 Minecraft 后再完成更新。
-3. **启动器闪退也不掉游戏**：Minecraft 以独立脱管子进程启动并在 SQLite `active_runs` 登记 `(run_id, instance_id, pid, proc_start_time_ns)`——即使桌面端意外闪退，正在玩的游戏也绝不会被强关；重开桌面端或跑 `dmc` 时先核对 `active_runs`，自动保护仍在运行游戏的实例不被误改。
+发行包仅包含桌面主程序 `DeepMinecraft` 与命令行工具 `dmc` 两个可执行文件：
+1. **同包原子替换与签名校验**：`DeepMinecraft` 与 `dmc` 随同一更新包绑定分发（macOS/Linux 通过符号链接暴露 `dmc` 至 `PATH`，Windows 将安装目录加入用户 `PATH`）。更新包安装前强制使用内置公钥校验 Ed25519 数字签名，验签失败直接丢弃。
+2. **游戏运行期延迟更新**：后台下载并验签完成后不弹窗中断前台窗口；若 `active_runs` 无活跃游戏进程，支持立即重启应用更新；若存在运行中的游戏实例，状态标记为「更新已就绪，游戏退出后生效」，待活跃实例全部退出后再执行替换。
+3. **子进程脱管存活**：Minecraft JVM 以独立脱管进程组启动，并在 `active_runs` 记录 `(run_id, instance_id, pid, proc_start_time_ns)`。桌面端意外退出或重启不会连带终止正在运行的游戏进程；重启后通过 `active_runs` 识别存活实例并维持写入锁保护。

@@ -2,6 +2,7 @@
 name = "dmc-core"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish.workspace = true
 
 # INV-01: dmc-core MUST NOT introduce any AI dependency.

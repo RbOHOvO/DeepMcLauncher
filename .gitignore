@@ -25,6 +25,8 @@ apps/desktop/src-tauri/gen/
 .env.*
 !.env.example
 credentials.enc
+credentials.key
+credentials.key.dpapi
 *.db
 *.db-wal
 *.db-shm
@@ -33,6 +35,10 @@ credentials.enc
 *.sqlite-shm
 daemon.sock
 daemon.lock
+
+# Local design reference exports and project artwork without redistribution terms
+/docs/prototypes/
+/apps/desktop/src/pages/downloads/icons/
 
 # Editor / IDE local settings
 .vscode/*

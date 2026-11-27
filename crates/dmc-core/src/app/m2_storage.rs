@@ -102,6 +102,19 @@ impl AppCore {
         .await
     }
 
+    /// 在实例写锁中安全删除单份历史轻快照（不影响正式存档、模组与运行中版本）。
+    pub async fn delete_instance_snapshot(
+        &self,
+        instance_id: &str,
+        snapshot_id: &str,
+    ) -> DmcResult<()> {
+        let id = snapshot_id.to_owned();
+        self.with_m2_write(instance_id, move |ctx| {
+            ctx.snapshots.delete_snapshot(ctx.root, &id)
+        })
+        .await
+    }
+
     /// 预检快照所需的本地文件、回收副本和远端来源。
     pub async fn preflight_instance_rollback(
         &self,

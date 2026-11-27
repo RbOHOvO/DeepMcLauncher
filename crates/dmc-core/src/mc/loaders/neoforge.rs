@@ -54,6 +54,35 @@ impl NeoForgeLoader {
             maven_base_url: maven_base_url.into(),
         }
     }
+
+    /// 拉取完整 `maven-metadata.xml` 中的全部 NeoForge 版本号，供上层跨 MC 版本复用过滤。
+    pub async fn fetch_all_versions(&self, cancel: &CancellationToken) -> DmcResult<Vec<String>> {
+        let base = self.maven_base_url.trim_end_matches('/');
+        let url = format!("{base}/net/neoforged/neoforge/maven-metadata.xml");
+        let xml = fetch_text_cancellable(&self.client, &url, cancel).await?;
+        Ok(parse_maven_metadata_versions(&xml))
+    }
+}
+
+/// 将完整 NeoForge Maven 版本号列表按目标 MC 版本过滤并转为降序 `LoaderVersion`。
+pub fn filter_neoforge_versions(all_versions: &[String], mc_version: &str) -> Vec<LoaderVersion> {
+    let mut list: Vec<LoaderVersion> = all_versions
+        .iter()
+        .filter(|ver| neoforge_matches_mc_version(ver, mc_version))
+        .map(|ver| {
+            let lower = ver.to_ascii_lowercase();
+            let stable = !lower.contains("beta") && !lower.contains("alpha");
+            LoaderVersion {
+                version: ver.clone(),
+                mc_version: mc_version.to_string(),
+                stable,
+                released_at: None,
+            }
+        })
+        .collect();
+    // Maven XML 通常按发布时间升序排列，反转后让最新版本排在列表最前供前端默认选中。
+    list.reverse();
+    list
 }
 
 impl Default for NeoForgeLoader {
@@ -115,27 +144,8 @@ impl ModLoader for NeoForgeLoader {
         mc_version: &str,
         cancel: CancellationToken,
     ) -> DmcResult<Vec<LoaderVersion>> {
-        let base = self.maven_base_url.trim_end_matches('/');
-        let url = format!("{base}/net/neoforged/neoforge/maven-metadata.xml");
-        let xml = fetch_text_cancellable(&self.client, &url, &cancel).await?;
-
-        let mut list: Vec<LoaderVersion> = parse_maven_metadata_versions(&xml)
-            .into_iter()
-            .filter(|ver| neoforge_matches_mc_version(ver, mc_version))
-            .map(|ver| {
-                let lower = ver.to_ascii_lowercase();
-                let stable = !lower.contains("beta") && !lower.contains("alpha");
-                LoaderVersion {
-                    version: ver,
-                    mc_version: mc_version.to_string(),
-                    stable,
-                    released_at: None,
-                }
-            })
-            .collect();
-        // Maven XML 通常按发布时间升序排列，反转后让最新版本排在列表最前供前端默认选中。
-        list.reverse();
-        Ok(list)
+        let all = self.fetch_all_versions(&cancel).await?;
+        Ok(filter_neoforge_versions(&all, mc_version))
     }
 
     async fn install_profile(

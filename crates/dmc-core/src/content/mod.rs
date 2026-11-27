@@ -8,6 +8,7 @@
 pub mod crash;
 /// 模组关系图与套娃体检。
 pub mod inspector;
+mod mod_meta;
 /// 模组文件维护和确定性安装。
 pub mod mods;
 mod mods_resolver;

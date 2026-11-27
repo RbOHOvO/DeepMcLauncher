@@ -10,12 +10,12 @@ status: locked
 
 # DeepMinecraft 前端联调对接手册（Tauri v2 ↔ Rust 后端）
 
-> 🧭 导航：[返回总目录与名词词典](./README.md) · [桌面直通与 CLI 协议](./PROTOCOL.md) · [软件界面规格](./GUI_SPEC.md)
->
-> **⚡ 30 秒看懂本篇**：
-> * **极简 4 处胶水即可接通全套后端**：Rust 侧已做好开箱即用的 `dmc_ai::DesktopBridge`；未来 `apps/desktop/src-tauri` 只需挂 **3 个 Tauri 命令**（`dmc_call`、`dmc_resolve_l3_approval`、`dmc_resolve_ai_feedback`）+ **1 个事件转发协程**（订阅 `EventBus` → `app.emit("dmc:event", ...)`），全部 **82 条后端能力**（71 条 `dmc-core` 零 AI 核心命令 + 11 条 `dmc-ai` 桌面命令）立即可用！
-> * **物理不可伪造 L3 红框（守住 `INV-03`）**：`dmc_resolve_l3_approval` 与 `dmc_resolve_ai_feedback` 仅作为 Tauri 进程内命令暴露，绝不进入 `dmc_call` 或本机 HTTP `/v1/call`；外部 `dmc` CLI 触发 L3 时会复用同一个桌面红框弹窗。
-> * **命名边界铁律（守住 `INV-02`）**：前端中文界面统一展示为 **「版本」**，调用后端所有命令、字段与事件载荷统一保持 **`instance` / `instance_id`** 不变。
+> 导航：[总目录](./README.md) · [桌面直通与 CLI 协议](./PROTOCOL.md) · [软件界面规格](./GUI_SPEC.md)
+
+Rust 侧通过 `dmc_ai::DesktopBridge` 暴露全部 **82 条后端能力**（71 条 `dmc-core` 无 AI 核心命令 + 11 条 `dmc-ai` 桌面命令）。`apps/desktop/src-tauri` 只需挂载 **3 个 Tauri 命令**（`dmc_call`、`dmc_resolve_l3_approval`、`dmc_resolve_ai_feedback`）与 **1 个事件转发协程**（`EventBus` → `app.emit("dmc:event", ...)`）：
+
+* **L3 通道隔离（`INV-03`）**：`dmc_resolve_l3_approval` 与 `dmc_resolve_ai_feedback` 仅作为 Tauri 进程内命令暴露，不进入 `dmc_call` 或本机 HTTP `/v1/call`；外部 `dmc` CLI 触发 L3 时复用同一个桌面 60s 红框弹窗。
+* **命名边界（`INV-02`）**：前端中文界面统一展示 **「版本」**，后端命令、字段与事件载荷统一保持 **`instance` / `instance_id`** 不变。
 
 ---
 
@@ -113,7 +113,7 @@ pub fn bootstrap_backend(app: &AppHandle) -> Result<DesktopState, Box<dyn std::e
 ### 2.1 首次引导、全局设置、磁盘与回收区（10 条）
 | 指令 ID | 风险 | 对应页面与用途 |
 | :--- | :---: | :--- |
-| `app.status` | L1 | 读取运行能力与 UI Slot 开关快照（控制顶栏 `[助手]` 显隐） |
+| `app.status` | L1 | 读取运行能力与 UI Slot 开关快照（控制左侧导轨 `04 助手` 与首页版本助手显隐） |
 | `system.disk_space` | L1 | 首次引导与存储页：列出各磁盘挂载点剩余/总容量、双根目录与回收区占用 |
 | `config.get` / `config.schema` | L1 | 读取当前全局 `config.toml` 或配置 Schema |
 | `config.update` | 动态 | 增量更新外观/网络/镜像设置（改代理进 L2，切 `data_root` 进 L3，禁止经此口覆写账号/AI Key） |
@@ -167,7 +167,7 @@ pub fn bootstrap_backend(app: &AppHandle) -> Result<DesktopState, Box<dyn std::e
 | `mod.plan_updates` / `mod.batch_update` | L1 | 0 AI 批量检查与更新模组（旧包自动进回收区） |
 | `log.read` | L1 | 读取指定 `run_id` 已脱敏日志尾段 |
 | `crash.analyze` | L1 | 15 条 PCL2 级离线崩溃规则 + 堆栈反查高度嫌疑 Mod（支持可选 `clone_id`） |
-| `crash.export_bundle` | **L3** | 导出黄金四件套全脱敏 `.zip` 到指定宿主机路径 |
+| `crash.export_bundle` | **L3** | 导出崩溃诊断全脱敏 `.zip` 到指定宿主机路径 |
 | `artifact.read` | L1 | 分页读取当前会话超 10 KiB 外置脱敏大产物（单页 `32 KiB` / 单行 `4 KiB` 硬上限） |
 
 ### 2.6 桌面专属内置 AI 工作台（11 条，经 `DesktopBridge` 直通）
@@ -187,11 +187,11 @@ Tauri v2 禁止外层事件名带 `.`，前端只需全局注册一次 `listen<D
 
 | `topic` | 频率 / 触发时机 | 前端消费处 |
 | :--- | :--- | :--- |
-| `task.progress_batch` | 至多每 **100ms** 聚合推送一帧 | 顶栏任务胶囊、启动大按钮斜线进度条、资源下载页 |
+| `task.progress_batch` | 至多每 **100ms** 聚合推送一帧 | 首页启动进度条（含阶段通过方块）、资源下载页队列 |
 | `mc.log_batch` | 每 **50ms** 批打包已脱敏日志（带 `dropped_frames`） | 实时日志页 **5,000 行环形虚拟滚动** |
-| `mc.process_state` | `STARTING` / `RUNNING` / `EXITED` 瞬间立即推送 | 启动按钮计时、版本卡运行角标、崩溃横幅自动弹出 |
-| `app.capabilities` | 配置与功能开关变化时立即推送 | 动态挂载/隐藏 5 个 UI Slot（如顶栏 `[助手]` 入口） |
-| `ai.stream_delta` | AI 思考链、正文、工具调用与用量/缓存命中实时流 | 右侧助手抽屉轨迹流与顶栏 `CTX xx% · CACHE xx%` |
+| `mc.process_state` | `STARTING` / `RUNNING` / `EXITED` 瞬间立即推送 | 首页单列滚动 `RUN` 链、版本卡运行角标、崩溃横幅自动弹出 |
+| `app.capabilities` | 配置与功能开关变化时立即推送 | 动态挂载/隐藏 UI Slot（如左侧导轨 `04 助手` 与首页版本助手按钮） |
+| `ai.stream_delta` | AI 思考链、正文、工具调用与用量/缓存命中实时流 | `04 助手` 工作台对话流与上下文/缓存命中状态栏 |
 | `desktop.l3_approval_requested` | 桌面端或外部 `dmc` CLI 命中 L3 时立即推送 | 屏幕正中 **60 秒倒计时红框模态窗**（调 `dmc_resolve_l3_approval` 回复） |
 | `ai.feedback_requested` | AI 触发 L2 确认卡 / 蓝图卡 / Diff 卡 / 60 轮熔断卡时推送 | 对话流内结构化交互卡片（调 `dmc_resolve_ai_feedback` 回复） |
 

@@ -1,0 +1,62 @@
+/** 版本库固定栏、局部滚动区与工作区的文字边界。 */
+#versions .v-layout { grid-template-columns:368px 1fr }
+#versions .side { padding:12px 22px 0 0 }
+#versions .editor { padding:8px 0 0 24px }
+#versions .section-bar { min-height:54px }
+#versions .version-head { height:auto; min-height:72px; padding:0 0 8px; gap:16px }
+#versions .main-actions { gap:10px }
+#versions .main-actions .btn,
+#versions .main-actions .cta { height:44px; min-height:44px; padding:0 20px; border-radius:8px; font-size:16.5px }
+#versions .outnum { height:70px; width:auto }
+#versions .version-head-meta { padding-top:2px; gap:3px }
+#versions .tabs { min-height:44px; gap:22px }
+#versions .tab { min-height:44px }
+#versions .section-bar .btn,
+#versions .section-bar .sw-trigger { height:36px; min-height:36px }
+#versions .section-bar .tools { gap:8px }
+#versions .res-toolbar { height:50px; padding:7px 0 }
+#versions .res-all-label { padding:0 0 0 10px }
+#versions .res-search-box,
+#versions .chip-btn,
+#versions .res-toolbar-right .btn,
+#versions .sub-pills { height:36px; min-height:36px }
+#versions .res-ico-btn.res-recheck-btn { width:36px; height:36px }
+#versions .res-toggle { width:58px; height:26px; transform:none }
+#versions .snap-head-left { padding-left:0 }
+#versions .snap-head-left .res-all-label { padding:0 0 0 10px }
+#versions .snap-actions .btn { height:34px; min-height:34px }
+#versions .snap-actions .res-ico-btn { width:34px; height:34px }
+#versions .settingrow .btn,
+#versions .v-icon-row .btn,
+#versions .v-params-grid .settingrow .sw-trigger,
+#versions .v-params-grid .v-input-sm { height:36px!important; min-height:36px!important }
+#versions .v-params-grid { column-gap:28px }
+#versions .v-params-col + .v-params-col { padding-left:26px }
+#versions .v-params-grid .settingrow { min-height:50px; padding:6px 0 }
+#versions .v-params-grid .settingrow > span { white-space:nowrap }
+#versions .v-params-grid .settingrow .sw-select,
+#versions .v-params-grid .v-input-sm { width:256px; max-width:58%; flex:none }
+#versions .version-catalog { display:block; overflow:auto }
+#versions .catalog-entry.sel { box-shadow:none; border-inline-start:3px solid var(--sig); padding-inline-start:9px }
+#versions .version-caption { min-width:0; flex:1 }
+#versions .version-caption b,#versions .version-head-meta h2 { overflow:hidden; white-space:nowrap; text-overflow:ellipsis }
+#versions .version-caption .badge { font-size:11px; text-transform:uppercase }
+#versions .version-head-meta { flex:1 }
+#versions .version-tab { overflow:auto; padding-top:8px; overscroll-behavior:contain }
+#versions :is(.notice,.mono,.codebox,.settingrow) { overflow-wrap:anywhere }
+#versions .version-tab > .scroll { flex:1; min-height:0 }
+#versions :is(.ver-icon,.proj-icon) :is(svg,img) { display:block; width:100%; height:100%; object-fit:contain }
+#versions .shot-thumb img,#shot-modal .shot-stage img { display:block; width:100%; height:100% }
+#versions .shot-placeholder,#shot-modal .shot-placeholder { display:grid; place-items:center; width:100%; height:100%; color:var(--ink-muted) }
+#versions .shot-meta { min-width:0; flex:1 }
+#versions .shot-meta b { overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+#shot-modal header h3 { font-size:21px; margin:0 }
+#versions .res-toolbar-left label { display:inline-flex; align-items:center; gap:6px; margin-right:2px; color:var(--ink-muted); font-size:15.5px }
+#versions .res-inline-alert { margin-bottom:8px; flex:none }
+#versions .v-icon-row { display:flex; align-items:center; gap:10px }
+#versions .v-icon-pick { cursor:pointer }
+#versions .v-row-last { border-bottom:0 }
+#versions .v-export-drawer { display:flex; align-items:center; gap:8px; padding:8px 0 10px; border-bottom:1px solid var(--rule-soft); flex:none }
+#versions .v-export-drawer input { flex:1; max-width:none; width:auto }
+#versions .v-crash-report { margin-bottom:10px }
+#versions :is(.sw-menu,.v-mem-modes .sel,.sub-pills .sel) { box-shadow:none }

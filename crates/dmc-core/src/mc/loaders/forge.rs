@@ -65,6 +65,14 @@ impl ForgeLoader {
         self.promotions_url = promotions_url.into();
         self
     }
+    /// 拉取完整 Forge `promotions_slim.json` 原文，供上层跨 MC 版本共享缓存并本地解析。
+    pub async fn fetch_promotions_json(&self, cancel: &CancellationToken) -> DmcResult<String> {
+        let bytes = self
+            .fetch(&self.promotions_url, MAX_PROFILE_BYTES, cancel)
+            .await?
+            .ok_or_else(|| DmcError::not_found("Forge promotions were not found"))?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
     async fn fetch(
         &self,
         url: &str,
@@ -191,11 +199,8 @@ impl ModLoader for ForgeLoader {
         mc_version: &str,
         cancel: CancellationToken,
     ) -> DmcResult<Vec<LoaderVersion>> {
-        let bytes = self
-            .fetch(&self.promotions_url, MAX_PROFILE_BYTES, &cancel)
-            .await?
-            .ok_or_else(|| DmcError::not_found("Forge promotions were not found"))?;
-        parse_forge_promotions_versions(mc_version, &String::from_utf8_lossy(&bytes))
+        let json = self.fetch_promotions_json(&cancel).await?;
+        parse_forge_promotions_versions(mc_version, &json)
     }
     async fn install_profile(
         &self,

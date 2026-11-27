@@ -1,0 +1,8 @@
+/** 锁定稿的提示条与 L3 极危确认框。 */
+#feedback {position:absolute;top:16px;left:50%;transform:translateX(-50%);z-index:22;max-width:460px;padding:9px 18px;background:var(--surface-1);border:1.5px solid var(--rule-strong);border-left:4px solid var(--sig);font-size:14px;pointer-events:none;box-shadow:3px 3px 0 rgba(0,0,0,.08)}
+#l3-layer {position:absolute;inset:0;z-index:30;display:grid;place-items:center;background:rgba(0,0,0,.46)}
+#l3-modal {background:var(--surface-1);color:var(--ink);width:550px;border:2px solid var(--danger);padding:0 26px 24px;display:grid;gap:15px;font-size:16px}
+#l3-modal::before {content:"";height:14px;margin:0 -26px;background:repeating-linear-gradient(135deg,var(--danger) 0 5px,transparent 5px 11px)}
+#l3-modal .deadline {height:4px;background:var(--rule-soft)}.deadline i {display:block;width:100%;height:100%;background:var(--danger)}
+#l3-modal .target {user-select:all;padding:11px 14px;background:var(--surface-2);font-size:20px}
+#l3-modal footer {display:flex;justify-content:flex-end;gap:12px}

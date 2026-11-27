@@ -5,6 +5,7 @@ use crate::commands::{CommandDispatcher, DispatchChannel};
 use crate::content::search::modrinth::ModrinthVersion;
 use crate::storage::{sha256_file_sync, FsPaths};
 use crate::{AppCore, CallRequest, ErrorCode, LoaderKind};
+use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
 #[test]

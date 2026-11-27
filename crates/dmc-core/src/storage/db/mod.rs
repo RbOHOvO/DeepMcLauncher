@@ -289,6 +289,22 @@ impl AppDb {
             .map(|(value, _)| value))
     }
 
+    /// 按键前缀清理 `cache_kv` 条目（用于镜像或网络配置热切换时失效旧元数据缓存）。
+    pub fn delete_by_prefix(&self, prefix: &str) -> DmcResult<usize> {
+        let mut pattern = String::with_capacity(prefix.len() + 4);
+        for ch in prefix.chars() {
+            if matches!(ch, '%' | '_' | '\\') {
+                pattern.push('\\');
+            }
+            pattern.push(ch);
+        }
+        pattern.push('%');
+        Ok(self.conn()?.execute(
+            "DELETE FROM cache_kv WHERE key LIKE ?1 ESCAPE '\\'",
+            [pattern],
+        )?)
+    }
+
     /// 清理所有已过期的 `cache_kv` 记录并返回删除行数。
     pub fn cleanup_expired(&self) -> DmcResult<usize> {
         Ok(self

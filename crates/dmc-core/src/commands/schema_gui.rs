@@ -116,6 +116,9 @@ pub(super) struct ListMcVersions {
     /// 是否包含快照版与远古测试版（`false` 时仅返回正式 `release` 版本）。
     #[serde(default)]
     pub(super) include_snapshots: bool,
+    /// 为 `true` 时绕过本地缓存强制从远端拉取最新清单。
+    #[serde(default)]
+    pub(super) force_refresh: bool,
 }
 
 /// 查询指定 Minecraft 版本可用模组加载器版本列表的参数。
@@ -126,6 +129,9 @@ pub(super) struct ListLoaderVersions {
     pub(super) mc_version: String,
     /// 目标模组加载器类型。
     pub(super) loader: LoaderKind,
+    /// 为 `true` 时绕过本地缓存强制拉取最新构建列表。
+    #[serde(default)]
+    pub(super) force_refresh: bool,
 }
 
 /// 安装正式实例缺失客户端核心、依赖库与资源文件至共享池的参数。
@@ -250,4 +256,19 @@ pub(super) struct InstallModParams {
     /// 期望的 128 位十六进制 SHA-512 指纹。
     #[serde(default, alias = "sha512")]
     pub(super) expected_sha512: Option<String>,
+}
+
+/// 从本地整合包（`.mrpack` / `.zip`）导入并新建独立版本的参数（读取宿主机路径受 L3 审批保护）。
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ImportModpackParams {
+    /// 本地整合包宿主机路径。
+    #[serde(alias = "path")]
+    pub(super) archive_path: PathBuf,
+    /// 可选自定义版本展示名（省略时沿用整合包清单名称）。
+    #[serde(default)]
+    pub(super) name: Option<String>,
+    /// 导入后是否自动补齐该版本所需的游戏核心、加载器与资源文件（默认 `true`）。
+    #[serde(default = "default_true")]
+    pub(super) install_core: bool,
 }

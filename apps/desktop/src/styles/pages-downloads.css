@@ -1,0 +1,49 @@
+/** 锁定稿的下载索引、筛选和资源列表。 */
+.downloads-top {display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid var(--rule-soft)}
+.downloads-top .tabs {border:0;min-height:52px;gap:16px}.downloads-top .tab {min-height:50px;gap:6px}.downloads-top select {min-height:32px;font-size:14px}
+.tab-ico {width:16px;height:16px;flex:none;display:block;opacity:.82}
+.tab.sel .tab-ico {color:var(--sig);opacity:1}
+.core-layout,.resource-layout {grid-template-columns:63% 37%}
+.d-index {border-right:1.5px solid var(--rule-strong);padding:12px 22px 0 0;display:flex;flex-direction:column;height:100%;min-height:0}
+#downloads {padding-bottom:0}
+#downloads .d-index,#downloads .d-detail {padding-bottom:14px}
+.d-detail {padding:12px 0 0 22px;display:flex;flex-direction:column;gap:10px;min-height:0;overflow-y:auto}
+.dl-kicker {font:700 12px/1 "IBM Plex Mono",monospace;letter-spacing:.08em;color:var(--ink-muted);text-transform:uppercase;margin:0}
+.recs {display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin:0 0 12px;flex:none}
+.rec {position:relative;display:flex;align-items:center;gap:12px;text-align:left;padding:12px 14px;background:var(--surface-2);border:1.5px solid var(--rule-soft);border-radius:6px;transition:border-color .12s,background .12s}
+.rec:hover {border-color:var(--ink);background:var(--surface-3)}
+.rec.sel {border-color:var(--sig);box-shadow:inset 0 -3px var(--sig);background:var(--surface-1)}
+.rec strong {font:700 22px/1.1 "IBM Plex Sans","Helvetica Neue",sans-serif;letter-spacing:-.03em;display:block}
+.rec small {display:block;font-size:12.5px;color:var(--ink-muted);margin-top:3px}
+.rec-badge {position:absolute;top:7px;right:8px;font:700 10.5px/1 "IBM Plex Mono",monospace;color:var(--sig);letter-spacing:.02em}
+.core-bar {display:flex;align-items:center;justify-content:space-between;gap:12px;border-bottom:1px solid var(--rule-soft);flex:none}
+.core-bar .tabs {border:0;min-height:44px;gap:18px}
+.core-bar .tab {min-height:44px;font-size:14.5px;gap:6px}
+.core-search {width:210px;min-height:32px!important;height:32px!important;padding:4px 10px!important;font-size:13.5px!important}
+.core-list {margin-top:6px}
+.core-row {display:grid;grid-template-columns:30px 96px 1fr auto;align-items:center;gap:12px;min-height:50px!important;padding:9px 12px!important}
+.core-row b {font:700 16px/1.2 "IBM Plex Sans",sans-serif;font-variant-numeric:tabular-nums}
+.core-note {font-size:13.5px;color:var(--ink-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.core-java {font:600 12px/1 "IBM Plex Mono",monospace;color:var(--ink-muted);padding:4px 7px;border:1px solid var(--rule-soft);border-radius:3px;white-space:nowrap}
+.tile-ico {flex:none;display:block;object-fit:contain;border:0;background:transparent}
+.tile-ico.px-ico {image-rendering:pixelated}
+:root {--forge-ink:#24344D}
+:root[data-theme^="oled"] {--forge-ink:#D4DFEE}
+.dl-search-row {display:flex;align-items:center;gap:8px;flex:none}
+.dl-search-wrap {position:relative;flex:1;display:flex;align-items:center}
+.dl-search-wrap input {width:100%;padding-left:34px!important;padding-right:30px!important}
+.dl-search-ico {position:absolute;left:11px;width:15px;height:15px;color:var(--ink-muted);pointer-events:none}
+.dl-search-clear {position:absolute;right:8px;width:22px;height:22px;display:grid;place-items:center;border-radius:3px;color:var(--ink-muted);font-size:16px;line-height:1}
+.dl-search-clear:hover {background:var(--surface-3);color:var(--ink)}
+.dl-compat-btn {height:36px;padding:0 12px;border:1.5px solid var(--rule-strong);border-radius:6px;font-size:13px;font-weight:700;color:var(--ink-muted);display:inline-flex;align-items:center;gap:6px;white-space:nowrap;flex:none}
+.dl-compat-btn:hover {border-color:var(--ink);color:var(--ink);background:var(--surface-3)}
+.dl-compat-btn.sel {border-color:var(--sig);color:var(--sig);background:var(--surface-2)}
+.dl-filter-row {display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin-top:8px;flex:none}
+.dl-filter-row.cols-3 {grid-template-columns:repeat(3,minmax(0,1fr))}
+.dl-filter-row select {min-height:34px!important;height:34px!important;padding:4px 28px 4px 10px!important;font-size:13px!important;min-width:0;width:100%}
+.dl-reset-link {height:30px;padding:0 10px;border:1.5px solid var(--rule-strong);border-radius:6px;font-size:12.5px;font-weight:700;color:var(--ink);white-space:nowrap}
+.dl-reset-link:hover {border-color:var(--ink);color:var(--ink);background:var(--surface-3)}
+.src-dot {display:inline-flex;align-items:center;gap:4px;font:600 11.5px/1 "IBM Plex Mono",monospace;color:var(--ink-muted)}
+.src-dot svg {width:12px;height:12px;flex:none}
+.downloads-top {position:relative;z-index:25}
+.downloads-top .tab span,.core-bar .tab span {line-height:1}

@@ -214,9 +214,16 @@ fn validate(nodes: &[Node<'_>], report: &mut InspectionReport) {
         }
     }
     for (&id, entries) in &providers {
-        let direct = entries
-            .iter()
-            .filter(|p| p.index.is_some() && p.location.mod_id == id);
+        // 仅校验外层独立模组 JAR 间的重复 ID；内嵌 Jar-in-Jar（如多个模组同时打包 fabric-api-base）
+        // 属于加载器自动按最高版本去重的正常依赖共享，绝非模组重复安装异常。
+        let direct = entries.iter().filter(|p| {
+            p.index.is_some()
+                && p.location.mod_id == id
+                && p.location
+                    .source
+                    .as_ref()
+                    .is_some_and(|s| s.nested_entries.is_empty())
+        });
         let mut sources: Vec<_> = direct.map(|p| p.location.clone()).collect();
         sources.dedup_by(|a, b| a.source == b.source);
         if sources.len() > 1 {

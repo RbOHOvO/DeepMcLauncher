@@ -4,8 +4,11 @@
 //! 以及外置登录所需 `authlib-injector.jar` 的存在性校验与哈希下载。
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
+
+const JAVA_SCAN_CACHE_TTL: Duration = Duration::from_secs(300);
 
 use crate::error::{DmcError, DmcResult};
 use crate::java::{plan_java_runtime, scan_local_javas, HostPlatform, JavaMatchRequest};
@@ -38,13 +41,23 @@ pub(super) fn verify_javaagent_jar_present(extra_jvm_args: &[String]) -> DmcResu
 }
 
 impl AppCore {
-    /// 扫描本机系统路径与 `<DataRoot>/pool/runtimes/` 下已安装的 Java 运行时列表。
+    /// 实时扫描本机系统路径与 `<DataRoot>/pool/runtimes/` 下已安装的 Java 运行时并刷新热缓存。
     pub async fn probe_local_java(&self) -> DmcResult<Vec<JavaRuntimeInfo>> {
         let data_root = self
             .persistent
             .as_ref()
             .map(|p| p.paths.data_root.as_path());
-        Ok(scan_local_javas(data_root).await)
+        let list = scan_local_javas(data_root).await;
+        self.meta_cache().put_java(&list);
+        Ok(list)
+    }
+
+    /// 优先返回热缓存中的本机 Java 列表（0ms），未命中或过期时再执行扫描（供 `java.list` 复用）。
+    pub async fn probe_local_java_cached(&self) -> DmcResult<Vec<JavaRuntimeInfo>> {
+        if let Some(cached) = self.meta_cache().get_java(JAVA_SCAN_CACHE_TTL) {
+            return Ok(cached);
+        }
+        self.probe_local_java().await
     }
 
     /// 扫描本机 Java 并为目标 Minecraft 版本生成元数据驱动匹配/自动安装计划。

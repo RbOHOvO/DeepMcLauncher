@@ -130,7 +130,9 @@ pub(super) fn selected_changes(
             format!("{}.disabled", item.file.filename)
         };
         let rel = mod_rel(&name)?;
-        if installed.get(&item.installed.file_name) != Some(&item.installed)
+        if installed
+            .get(&item.installed.file_name)
+            .is_none_or(|actual| !matches_installed_file(actual, &item.installed))
             || !item
                 .latest
                 .supports(inspection.loader, &inspection.mc_version)
@@ -160,6 +162,16 @@ pub(super) fn selected_changes(
         });
     }
     Ok(changes)
+}
+
+fn matches_installed_file(actual: &InstalledModEntry, expected: &InstalledModEntry) -> bool {
+    actual.file_name == expected.file_name
+        && actual.rel_path == expected.rel_path
+        && actual.enabled == expected.enabled
+        && actual.size_bytes == expected.size_bytes
+        && actual.sha256 == expected.sha256
+        && actual.sha1 == expected.sha1
+        && actual.sha512 == expected.sha512
 }
 
 fn is_uninstalled_update(

@@ -1,0 +1,31 @@
+/** 锁定稿的构成主义自定义下拉控件。 */
+.sw-select {position:relative;display:inline-flex;min-width:0;width:100%}
+.sw-select.inline {width:auto;min-width:136px}
+.sw-select.target-sel {width:236px;flex:none}
+.sw-select.open {z-index:45}
+.sw-trigger {
+  width:100%;height:34px;padding:0 10px;border:1.5px solid var(--rule-strong);border-radius:6px;
+  background:var(--surface-1);color:var(--ink);font-size:13px;font-weight:600;
+  display:flex;align-items:center;justify-content:space-between;gap:8px;white-space:nowrap;text-align:left;
+  transition:border-color .12s,background .12s;
+}
+.sw-trigger:hover,.sw-select.open .sw-trigger {border-color:var(--ink);background:var(--surface-3)}
+.sw-trigger.active {border-color:var(--sig);color:var(--sig);background:var(--surface-2)}
+.sw-trigger span {overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sw-chev {width:10px;height:6px;flex:none;color:var(--ink-muted);transition:transform .14s}
+.sw-select.open .sw-chev {transform:rotate(180deg);color:var(--sig)}
+.sw-menu {
+  position:absolute;top:calc(100% + 4px);left:0;min-width:100%;max-height:260px;overflow-y:auto;
+  z-index:50;background:var(--surface-1);border:1.5px solid var(--ink);border-radius:6px;
+  box-shadow:3px 3px 0 rgba(0,0,0,.14);padding:4px;display:flex;flex-direction:column;gap:2px;
+}
+:root[data-theme^="oled"] .sw-menu {border-color:var(--rule-strong);box-shadow:3px 3px 0 #000}
+.sw-menu.align-right {left:auto;right:0}
+.sw-opt {
+  height:32px;min-height:32px;padding:0 10px;border-radius:4px;
+  display:flex;align-items:center;justify-content:space-between;gap:12px;
+  font-size:13px;font-weight:600;color:var(--ink);white-space:nowrap;text-align:left;width:100%;
+}
+.sw-opt:hover {background:var(--surface-3)}
+.sw-opt.sel {background:var(--surface-2);color:var(--sig);font-weight:700}
+.sw-opt svg {width:12px;height:12px;flex:none}

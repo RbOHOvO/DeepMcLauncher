@@ -608,3 +608,32 @@ version = "1.2.0"
         unknown_report.anomalies
     );
 }
+
+#[test]
+fn shared_nested_jij_libraries_do_not_trigger_duplicate_mod_id() {
+    let dir = tempdir().unwrap();
+    let base_new = fabric(json!({"id":"fabric-api-base","version":"0.5.0+abc"}), &[]);
+    let base_old = fabric(json!({"id":"fabric-api-base","version":"0.4.63+def"}), &[]);
+    let api = fabric(
+        json!({"id":"fabric-api","version":"0.136.1","jars":[{"file":"META-INF/jars/base.jar"}]}),
+        &[("META-INF/jars/base.jar", &base_new)],
+    );
+    let sodium = fabric(
+        json!({"id":"sodium","version":"0.7.3","jars":[{"file":"META-INF/jars/base.jar"}]}),
+        &[("META-INF/jars/base.jar", &base_new)],
+    );
+    let iris = fabric(
+        json!({"id":"iris","version":"1.9.6","jars":[{"file":"META-INF/jars/base.jar"}]}),
+        &[("META-INF/jars/base.jar", &base_old)],
+    );
+    write(dir.path(), "fabric-api.jar", &api);
+    write(dir.path(), "sodium.jar", &sodium);
+    write(dir.path(), "iris.jar", &iris);
+
+    let report = inspect_instance(&request(dir.path(), LoaderKind::Fabric)).unwrap();
+    assert!(
+        report.anomalies.is_empty(),
+        "nested JiJ libraries shared across mods must not report DUPLICATE_MOD_ID: {:?}",
+        report.anomalies
+    );
+}

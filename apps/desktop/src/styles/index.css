@@ -1,0 +1,14 @@
+/** 按 v26 原始级联顺序载入样式，并接入 React 壳层。 */
+@import "./tokens.css";
+@import "./layout.css";
+@import "./components.css";
+@import "./pages-versions.css";
+@import "./components-dialogs.css";
+@import "./pages-downloads.css";
+@import "./components-select.css";
+@import "./pages-download-details.css";
+@import "./components-accounts.css";
+@import "./pages.css";
+@import "./layout-motion.css";
+@import "./shell.css";
+@import "./typography-scale.css";

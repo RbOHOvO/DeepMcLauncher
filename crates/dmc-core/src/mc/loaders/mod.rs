@@ -35,8 +35,8 @@ pub use forge::{
 };
 /// NeoForge 加载器、版本匹配接口和官方端点。
 pub use neoforge::{
-    neoforge_matches_mc_version, parse_maven_metadata_versions, NeoForgeLoader,
-    NEOFORGE_MAVEN_BASE_URL,
+    filter_neoforge_versions, neoforge_matches_mc_version, parse_maven_metadata_versions,
+    NeoForgeLoader, NEOFORGE_MAVEN_BASE_URL,
 };
 /// Quilt 加载器和官方元数据端点。
 pub use quilt::{QuiltLoader, QUILT_MAVEN_BASE_URL, QUILT_META_BASE_URL};

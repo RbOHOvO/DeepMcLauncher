@@ -1,0 +1,78 @@
+/** 锁定稿的多账号弹层、内联三渠道登录表单与设置页账号名册。 */
+/* Multi-account switcher popover & Settings roster */
+.pop {
+  width:448px; max-height:620px; overflow-y:auto; outline:none;
+  bottom:calc(100% - var(--stage-height) + 10px);
+  box-shadow:none;
+}
+.acc-list { display:flex; flex-direction:column; gap:7px; margin-bottom:12px }
+.acc-item {
+  width:100%; display:flex; align-items:center; gap:12px; padding:9px 11px; text-align:left;
+  border:1.5px solid var(--rule-soft); border-radius:6px; background:var(--surface-1);
+  transition:border-color .12s,background .12s;
+}
+.acc-item:hover:not(:disabled) { border-color:var(--ink); background:var(--surface-3) }
+.acc-item.sel { border-color:var(--sig); background:var(--surface-2); box-shadow:inset 3px 0 var(--sig) }
+.acc-item svg { width:36px; height:36px; flex:none; image-rendering:pixelated; overflow:visible }
+.acc-item-meta { min-width:0; flex:1 }
+.acc-item-meta b { display:block; font-size:17px; line-height:1.25; white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+.acc-item-meta small { display:block; font:600 13px/1.3 "IBM Plex Mono",monospace; color:var(--ink-muted); margin-top:2px }
+.acc-tag { font:700 13px/1 "IBM Plex Mono",monospace; padding:4px 7px; border:1px solid var(--rule-soft); border-radius:3px; color:var(--ink-muted); flex:none }
+.acc-item.sel .acc-tag { border-color:var(--sig); color:var(--sig) }
+.acc-override-note {
+  margin-bottom:10px; padding:8px 10px; border-left:3px solid var(--warn); background:var(--warn-bg);
+  font-size:14.5px; line-height:1.4;
+}
+.acc-empty-tip { margin-bottom:12px; font-size:15.5px; color:var(--ink-muted); line-height:1.45 }
+.acc-pop-footer {
+  display:flex; align-items:center; justify-content:space-between; gap:8px;
+  padding-top:10px; border-top:1px solid var(--rule-soft);
+}
+.acc-add-box { border-top:1px solid var(--rule-soft); padding-top:12px; display:flex; flex-direction:column; gap:10px }
+.acc-kind-tabs { display:grid; grid-template-columns:repeat(3,1fr); gap:6px }
+.acc-kind-tabs button {
+  height:34px; font-size:14.5px; font-weight:700;
+  border:1.5px solid var(--rule-soft); border-radius:5px; color:var(--ink-muted); background:var(--surface-1);
+}
+.acc-kind-tabs button:hover:not(:disabled) { border-color:var(--ink); color:var(--ink) }
+.acc-kind-tabs button.sel { border-color:var(--sig); color:var(--sig); background:var(--surface-2) }
+.acc-form,.acc-ms-box { display:flex; flex-direction:column; gap:9px }
+.acc-add-box input:not([type="checkbox"]) {
+  width:100%; height:38px; padding:5px 11px; border:1.5px solid var(--rule-strong);
+  border-radius:6px; background:var(--surface-1); font-size:15.5px;
+}
+.acc-ms-actions { display:flex; gap:8px; flex-wrap:wrap }
+.acc-ms-actions > * { flex:1; min-width:130px }
+.acc-device-box {
+  padding:10px 12px; border:1.5px solid var(--rule-soft); border-radius:6px;
+  background:var(--surface-2); display:flex; flex-direction:column; gap:8px;
+}
+.acc-device-code { font:700 24px/1.2 "IBM Plex Mono",monospace; letter-spacing:.14em; color:var(--sig) }
+.acc-presets { display:flex; flex-wrap:wrap; gap:6px }
+.acc-preset-chip {
+  height:28px; padding:0 10px; border:1.5px solid var(--rule-soft); border-radius:4px;
+  background:var(--surface-1); color:var(--ink-muted); font-size:13.5px; font-weight:700;
+}
+.acc-preset-chip:hover,.acc-preset-chip.sel { border-color:var(--sig); color:var(--sig); background:var(--surface-2) }
+.acc-consent { margin:0; font-size:14px }
+.acc-consent input { width:auto; height:auto; accent-color:var(--sig) }
+.acc-add-foot { display:flex; align-items:center; justify-content:space-between; gap:8px; padding-top:2px }
+.acc-foot-right { display:flex; align-items:center; gap:6px }
+.acc-mini-btn { min-height:34px!important; height:34px; padding:0 12px!important; font-size:14.5px!important; border-radius:6px!important }
+.acc-mini-cta { min-height:34px!important; height:34px; padding:0 14px!important; font-size:14.5px!important; border-radius:6px!important }
+.acc-busy-line { margin-top:8px }
+.acc-error { margin-top:10px; font-size:14.5px; align-items:flex-start }
+.acc-error > div { flex:1; min-width:0 }
+.acc-error p { margin-top:4px; overflow-wrap:anywhere }
+.st-acc-roster { display:flex; flex-direction:column; gap:9px; margin-bottom:14px }
+.st-acc-card {
+  display:flex; align-items:center; gap:13px; padding:11px 13px;
+  border:1.5px solid var(--rule-soft); border-radius:6px; background:var(--surface-1);
+}
+.st-acc-card.sel { border-color:var(--sig); background:var(--surface-2); box-shadow:inset 3px 0 var(--sig) }
+.st-acc-card svg { width:46px; height:46px; flex:none; image-rendering:pixelated; overflow:visible }
+.st-acc-info { min-width:0; flex:1 }
+.st-acc-info b { display:block; font-size:18px; line-height:1.25; white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+.st-acc-info small { display:block; margin-top:2px; font-size:14px }
+.st-acc-actions { display:flex; align-items:center; gap:6px; flex:none }
+.st-acc-actions .btn { height:32px; min-height:32px; padding:0 11px; font-size:14.5px; border-radius:4px }

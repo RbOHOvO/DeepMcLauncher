@@ -1,0 +1,79 @@
+/** 面向 1000×563 紧凑默认窗体的内容字号可读性增强，不破坏原版几何布局。 */
+/* 左侧导轨与首页文字微增 */
+.rail-item span:last-child { font-size:21px }
+#version-name { font-size:31px }
+#core-line { font-size:23px }
+#health-line,#ram-line { font-size:23px }
+.quick-index { font-size:15px }
+.run-select { font-size:15.5px }
+.run-popover time,.stop-btn { font-size:14.5px }
+
+/* 全站子页正文、标签、按钮与控件 */
+.subpage { font-size:19px }
+.micro,.mono,.badge,.telemetry,.technical { font-size:15.5px }
+.tab { font-size:19px }
+.tab-num { font-size:15px }
+.btn,.cta,.fieldbox,.subpage select,.subpage textarea,.subpage input:not([type="checkbox"],[type="range"]),#l3-modal input {
+  font-size:17px; min-height:38px;
+}
+.sw-trigger,.sw-opt { font-size:16px }
+.toggle { width:64px; height:28px; font-size:11.5px }
+#feedback { font-size:16.5px }
+#l3-modal,.wizard-panel { font-size:18.5px }
+
+/* 02 版本工作区 */
+.ver-id-tag { font-size:14px }
+#versions .version-caption .badge { font-size:13px }
+.main-actions .btn,.main-actions .cta { height:44px; min-height:44px; font-size:16.5px }
+.notice { font-size:17.5px }
+.notice .btn,.back-home,.v-dir-block .btn,.batch-float .btn,.shot-foot .btn { font-size:15px; height:32px; min-height:32px }
+.res-toolbar-right .btn,.chip-btn { font-size:16px; height:36px; min-height:36px }
+.sub-pills button { width:auto; min-width:84px; padding:0 13px; font-size:16px }
+.res-title b { font-size:18px }
+.res-title small,.v-fold-summary,.v-dir-tile span { font-size:14.5px }
+.pcl-btn { font-size:15.5px; height:34px; min-height:34px; padding:0 12px }
+.res-tree,.v-params-grid .v-pair input,.v-params-grid .v-pair select,.pcl-name-pair input { font-size:16.5px }
+.v-params-kicker,.v-mem-modes button { font-size:14px }
+.v-fold-title { font-size:17px }
+.v-params-grid .v-jvm-row input,.v-hook-grid input,.v-input-sm { font-size:15.5px!important }
+.codebox { font-size:16px!important; line-height:1.75!important }
+.virtual-log-line { font-size:15.5px; line-height:27px }
+
+/* 03 下载工作区 */
+.core-row b { font-size:19px }
+.core-note { font-size:16px }
+.core-java { font-size:14px }
+.dl-field label,.dl-compat-btn,.dl-tag-chip { font-size:15.5px }
+.dl-field input { font-size:17px!important; min-height:40px!important; height:40px }
+.dl-filter-row select { font-size:15.5px!important; min-height:38px!important; height:38px!important }
+.dl-reset-link { font-size:14.5px; height:34px }
+.loader-card b { font-size:17px }
+.loader-card small,.dl-rel-item small,.dl-step-item small,.dl-check-row small { font-size:14.5px }
+.resource-row-main strong { font-size:18.5px }
+.resource-row-main .row-desc,.dl-rel-item b,.dl-step-item b,.dl-check-row { font-size:16px }
+.compat-tag,.src-dot,.dl-spec-cell span { font-size:13.5px }
+.dl-spec-cell b { font-size:15px }
+.downloads-work .rec strong { font-size:21px }
+
+/* 04 助手工作区 */
+.a-proj-picker .micro,.a-arch-toggle { font-size:14px }
+.a-proj-sel .sw-trigger { height:38px; font-size:16px }
+.a-sess-search { min-height:36px!important; height:36px!important; font-size:15px!important }
+.a-sess-title b { font-size:16px }
+.a-sess-item small,.a-preset-chip code { font-size:13.5px }
+.a-sess-menu button,.a-arch-row,.a-session-actions button,.a-fork { font-size:14.5px }
+.a-preset-chip { height:32px; font-size:15px }
+.a-foot button { height:34px; min-height:34px; font-size:15.5px }
+.a-binding strong { font-size:22px }
+
+/* 05 设置工作区 */
+.st-shell { font-size:19px }
+.st-tabs button { font-size:19px }
+.st-lead > span,.st-canvas small,.st-canvas code,.st-canvas .st-status { font-size:15.5px }
+.st-palette .palette-caption b { font-size:16.5px }
+.st-palette .palette-caption small { font-size:13.5px }
+.st-choice b { font-size:19.5px }
+.st-pairs .st-choice { font-size:17.5px }
+.st-canvas :is(input,select) { font-size:17.5px }
+.st-chip { font-size:15px }
+.st-plugin p { font-size:18.5px }

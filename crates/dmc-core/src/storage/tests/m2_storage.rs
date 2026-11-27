@@ -817,3 +817,47 @@ async fn snapshot_entry_fingerprints_cover_mod_packs_and_raw_configs() {
         None
     );
 }
+
+#[tokio::test]
+async fn delete_snapshot_removes_only_target_and_blocks_pending_op() {
+    let f = Fixture::new();
+    let core = crate::AppCore::open(f.paths.clone()).unwrap();
+    let first = core.create_instance_snapshot("lane-s2").await.unwrap();
+    let second = core.create_instance_snapshot("lane-s2").await.unwrap();
+
+    core.delete_instance_snapshot("lane-s2", &first.snapshot_id)
+        .await
+        .unwrap();
+    let remaining = core.list_instance_snapshots("lane-s2").await.unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].snapshot_id, second.snapshot_id);
+
+    // Deleting an already-deleted snapshot returns NOT_FOUND; invalid IDs fail closed.
+    let missing = core
+        .delete_instance_snapshot("lane-s2", &first.snapshot_id)
+        .await
+        .unwrap_err();
+    assert_eq!(missing.code, ErrorCode::NotFound);
+    let invalid = core
+        .delete_instance_snapshot("lane-s2", "../escape")
+        .await
+        .unwrap_err();
+    assert_eq!(invalid.code, ErrorCode::InvalidParams);
+
+    // An active pending_op.json must block snapshot deletion to protect crash recovery.
+    write_pending_op(
+        &f.root,
+        &PendingOpJournal {
+            pre_snapshot_id: second.snapshot_id.clone(),
+            op_kind: "test".into(),
+            created_at: 1,
+            items: Vec::new(),
+        },
+    )
+    .unwrap();
+    let busy = core
+        .delete_instance_snapshot("lane-s2", &second.snapshot_id)
+        .await
+        .unwrap_err();
+    assert_eq!(busy.code, ErrorCode::InstanceBusy);
+}

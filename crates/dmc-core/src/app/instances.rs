@@ -139,14 +139,19 @@ impl AppCore {
         };
 
         // 阶段二（落盘后提交）：磁盘已原子生效，以下全部内存态切换与能力广播均不返回业务错误。
-        {
+        let net_or_mirror_changed = {
             let mut guard = self.config.write().await;
+            let changed = guard.mirrors != candidate.mirrors || guard.network != candidate.network;
             *guard = candidate.clone();
-        }
+            changed
+        };
 
         self.mirrors.apply_settings(&candidate.mirrors);
         if let Some((mid, en)) = mirror_override {
             self.mirrors.set_mirror_enabled(mid, en);
+        }
+        if net_or_mirror_changed || mirror_override.is_some() {
+            self.meta_cache.invalidate_mirror_and_network(self.db_opt());
         }
         self.net_client.apply_network_rebuild(prepared_net);
         self.downloader
@@ -232,10 +237,13 @@ impl AppCore {
 
     /// 在单实例写锁内原子保存 `instance.toml` 并自动递增 `mutation_rev`。
     pub async fn save_instance(&self, config: &mut InstanceConfig) -> DmcResult<()> {
-        self.persistent()?
+        let res = self
+            .persistent()?
             .instance_store
             .save_instance_atomic(config)
-            .await
+            .await;
+        self.meta_cache.invalidate_inspection(&config.id);
+        res
     }
 
     /// 在实例写锁内绑定正式目录并读取配置与指纹。
@@ -252,26 +260,35 @@ impl AppCore {
         config: &mut InstanceConfig,
         expected_toml_sha256: Option<&str>,
     ) -> DmcResult<String> {
-        self.persistent()?
+        let res = self
+            .persistent()?
             .instance_store
             .save_instance_with_fingerprint(config, expected_toml_sha256)
-            .await
+            .await;
+        self.meta_cache.invalidate_inspection(&config.id);
+        res
     }
 
     /// 根据 `.dmc/pending_op.json` 恢复被中断的 `instance.toml` 写操作（有实际恢复返回 `true`）。
     pub async fn recover_instance_config(&self, id: &str) -> DmcResult<bool> {
-        self.persistent()?
+        let res = self
+            .persistent()?
             .instance_store
             .recover_instance_config(id)
-            .await
+            .await;
+        self.meta_cache.invalidate_inspection(id);
+        res
     }
 
     /// 不可逆删除正式实例目录；调用方**必须**先完成桌面端内真人类 L3 60 秒红框审批（INV-03）。
     pub async fn delete_instance_after_approval(&self, id: &str) -> DmcResult<()> {
-        self.persistent()?
+        let res = self
+            .persistent()?
             .instance_store
             .delete_instance_dir(id)
-            .await
+            .await;
+        self.meta_cache.invalidate_inspection(id);
+        res
     }
 }
 

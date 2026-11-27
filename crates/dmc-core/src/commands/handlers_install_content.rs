@@ -11,7 +11,7 @@ mod mod_download;
 #[path = "mod_install_tests.rs"]
 mod tests;
 
-use serde_json::{json, Value};
+use serde_json::Value;
 use sha2::{Digest, Sha512};
 use ulid::Ulid;
 
@@ -21,7 +21,7 @@ use crate::commands::{check_cancel, Invocation};
 use crate::content::mods::{
     hash_mod_stream, install_verified_mod_file_bound, mod_rel, ModMutationResult,
 };
-use crate::content::search::{format_bilingual_title, mcmod_url, public_mod_url};
+use crate::content::search::public_mod_url;
 use crate::mc::clones;
 use crate::storage::{clone_io, validate_id};
 use crate::types::{AssetKind, DownloadItem, GameSpec, InstanceConfig};
@@ -29,7 +29,7 @@ use crate::types::{AssetKind, DownloadItem, GameSpec, InstanceConfig};
 use crate::{DmcError, DmcResult};
 use mod_download::{resolve_mod_download, ResolvedModDownload};
 
-/// 查询 Modrinth 项目详情并关联本地中文词典译名与 MC 百科链接。
+/// 查询 Modrinth 项目详情并关联本地中文词典译名与 MC 百科链接（自动命中二级缓存）。
 pub(in crate::commands) async fn get_project(
     ctx: Invocation<'_>,
     p: GetProjectParams,
@@ -39,35 +39,12 @@ pub(in crate::commands) async fn get_project(
     if slug_or_id.is_empty() {
         return Err(DmcError::invalid_params("id_or_slug 不能为空。"));
     }
-    let project = ctx
-        .core()
-        .modrinth_client()
-        .get_project(slug_or_id, ctx.cancel.clone())
-        .await?;
-    let core = ctx.core().clone();
-    let slug = project.slug.clone();
-    let zh_row = tokio::task::spawn_blocking(move || {
-        let _ = core.ensure_zh_mod_index_seeded();
-        core.db().ok()?.lookup_zh_mod_by_slug(&slug).ok().flatten()
-    })
-    .await
-    .unwrap_or_default();
-    let zh_name = zh_row.as_ref().map(|r| r.zh_name.clone());
-    let display_title = format_bilingual_title(zh_name.as_deref(), &project.title);
-    let mcmod = zh_row.as_ref().and_then(|r| r.mcmod_id.map(mcmod_url));
-    Ok(json!({
-        "id": project.id,
-        "slug": project.slug,
-        "title": project.title,
-        "display_title": display_title,
-        "zh_name": zh_name,
-        "project_type": project.project_type,
-        "description": project.description,
-        "mcmod_url": mcmod,
-    }))
+    ctx.core()
+        .get_modrinth_project_cached(slug_or_id, ctx.cancel.clone())
+        .await
 }
 
-/// 按可选加载器与游戏版本过滤列出 Modrinth 项目可用发布版本。
+/// 按可选加载器与游戏版本过滤列出 Modrinth 项目可用发布版本（自动命中二级缓存与单飞合并）。
 pub(in crate::commands) async fn list_project_versions(
     ctx: Invocation<'_>,
     p: ListProjectVersionsParams,
@@ -79,8 +56,7 @@ pub(in crate::commands) async fn list_project_versions(
     }
     let versions = ctx
         .core()
-        .modrinth_client()
-        .list_project_versions(slug_or_id, &p.loaders, &p.game_versions, ctx.cancel.clone())
+        .list_modrinth_versions_cached(slug_or_id, &p.loaders, &p.game_versions, ctx.cancel.clone())
         .await?;
     result(versions)
 }
@@ -122,6 +98,11 @@ pub(in crate::commands) async fn install_mod(
 
     let commit_res = commit_downloaded_mod(&ctx, &data_root, &p, &spec, &tmp_jar, target).await;
     let _ = tokio::fs::remove_file(&tmp_jar).await;
+    if p.clone_id.is_none() {
+        ctx.core()
+            .meta_cache()
+            .invalidate_inspection(&p.instance_id);
+    }
     result(commit_res?)
 }
 

@@ -109,11 +109,12 @@ commands! {
     "instance.diff_clone", "对比副本、基线和正式实例", "safe", true, CloneId => diff_clone;
     "instance.discard_clone", "销毁闲置测试副本", "safe", true, CloneId => discard_clone;
     "instance.get", "读取实例配置", "safe", true, InstanceId => get_instance;
+    "instance.import", "从本地整合包导入并创建独立版本，读取宿主机路径需要 L3 审批", "critical", false, ImportModpackParams => import_instance;
     "instance.list", "列出实例", "safe", true, Empty => list_instances;
     "instance.update", "更新实例配置，修改钩子需要 L2 确认", "dynamic", true, UpdateInstance => update_instance;
     "jar.inspect", "体检实例的模组和嵌套 JAR", "safe", true, Inspect => inspect / CloneInspect => inspect_clone;
     "java.install", "自动下载校验并安装 Java 运行时至共享池", "safe", true, InstallJavaParams => install_java;
-    "java.list", "列出本机可用的 Java 运行时", "safe", true, Empty => scan_java;
+    "java.list", "列出本机可用的 Java 运行时", "safe", true, Empty => list_java;
     "java.match", "按 Minecraft 版本匹配推荐 Java 与 Rosetta 状态", "safe", true, MatchJavaParams => match_java;
     "java.scan", "扫描本机 Java 运行时", "safe", true, Empty => scan_java;
     "log.read", "读取已脱敏的运行日志尾段", "safe", true, LogRead => read_log;
@@ -137,6 +138,7 @@ commands! {
     "saves.list", "列出实例存档", "safe", true, InstanceId => list_saves;
     "saves.restore", "从备份还原正式存档", "critical", false, RestoreSave => restore_save;
     "snapshot.create", "为实例拍摄手动快照", "safe", true, InstanceId => create_snapshot;
+    "snapshot.delete", "删除实例的一份历史配置快照", "safe", true, SnapshotId => delete_snapshot;
     "snapshot.list", "列出实例快照", "safe", true, InstanceId => list_snapshots;
     "snapshot.preflight", "检查快照回滚所需文件", "safe", true, SnapshotId => preflight_rollback;
     "snapshot.recover_pending_op", "恢复实例中断的写事务", "safe", true, InstanceId => recover_pending;

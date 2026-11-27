@@ -238,3 +238,55 @@ fn dictionary_queries_keep_literal_wildcards_and_batched_slug_order() {
         ]
     );
 }
+
+#[test]
+fn pcl_default_mod_recommendation_excludes_libraries_and_supports_category_and_datapack() {
+    let default_mod = ContentSearchRequest {
+        project_type: Some("mod".into()),
+        ..Default::default()
+    };
+    assert_eq!(resolve_modrinth_index(&default_mod), "follows");
+    assert_eq!(
+        build_modrinth_facets(&default_mod),
+        json!([["project_type:mod"], ["categories!=library"]])
+    );
+
+    let library_browse = ContentSearchRequest {
+        project_type: Some("mod".into()),
+        category: Some("library".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        build_modrinth_facets(&library_browse),
+        json!([["categories:library"], ["project_type:mod"]])
+    );
+
+    let downloads_sort = ContentSearchRequest {
+        project_type: Some("mod".into()),
+        sort: Some("downloads".into()),
+        ..Default::default()
+    };
+    assert_eq!(resolve_modrinth_index(&downloads_sort), "downloads");
+    assert_eq!(
+        build_modrinth_facets(&downloads_sort),
+        json!([["project_type:mod"]])
+    );
+
+    let datapack_req = ContentSearchRequest {
+        project_type: Some("datapack".into()),
+        mc_version: Some("1.21.4".into()),
+        category: Some("worldgen".into()),
+        offset: 20,
+        limit: 20,
+        ..Default::default()
+    };
+    assert_eq!(resolve_modrinth_index(&datapack_req), "follows");
+    assert_eq!(
+        build_modrinth_facets(&datapack_req),
+        json!([
+            ["versions:1.21.4"],
+            ["categories:worldgen"],
+            ["project_type:datapack"]
+        ])
+    );
+}

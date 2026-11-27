@@ -234,6 +234,90 @@ async fn normal_updates_use_appcore_and_hooks_require_confirmation() {
     .await
     .unwrap();
     assert_eq!(snapshots[0]["snapshot_id"], manual["snapshot_id"]);
+    call(
+        &dispatcher,
+        "snapshot.delete",
+        json!({"instance_id": "sample", "snapshot_id": manual["snapshot_id"]}),
+    )
+    .await
+    .unwrap();
+    let after = call(
+        &dispatcher,
+        "snapshot.list",
+        json!({"instance_id": "sample"}),
+    )
+    .await
+    .unwrap();
+    assert!(!after
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item["snapshot_id"] == manual["snapshot_id"]));
+}
+
+#[tokio::test]
+async fn instance_import_requires_l3_approval_and_creates_instance_from_mrpack() {
+    use std::io::Write;
+    let (temp, cli) = fixture(DispatchChannel::OfflineCli);
+    let core = cli.core().clone();
+    let pack = temp.path().join("skytech.mrpack");
+    {
+        let file = std::fs::File::create(&pack).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default();
+        zip.start_file("modrinth.index.json", opts).unwrap();
+        zip.write_all(
+            json!({
+                "formatVersion": 1,
+                "game": "minecraft",
+                "versionId": "2.1.0",
+                "name": "SkyTech",
+                "dependencies": { "minecraft": "1.21.8", "fabric-loader": "0.16.14" },
+                "files": []
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+        zip.start_file("overrides/config/sky.toml", opts).unwrap();
+        zip.write_all(b"enabled = true\n").unwrap();
+        zip.finish().unwrap();
+    }
+
+    // Without desktop L3 approval handler, offline CLI / headless must fail with GUI_NOT_CONNECTED.
+    let err = call(
+        &cli,
+        "instance.import",
+        json!({ "archive_path": pack, "install_core": false }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code, ErrorCode::GuiNotConnected);
+
+    // With desktop L3 approval, instance is created and overrides are extracted safely.
+    let approval = Arc::new(Approval {
+        decision: L3Decision::Approved,
+        requests: Mutex::new(Vec::new()),
+    });
+    let desktop = CommandDispatcher::new(core.clone(), DispatchChannel::DesktopUi)
+        .with_l3_approval_handler(approval.clone());
+    let report = call(
+        &desktop,
+        "instance.import",
+        json!({ "archive_path": pack, "name": "SkyTech 本地版", "install_core": false }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(approval.requests.lock().unwrap().len(), 1);
+    assert_eq!(report["name"], "SkyTech 本地版");
+    assert_eq!(report["mc_version"], "1.21.8");
+    assert_eq!(report["loader"], "fabric");
+    assert_eq!(report["extracted_files"], 1);
+    let id = report["instance_id"].as_str().unwrap();
+    assert_eq!(
+        std::fs::read_to_string(core.instance_dir(id).unwrap().join("config/sky.toml")).unwrap(),
+        "enabled = true\n"
+    );
 }
 
 struct Approval {

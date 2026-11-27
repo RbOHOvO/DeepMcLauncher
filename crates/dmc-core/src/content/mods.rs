@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
+use std::io::{Seek, SeekFrom};
 use std::path::Path;
 
 use schemars::JsonSchema;
@@ -56,6 +57,30 @@ pub struct InstalledModEntry {
     pub sha512: String,
     /// 修改时间（Unix 秒），系统未提供时为空。
     pub modified_at: Option<i64>,
+    /// 从 JAR 描述文件提取的模组 ID（含已禁用模组）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mod_id: Option<String>,
+    /// 面向界面展示的模组名称（可叠加中文词典双语译名）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    /// 模组声明版本号。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// 模组简介（单行清洗后的摘要）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// 模组作者列表（最多前 3 位）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub authors: Vec<String>,
+    /// 从 JAR 内嵌图片提取的 Base64 Data URL（`image/png` 等，上限 128 KiB）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_data_url: Option<String>,
+    /// 关联的 MC 百科页面链接（命中本地中文词典时自动附带）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcmod_url: Option<String>,
+    /// 关联的 Modrinth 项目链接（命中本地中文词典时自动附带）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modrinth_url: Option<String>,
 }
 
 /// 一次实例文件事务的修订号及前置快照。
@@ -119,7 +144,7 @@ fn read_installed_mods(
 }
 
 fn installed_entry(
-    file: File,
+    mut file: File,
     file_name: String,
     rel_path: String,
 ) -> DmcResult<InstalledModEntry> {
@@ -132,10 +157,15 @@ fn installed_entry(
         .map(chrono::DateTime::<chrono::Utc>::from)
         .map(|t| t.timestamp());
     let (mut sha1, mut sha512) = (Sha1::new(), Sha512::new());
-    let (sha256, size_bytes) = hash_mod_stream(file, |chunk| {
+    let (sha256, size_bytes) = hash_mod_stream(&mut file, |chunk| {
         sha1.update(chunk);
         sha512.update(chunk);
     })?;
+    let meta = if file.seek(SeekFrom::Start(0)).is_ok() {
+        super::mod_meta::extract_mod_display_meta(file)
+    } else {
+        super::mod_meta::ModDisplayMeta::default()
+    };
     Ok(InstalledModEntry {
         enabled: !file_name.to_ascii_lowercase().ends_with(".disabled"),
         file_name,
@@ -145,6 +175,14 @@ fn installed_entry(
         sha256,
         sha512: hex::encode(sha512.finalize()),
         modified_at,
+        mod_id: meta.mod_id,
+        display_name: meta.display_name,
+        version: meta.version,
+        description: meta.description,
+        authors: meta.authors,
+        icon_data_url: meta.icon_data_url,
+        mcmod_url: None,
+        modrinth_url: None,
     })
 }
 

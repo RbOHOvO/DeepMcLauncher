@@ -1,0 +1,46 @@
+/** 补齐锁定稿助手工作区的局部消息、状态栏与卡片样式。 */
+.assistant-workspace { font-variant-numeric: tabular-nums; }
+.assistant-workspace .a-side { padding-top: 12px; }
+.assistant-workspace .bindbar { min-height: 50px; }
+.assistant-workspace .a-sess-row.sel { box-shadow: none; border-left: 3px solid var(--sig); }
+.assistant-workspace .a-sess-row:not(.sel) { border-left: 3px solid transparent; }
+.a-session-actions { display: flex; flex-wrap: wrap; gap: 5px; padding: 4px 7px 8px; }
+.a-session-actions button, .a-fork { font-size: 12px; color: var(--ink-muted); text-decoration: underline; }
+.a-session-actions button:hover, .a-fork:hover { color: var(--sig); }
+.a-workspace-main { display: flex; flex-direction: column; min-height: 0; }
+.a-workspace-main > .a-main { flex: 1; min-height: 0; overflow: hidden; }
+.a-page-status { margin: 8px 0 0 28px; }
+.a-binding { display: grid; gap: 4px; min-width: 0; overflow-wrap: anywhere; }
+.a-binding strong { font-size: 19px; }
+.a-onboard { margin: 10px 0 24px 28px; padding: 18px; border: 1px solid var(--rule); background: var(--surface-1); }
+.a-main .a-onboard { margin-left: 0; }
+.a-onboard h2 { margin: 0; }
+.a-onboard p { margin: 8px 0; }
+.a-live-status { display: flex; align-items: center; gap: 16px; padding: 6px 0; border-top: 1px solid var(--rule); }
+.a-live-status .sw-select { max-width: 235px; min-width: 145px; }
+.a-live-status .sw-menu { top: auto; bottom: calc(100% + 3px); }
+.a-live-status > .btn { margin-left: auto; }
+.a-inline-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+.a-message + .a-message { margin-top: 12px; }
+.a-message.a-user { border-left: 3px solid var(--sig); padding-left: 12px; }
+.a-reasoning { border-left: 2px solid var(--rule); padding-left: 12px; color: var(--ink-muted); }
+.a-reasoning summary, .a-tool-row summary { cursor: pointer; }
+.a-message p { margin-bottom: 6px; }
+.a-tool-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin: 8px 0; }
+.a-tool-row details { width: 100%; }
+.a-tool-row pre, .a-artifact pre {
+  margin: 8px 0; max-height: 180px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere;
+  background: var(--surface-2); border: 1px solid var(--rule); border-radius: 2px; padding: 10px;
+}
+.a-feedback { margin: 14px 0; border-radius: 2px; }
+.a-feedback-body { padding: 12px 0; overflow-wrap: anywhere; }
+.a-feedback-body ol { padding-left: 25px; }
+.a-feedback-body input { accent-color: var(--sig); }
+.a-feedback-body .a-conflict { color: var(--danger); }
+.a-feedback-body .notice.amber { border-left: 3px solid var(--warn); color: var(--warn); }
+.a-artifact { flex: 0 0 auto; margin: 0 0 8px; border-radius: 2px; }
+.a-artifact .diff-head .btn { margin-left: auto; }
+.a-artifact .micro { margin-top: 8px; }
+.a-undo { margin-top: 8px; }
+.a-undo:disabled { opacity: .45; }
+.a-notice { color: var(--ink-muted); margin: 0 0 5px; overflow-wrap: anywhere; }

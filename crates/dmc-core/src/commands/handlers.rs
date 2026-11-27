@@ -33,7 +33,16 @@ pub(super) async fn config_schema(_: Invocation<'_>, _: Empty) -> DmcResult<Valu
     result(schema_for!(AppConfig))
 }
 
-/// 扫描本机和共享池 Java。
+/// 读取已缓存的本机与共享池 Java 列表（未缓存时自动探测一次）。
+pub(super) async fn list_java(ctx: Invocation<'_>, _: Empty) -> DmcResult<Value> {
+    tokio::select! {
+        biased;
+        () = ctx.cancel.cancelled() => Err(super::cancelled()),
+        scan = ctx.core().probe_local_java_cached() => result(scan?),
+    }
+}
+
+/// 强制重新扫描本机和共享池 Java 并刷新缓存。
 pub(super) async fn scan_java(ctx: Invocation<'_>, _: Empty) -> DmcResult<Value> {
     tokio::select! {
         biased;
@@ -154,6 +163,14 @@ pub(super) async fn list_snapshots(ctx: Invocation<'_>, p: InstanceId) -> DmcRes
 /// 手动拍摄实例快照。
 pub(super) async fn create_snapshot(ctx: Invocation<'_>, p: InstanceId) -> DmcResult<Value> {
     result(ctx.core().create_instance_snapshot(&p.instance_id).await?)
+}
+
+/// 删除实例的一份历史配置快照。
+pub(super) async fn delete_snapshot(ctx: Invocation<'_>, p: SnapshotId) -> DmcResult<Value> {
+    ctx.core()
+        .delete_instance_snapshot(&p.instance_id, &p.snapshot_id)
+        .await?;
+    Ok(Value::Null)
 }
 
 /// 检查快照回滚所需文件。

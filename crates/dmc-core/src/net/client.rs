@@ -104,6 +104,17 @@ fn apply_active_proxy(builder: ClientBuilder, proxy: &ActiveProxy) -> ClientBuil
     }
 }
 
+fn configure_base_builder(ua: &str, timeout: Duration, proxy: &ActiveProxy) -> ClientBuilder {
+    let builder = Client::builder()
+        .user_agent(ua)
+        .connect_timeout(timeout)
+        .tcp_nodelay(true)
+        .tcp_keepalive(Duration::from_secs(30))
+        .pool_max_idle_per_host(16)
+        .pool_idle_timeout(Duration::from_secs(90));
+    apply_active_proxy(builder, proxy)
+}
+
 impl NetClient {
     /// 根据 `NetworkSettings` 与可选的解密代理凭据创建默认超时的 `NetClient`。
     pub fn new(
@@ -127,14 +138,11 @@ impl NetClient {
     ) -> DmcResult<Self> {
         let user_agent = normalize_polite_user_agent(&settings.user_agent);
         let proxy = resolve_active_proxy(settings, proxy_creds)?;
-        let bootstrap_http = apply_active_proxy(
-            Client::builder()
-                .user_agent(&user_agent)
-                .connect_timeout(connect_timeout),
-            &proxy,
-        )
-        .build()
-        .map_err(|err| sanitize_reqwest_error("Failed to initialize DoH bootstrap client", &err))?;
+        let bootstrap_http = configure_base_builder(&user_agent, connect_timeout, &proxy)
+            .build()
+            .map_err(|err| {
+                sanitize_reqwest_error("Failed to initialize DoH bootstrap client", &err)
+            })?;
 
         let doh = DohResolverState::new(
             DohConfig::from_network_settings(settings),
@@ -142,15 +150,10 @@ impl NetClient {
             proxy_bypass_host(settings),
         );
 
-        let http = apply_active_proxy(
-            Client::builder()
-                .user_agent(&user_agent)
-                .connect_timeout(connect_timeout)
-                .dns_resolver(Arc::new(doh.clone())),
-            &proxy,
-        )
-        .build()
-        .map_err(|err| sanitize_reqwest_error("Failed to initialize HTTP client", &err))?;
+        let http = configure_base_builder(&user_agent, connect_timeout, &proxy)
+            .dns_resolver(Arc::new(doh.clone()))
+            .build()
+            .map_err(|err| sanitize_reqwest_error("Failed to initialize HTTP client", &err))?;
 
         Ok(Self {
             initial_http: http.clone(),
@@ -174,24 +177,16 @@ impl NetClient {
         let user_agent = normalize_polite_user_agent(&settings.user_agent);
         let proxy = resolve_active_proxy(settings, proxy_creds)?;
         // DoH 引导客户端不挂载自定义 DNS 解析器，避免解析 DoH 端点自身域名时发生死锁递归。
-        let bootstrap_http = apply_active_proxy(
-            Client::builder()
-                .user_agent(&user_agent)
-                .connect_timeout(self.connect_timeout),
-            &proxy,
-        )
-        .build()
-        .map_err(|err| sanitize_reqwest_error("Failed to rebuild DoH bootstrap client", &err))?;
+        let bootstrap_http = configure_base_builder(&user_agent, self.connect_timeout, &proxy)
+            .build()
+            .map_err(|err| {
+                sanitize_reqwest_error("Failed to rebuild DoH bootstrap client", &err)
+            })?;
 
-        let http = apply_active_proxy(
-            Client::builder()
-                .user_agent(&user_agent)
-                .connect_timeout(self.connect_timeout)
-                .dns_resolver(Arc::new(self.doh.clone())),
-            &proxy,
-        )
-        .build()
-        .map_err(|err| sanitize_reqwest_error("Failed to rebuild HTTP client", &err))?;
+        let http = configure_base_builder(&user_agent, self.connect_timeout, &proxy)
+            .dns_resolver(Arc::new(self.doh.clone()))
+            .build()
+            .map_err(|err| sanitize_reqwest_error("Failed to rebuild HTTP client", &err))?;
 
         Ok(PreparedNetworkRebuild {
             http,

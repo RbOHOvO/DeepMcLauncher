@@ -1,0 +1,177 @@
+/** 下载工作台的六大页签状态胶囊、四栏筛选、简约旋环等待与取消布局。 */
+.downloads-work .d-detail,.downloads-work .d-index {min-width:0}
+.downloads-work .flat {width:100%}
+.downloads-work .rec.sel,.downloads-work .loader-card.sel,.downloads-work .flat.sel,
+.downloads-work .dl-rel-item.sel,.downloads-work .sw-menu {box-shadow:none}
+.downloads-work .dl-tab-ico {display:inline-flex;align-items:center}
+.downloads-work .dl-tab-badge {
+  display:inline-grid;place-items:center;min-width:20px;height:20px;padding:0 5px;
+  border-radius:3px;background:var(--sig);color:var(--on-sig);
+  font:700 12px/1 "IBM Plex Mono",monospace;
+}
+.downloads-work .mirror-pill {
+  display:inline-flex;align-items:center;gap:6px;height:32px;padding:0 11px;
+  border:1.5px solid var(--rule-soft);border-radius:4px;background:var(--surface-2);white-space:nowrap;
+}
+.downloads-work .mirror-pill .dot {width:7px;height:7px;border-radius:50%;background:currentColor}
+.downloads-work .mirror-pill.good {color:var(--ok);border-color:var(--ok)}
+.downloads-work .mirror-pill.bad {color:var(--danger);border-color:var(--danger);background:var(--danger-bg)}
+.downloads-work .dl-top-alert {margin-top:10px;flex:none}
+.downloads-work .core-bar {padding-bottom:2px}
+.downloads-work .core-tools {display:flex;align-items:center;gap:8px;min-width:0}
+.downloads-work .core-search-wrap {position:relative;display:flex;align-items:center;width:252px}
+.downloads-work .core-search-wrap input {width:100%;padding-right:30px!important}
+.downloads-work .core-refresh {height:34px;min-height:34px;padding:0 11px;font-size:14.5px;border-radius:6px;flex:none}
+.downloads-work .core-row {grid-template-columns:28px minmax(84px,auto) minmax(0,1fr) auto}
+.downloads-work .core-row-id {display:inline-flex;align-items:center;white-space:nowrap}
+.downloads-work .core-row-tags {display:inline-flex;align-items:center;justify-content:flex-end;gap:6px;white-space:nowrap}
+.downloads-work .core-badge {
+  font:700 12px/1 "IBM Plex Mono",monospace;padding:4px 7px;border-radius:3px;white-space:nowrap;
+  border:1px solid var(--sig);color:var(--sig);background:var(--surface-2);
+}
+.downloads-work .core-detail {overflow:hidden;gap:8px}
+.downloads-work .dl-detail-body {flex:1;min-height:0;display:flex;flex-direction:column;gap:8px;padding-right:2px}
+.downloads-work .core-detail .dl-head-card {padding-bottom:7px;gap:11px}
+.downloads-work .core-detail .dl-head-card > div {min-width:0}
+.downloads-work .core-detail .dl-head-card h2 {font-size:22px;line-height:1.15;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.downloads-work .core-detail .dl-head-card .micro,
+.downloads-work .core-detail .dl-head-card .dl-inline-spin {
+  display:flex;align-items:center;height:22px;line-height:1;margin-top:3px;padding:0;white-space:nowrap;
+}
+.downloads-work .core-detail .dl-field {gap:4px}
+.downloads-work .core-detail .dl-field .bar {height:22px;min-height:22px;flex-wrap:nowrap;gap:10px}
+.downloads-work .core-detail .dl-field .bar > label {flex:none;line-height:1;white-space:nowrap}
+.downloads-work .core-detail .dl-field .bar > .micro,
+.downloads-work .core-detail .dl-field .bar > .dl-inline-spin {height:22px;line-height:1;padding:0;white-space:nowrap;flex:none}
+.downloads-work .core-detail .dl-field input {min-height:36px!important;height:36px!important}
+.downloads-work .core-detail .loader-grid {gap:6px}
+.downloads-work .core-detail .loader-card {padding:6px 10px}
+.downloads-work .core-detail .loader-card.full {padding:5px 10px}
+.downloads-work .core-detail .dl-extras.cols-2 {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px}
+.downloads-work .core-detail .dl-extras.cols-3 {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:7px}
+.downloads-work .core-detail .dl-check-row {
+  padding:6px 8px;gap:7px;border:1.5px solid var(--rule-soft);border-radius:6px;
+  background:var(--surface-1);transition:border-color .12s,background .12s;
+}
+.downloads-work .core-detail .dl-check-row.sel {border-color:var(--sig);background:var(--surface-2)}
+.downloads-work .core-detail .dl-check-row:hover:not(.muted) {border-color:var(--ink)}
+.downloads-work .core-detail .dl-check-row input[type="checkbox"] {
+  appearance:none;width:15px;height:15px;flex:none;margin:0;display:grid;place-items:center;
+  border:1.5px solid var(--rule-strong);border-radius:3px;background:var(--paper);
+}
+.downloads-work .core-detail .dl-check-row input[type="checkbox"]:checked {background:var(--sig);border-color:var(--sig)}
+.downloads-work .core-detail .dl-check-row input[type="checkbox"]:checked::after {
+  content:"";width:5px;height:9px;border:solid var(--on-sig);border-width:0 2px 2px 0;
+  box-sizing:border-box;transform:translateY(-1px) rotate(45deg);
+}
+.downloads-work .comp-ico {border-radius:4px}
+.downloads-work .core-detail .dl-check-row > span {display:flex;flex-direction:column;min-width:0}
+.downloads-work .core-detail .dl-check-row > span b {font-size:13.5px;line-height:1.2;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.downloads-work .core-detail .dl-check-row > span small {margin:1px 0 0;font-size:12px;line-height:1.2;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.downloads-work .core-detail .dl-spec-grid {padding:7px 11px;gap:4px 12px}
+.downloads-work .d-detail .tail {display:flex;flex-direction:column;gap:8px}
+.downloads-work .core-detail .tail {margin-top:0;padding-top:8px;border-top:1px solid var(--rule-soft)}
+.downloads-work .dl-outcome-row {display:flex;align-items:center;justify-content:space-between;gap:10px;min-width:0}
+.downloads-work .dl-outcome-row .micro {min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.downloads-work .dl-outcome-row.good .micro {color:var(--ok)}
+.downloads-work .dl-outcome-row.bad .micro {color:var(--danger)}
+.downloads-work .dl-check-row.muted {cursor:default;color:var(--ink-muted);background:var(--surface-2)}
+.downloads-work .dl-count-meta {margin-left:auto}
+.downloads-work .proj-icon svg,.downloads-work .proj-icon-lg svg {display:block;width:100%;height:100%}
+.downloads-work .proj-icon {border-radius:4px}
+.downloads-work .dl-rel-item,.downloads-work .dl-spec-grid {border-radius:6px}
+.downloads-work .dl-link {color:var(--sig);text-decoration:underline;white-space:nowrap}
+.downloads-work .dl-index-heading {margin:14px 0 6px}
+.downloads-work .dl-task {padding:10px 0;border-bottom:1px solid var(--rule-soft)}
+.downloads-work progress {width:100%;height:7px;accent-color:var(--sig)}
+.downloads-work .notice {overflow-wrap:anywhere}
+.downloads-work .d-detail h2,.downloads-work .dl-task {overflow-wrap:anywhere}
+.downloads-work .dl-head-copy {min-width:0}
+.downloads-work .dl-desc {margin:0;color:var(--ink-muted);line-height:1.5}
+.downloads-work .dl-ext-actions {display:flex;align-items:center;gap:8px;flex-wrap:wrap;flex:none}
+.downloads-work .dl-ext-btn {
+  height:34px;min-height:34px;padding:0 13px;border-radius:6px;
+  display:inline-flex;align-items:center;gap:7px;font-size:15px;font-weight:700;
+}
+.downloads-work .dl-ext-ico {width:15px;height:15px;flex:none;color:var(--sig)}
+.downloads-work .pcl-drop {margin:12px 0}
+.pack-preview-card {display:flex;flex-direction:column;gap:10px;padding:12px 14px;border:1.5px solid var(--rule-strong);border-radius:8px;background:var(--surface-2)}
+.pack-preview-head {display:flex;align-items:center;gap:8px;font-size:16px}
+.pack-summary {margin:0;line-height:1.45}
+.pack-cf-hint {margin:0;padding:6px 9px;background:var(--warn-bg);border-left:2.5px solid var(--warn);color:var(--ink)}
+.pack-name-field {margin-top:8px}
+.downloads-work .dl-pack-input {margin-top:12px}
+.downloads-work .dl-row-meta {display:inline-flex;align-items:center;gap:7px}
+.downloads-work .dl-release-scroll {min-height:90px;flex:1}
+.downloads-work .dl-head-card .close {margin-left:auto;flex:none}
+.downloads-work .dl-tail-actions,.downloads-work .dl-done-bar {display:flex;align-items:stretch;gap:10px}
+.downloads-work .dl-tail-actions .cta,.downloads-work .dl-done-bar > * {flex:1;min-width:0;margin-top:0}
+.downloads-work .dl-done-bar .btn {border-radius:10px;min-height:46px}
+.downloads-work .dl-cancel-btn {flex:none;white-space:nowrap;padding:0 16px;border-radius:10px}
+.downloads-work .dl-task-meta {display:inline-flex;align-items:center;gap:8px}
+.downloads-work .dl-task-cancel {height:28px;min-height:28px;padding:0 10px;font-size:14px;border-radius:4px}
+.downloads-work .dl-warn-note {color:var(--warn);font-size:13px;font-weight:700;line-height:1;white-space:nowrap;min-width:0;overflow:hidden;text-overflow:ellipsis}
+.downloads-work .dl-err-note {color:var(--danger)}
+.downloads-work .dl-inline-retry {color:var(--sig);font-weight:700;text-decoration:underline;cursor:pointer}
+.downloads-work .dl-reset-btn {
+  height:36px;min-height:36px;padding:0 13px;border:1.5px solid var(--rule-soft);border-radius:6px;
+  font-size:13.5px;font-weight:700;color:var(--ink-muted);white-space:nowrap;flex:none;
+  transition:border-color .12s,color .12s,background .12s;
+}
+.downloads-work .dl-reset-btn.active {border-color:var(--rule-strong);color:var(--ink)}
+.downloads-work .dl-reset-btn.active:hover {border-color:var(--sig);color:var(--sig);background:var(--surface-2)}
+.downloads-work .dl-reset-btn:disabled {opacity:.42;cursor:default}
+.downloads-work .dl-result-shell {position:relative;flex:1;min-height:0;display:flex;flex-direction:column;margin-top:8px}
+.downloads-work .dl-result-scroll {margin-top:0;flex:1;min-height:0;transition:opacity 140ms ease}
+.downloads-work .dl-result-scroll.is-updating {opacity:.62}
+.downloads-work .dl-fetch-bar {
+  position:absolute;top:0;left:0;right:0;height:2px;z-index:4;overflow:hidden;
+  background:var(--surface-3);pointer-events:none;
+}
+.downloads-work .dl-fetch-bar::after {
+  content:"";position:absolute;inset:0 auto 0 0;width:36%;background:var(--sig);
+  animation:dl-sweep 1s cubic-bezier(.4,0,.2,1) infinite;
+}
+@keyframes dl-sweep {
+  from { transform:translateX(-110%) }
+  to   { transform:translateX(310%) }
+}
+.downloads-work .dl-row-tags {display:inline-flex;align-items:center;gap:5px;flex-wrap:nowrap}
+.downloads-work .dl-cat-badge {
+  font:600 11.5px/1 "IBM Plex Mono","PingFang SC",sans-serif;padding:3px 6px;border-radius:3px;
+  border:1px solid var(--rule-soft);background:var(--surface-2);color:var(--ink-muted);white-space:nowrap;
+}
+.downloads-work .dl-pager {
+  display:flex;align-items:center;justify-content:space-between;gap:12px;flex:none;
+  padding-top:10px;margin-top:6px;border-top:1px solid var(--rule-soft);
+}
+.downloads-work .dl-pager-controls {display:inline-flex;align-items:center;gap:5px;flex:none}
+.downloads-work .dl-page-btn {
+  height:30px;min-height:30px;padding:0 10px;border:1.5px solid var(--rule-soft);border-radius:5px;
+  font-size:13px;font-weight:700;color:var(--ink);background:var(--surface-1);white-space:nowrap;
+  transition:border-color .12s,background .12s,color .12s;
+}
+.downloads-work .dl-page-btn.num {min-width:30px;padding:0 6px;font-family:"IBM Plex Mono",monospace}
+.downloads-work .dl-page-btn:hover:not(:disabled) {border-color:var(--ink);background:var(--surface-3)}
+.downloads-work .dl-page-btn.sel {border-color:var(--sig);background:var(--sig);color:var(--on-sig)}
+.downloads-work .dl-page-btn:disabled {opacity:.42;cursor:default}
+.downloads-work .dl-page-ellipsis {padding:0 3px;color:var(--ink-muted);font-size:13px}
+
+/* 简约单环 PCL 风格加载动效 */
+.dl-loading {
+  flex:1;min-height:180px;display:flex;flex-direction:column;align-items:center;justify-content:center;
+  gap:10px;padding:24px;text-align:center;color:var(--ink-muted);
+}
+.dl-loading b {font-size:17px;font-weight:700;color:var(--ink)}
+.dl-ring {width:28px;height:28px;flex:none;display:block}
+.dl-ring.sm {width:16px;height:16px}
+.dl-ring-track {fill:none;stroke:var(--rule-soft);stroke-width:2.2}
+.dl-ring-arc {
+  fill:none;stroke:var(--sig);stroke-width:2.4;stroke-linecap:round;
+  stroke-dasharray:20 48;transform-origin:50% 50%;
+  animation:dl-spin 1s cubic-bezier(.5,.15,.5,.85) infinite,dl-arc 1.35s ease-in-out infinite;
+}
+.dl-ring.sm .dl-ring-arc {stroke-dasharray:13 36;animation-name:dl-spin}
+.dl-inline-spin {display:inline-flex;align-items:center;gap:6px;padding:0;line-height:1;white-space:nowrap;color:var(--ink-muted)}
+@keyframes dl-spin { to { transform:rotate(360deg) } }
+@keyframes dl-arc { 0%,100% { stroke-dasharray:14 54 } 50% { stroke-dasharray:42 26 } }

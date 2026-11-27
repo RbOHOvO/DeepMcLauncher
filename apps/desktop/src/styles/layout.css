@@ -1,0 +1,174 @@
+/** 锁定稿的画布、导轨、首页海报、运行链与底栏。 */
+#sheet { --stage-height:79.596%; --control-left:26.67464%; --right-inset:24px; position:absolute; inset:0 auto auto 0; width:1672px; height:941px; transform-origin:0 0; overflow:hidden }
+.definitions { position:absolute; width:0; height:0; overflow:hidden }
+.rail { position:absolute; left:0; top:0; width:calc(7.41627% + 1px); height:var(--stage-height); border-right:2px solid var(--ink) }
+.brand.seal { position:absolute; left:31.5px; top:38px; width:58px; height:58px; background:transparent; outline:none; color:var(--ink); display:grid; place-items:center }
+.brand.seal svg { display:block; width:100%; height:100% }
+.brand.seal:focus-visible { outline:3px solid var(--sig); outline-offset:4px }
+.rail-item {
+  position:absolute; left:0; right:0; height:68px; transform:translateY(-50%); text-align:left;
+  transition:top 220ms cubic-bezier(.22,1,.36,1),height 220ms cubic-bezier(.22,1,.36,1);
+}
+.rail-scroll {
+  position:absolute; left:0; right:0; top:120px; bottom:20px;
+  display:flex; flex-direction:column; gap:8px; overflow-y:auto; scrollbar-width:none;
+}
+.rail-scroll::-webkit-scrollbar { display:none }
+.rail-item.is-flow { position:relative; top:auto; transform:none; flex:none }
+.rail-item.is-flow[aria-current]::before {
+  content:""; position:absolute; left:0; top:50%; transform:translateY(-50%);
+  width:4px; height:36px; background:var(--sig);
+}
+.rail-indicator {
+  position:absolute; left:0; top:-18px; width:4px; height:36px; background:var(--sig);
+  pointer-events:none; transition:transform 220ms cubic-bezier(.22,1,.36,1);
+}
+.rail-item .icon { position:absolute; left:15.7%; top:50%; transform:translateY(-50%); width:34px; height:34px; overflow:hidden; transition:color .16s,transform .14s cubic-bezier(.22,1,.36,1) }
+.rail-item:active .icon { transform:translateY(-50%) scale(.92) }
+.rail-item span:last-child { position:absolute; left:56.2%; top:50%; transform:translateY(-50%); font-size:19px; font-weight:750; line-height:1; transition:color .16s }
+.rail-item[aria-current],.rail-item:hover { --icon-color:var(--sig) }
+.rail-item[aria-current] span:last-child { color:var(--sig) }
+.icon svg { color:var(--icon-color,var(--ink)); width:100%; height:100%; transition:color .16s }
+.icon .cut { transition:transform .18s cubic-bezier(.2,.85,.25,1); transform-origin:17px 17px }
+.rail-item:hover .cut-home { transform:translateY(-2px) }
+.rail-item:hover .cut-versions { transform:translate(-2px,2px) }
+.rail-item:hover .cut-dl { transform:translateY(2.5px) }
+.rail-item:hover .cut-ai { transform:translateX(2px) }
+.rail-item:hover .cut-set-core { transform:rotate(45deg) }
+.stage { position:absolute; left:7.41627%; right:0; top:0; height:var(--stage-height); overflow:hidden }
+.page { position:absolute; inset:0 }
+#dmc-hero-sculpture { position:absolute; left:43.66925%; top:min(4.69613%, 40px); width:59.43152%; height:95.30387%; pointer-events:none }
+:root:is([data-theme="purple-paper"],[data-theme="oled-purple"],[data-theme="vermilion-paper"],[data-theme="oled-vermilion"],[data-theme="ochre-paper"],[data-theme="oled-ochre"]) #dmc-hero-sculpture { left:auto; right:0 }
+.wordmark,.index { position:absolute; overflow:visible; z-index:2 }
+.wordmark { left:64px; top:99px; width:919px; height:160px }
+.wordmark text { font:800 196px "Barlow Condensed",var(--display); letter-spacing:.006em; fill:var(--ink); text-rendering:geometricPrecision }
+.index { left:64px; top:37.84530%; width:320px; height:261px }
+.index text { font:700 300px "Helvetica Neue","Avenir Next",Arial,sans-serif; letter-spacing:.018em }
+.cross { position:absolute; width:29px; height:29px; transform:translate(-50%,-50%); pointer-events:none; z-index:2 }
+.cross::before,.cross::after { content:""; position:absolute; background:var(--ink) }
+.cross::before { left:0; right:0; top:calc(50% - .65px); height:1.3px }
+.cross::after { top:0; bottom:0; left:calc(50% - .65px); width:1.3px }
+.meta { position:absolute; left:64px; width:472px; line-height:1; white-space:nowrap; z-index:2 }
+#version-name { top:77.07182%; font-size:28px; font-weight:750 }
+.meta.rule { height:1.5px; background:var(--ink) }
+#core-line { top:calc(83.83978% + 2px); font:700 21px/1 "DIN Alternate","Helvetica Neue",monospace; letter-spacing:.015em }
+.health { top:calc(90.33149% + 4px); display:flex; justify-content:space-between; align-items:baseline }
+#health-line,#ram-line { font-size:21px; font-weight:700 }
+#health-line { display:inline-flex; align-items:center; gap:9px }
+#health-line::before { content:""; width:8px; height:8px; background:var(--sig) }
+#ram-line { font-family:"Helvetica Neue",Arial,sans-serif; letter-spacing:.02em }
+#home { bottom:auto; height:var(--stage-height); container-type:size }
+/* Single-column scrollable RUN rail aligned to top-right blank margin (0px jump at 8+ runs, floating unclipped popover). */
+.chain-wrap {
+  --dot:23px;
+  position:absolute; right:var(--right-inset); top:80px; width:var(--dot);
+  display:flex; flex-direction:column; align-items:center; gap:6px; z-index:6;
+}
+.chain-wrap.empty { display:none }
+.chain-head {
+  width:var(--dot); display:grid; place-content:center; text-indent:.16em;
+  font:700 11px/1 ui-monospace,monospace; letter-spacing:.16em; color:var(--ink);
+}
+.chain-count {
+  font:700 10px/1 "IBM Plex Mono",monospace; color:var(--sig); margin-top:-2px;
+}
+.chain-nav {
+  width:23px; height:14px; display:grid; place-items:center;
+  font-size:9px; line-height:1; color:var(--ink-muted);
+  border:1px solid var(--rule-soft); border-radius:2px; background:var(--surface-1);
+  transition:background .12s,color .12s,border-color .12s;
+}
+.chain-nav:hover { color:var(--paper); background:var(--ink); border-color:var(--ink) }
+.chain {
+  width:var(--dot); max-height:278px; overflow-y:auto; overflow-x:hidden;
+  scrollbar-width:none; display:flex; flex-direction:column; gap:14px; padding:2px 0;
+}
+.chain::-webkit-scrollbar { display:none }
+.run { position:relative; width:var(--dot); height:var(--dot); flex:none }
+.run-dot { position:relative; width:100%; height:100%; display:block; background:var(--ink); z-index:2; transition:background .14s }
+.run-dot::after { content:""; position:absolute; right:3px; top:3px; width:6px; height:6px; background:var(--sig) }
+.run.fresh .run-dot,.run.active .run-dot { background:var(--sig) }
+.run:is(:hover,:focus-within,.pop-open) .run-dot { box-shadow:2px 2px var(--sig) }
+.run-dot .run-idx { position:absolute; inset:0; display:grid; place-items:center; font:700 10px/1 "IBM Plex Mono",monospace; color:var(--paper); opacity:.9; pointer-events:none }
+.run-dot:has(.run-idx)::after { width:4px; height:4px; right:2px; top:2px }
+.run.active .run-dot .run-idx,.run.fresh .run-dot .run-idx { color:var(--on-sig); opacity:1 }
+.run.active .run-dot::after,.run.fresh .run-dot::after { background:var(--on-sig) }
+.run-popover {
+  position:absolute; right:calc(var(--right-inset) + 23px); top:100px;
+  padding-right:12px; z-index:16; transform:translateY(-50%);
+}
+.run-popover > div {
+  min-width:214px; position:relative; background:var(--paper); border:1.5px solid var(--ink);
+  padding:8px 10px; box-shadow:2px 2px var(--ink); display:grid;
+  grid-template-columns:1fr auto; gap:4px 10px; align-items:center;
+}
+.run-select { grid-column:1/-1; text-align:left; font-size:13.5px; font-weight:750; line-height:19px; white-space:nowrap; display:flex; align-items:center; gap:6px }
+.run-select::after { content:""; position:absolute; inset:0 }
+.run-select b { font:700 11.5px "IBM Plex Mono",monospace; color:var(--sig) }
+.run-pid { margin-left:auto; min-width:8.5ch; text-align:center; font:600 11px/1 "IBM Plex Mono",monospace; font-variant-numeric:tabular-nums; color:var(--ink-muted); padding:2px 5px; border:1px solid var(--rule-soft) }
+.run-popover time { display:inline-block; min-width:6.5ch; font:700 13px/19px "IBM Plex Mono",ui-monospace,monospace; font-variant-numeric:tabular-nums }
+.stop-btn { position:relative; z-index:2; display:flex; align-items:center; gap:5px; padding:0 4px; font-size:13px; line-height:19px }
+.stop-sq { width:8px; height:8px; background:currentColor }
+.stop-btn:hover,.stop-btn:focus-visible { color:var(--paper); background:var(--ink) }
+.dock { position:absolute; top:var(--stage-height); bottom:0; left:0; width:100%; z-index:4 }
+.dock::before { content:""; position:absolute; inset:0 0 auto; height:2px; background:var(--ink) }
+.account,.dock-rule { position:absolute; top:50%; transform:translateY(-50%) }
+.account { left:44px; width:calc(24.641% - 64px); height:118px; text-align:left; display:flex; align-items:center; gap:26px }
+.avatar { width:112px; height:112px; border:0; background:transparent; overflow:visible; image-rendering:pixelated; flex:none; transition:transform .14s ease }
+.account:hover .avatar { transform:translateY(-2px) }
+.account-text { display:grid; gap:5px }
+.account-text b { font-size:37px; font-weight:700; line-height:1.1; letter-spacing:-.03em }
+.account-text small { font-size:16.5px; font-weight:700; letter-spacing:.14em }
+.dock-rule { left:24.641%; height:114px; border-left:1.6px solid var(--ink) }
+.dock-actions,.launch-progress { position:absolute; inset:0 var(--right-inset) 0 var(--control-left); transition:opacity .22s,visibility 0s }
+.dock-actions { display:grid; grid-template-columns:466fr 300fr 392fr; gap:24px; align-items:center }
+.dock-action { height:92px; border:2px solid var(--ink); border-radius:10px; display:flex; align-items:center; font-weight:700; white-space:nowrap; transition:background .16s,color .16s }
+.dock-action:hover { background:var(--ink); color:var(--paper) }
+.action-mark { display:grid; place-items:center; width:94px; flex:none; height:48px; border-right:1.5px solid currentColor; font:700 38px/1 "Helvetica Neue",Arial,sans-serif }
+.action-mark span { text-box:trim-both cap alphabetic }
+.quick { padding-right:20px }
+.quick-index { display:flex; align-items:center; gap:7px; opacity:.55; font:700 13px/1 ui-monospace,monospace; letter-spacing:.1em }
+.quick-index svg { width:9px; height:16px }
+.config { justify-content:center; gap:16px }
+.config > svg { width:28px; height:28px }
+.config .action-label { flex:none }
+.action-label { flex:1; text-align:center; font-size:24px; line-height:1 }
+.launch { background:var(--sig); border-color:var(--sig); color:var(--on-sig); justify-content:center; gap:24px; font:700 42px/1 "Helvetica Neue","Avenir Next",Arial,sans-serif; letter-spacing:.05em }
+.launch:hover { background:var(--sig); color:var(--on-sig); outline:2px solid var(--ink); outline-offset:3px; filter:brightness(1.07) }
+.play { width:34px; height:39px; flex:none; display:block }
+.launch-word { width:172px; height:44px; overflow:visible; fill:currentColor }
+.launch-word text { transform:translateY(.5cap); font-weight:800; text-rendering:geometricPrecision }
+.launch-progress { display:flex; flex-direction:column; justify-content:center; visibility:hidden; opacity:0; transition:opacity .22s,visibility 0s .22s }
+.dock.busy .dock-actions { visibility:hidden; opacity:0; transition:opacity .22s,visibility 0s .22s }
+.dock.busy .launch-progress { visibility:visible; opacity:1; transition:opacity .22s,visibility 0s }
+.progress-grid { display:grid; grid-template-columns:minmax(0,1fr) auto; grid-template-rows:auto auto; column-gap:28px; row-gap:14px; align-items:stretch }
+.track { grid-column:1; grid-row:1; height:36px; border:2px solid var(--ink); border-radius:8px; overflow:hidden }
+.fill { width:0; height:100%; background:repeating-linear-gradient(135deg,var(--sig) 0 1.8px,transparent 1.8px 6px); border-right:3px solid var(--sig); background-size:16.97px 16.97px; animation:march .7s linear infinite; transition:width .13s linear }
+@keyframes march { to { background-position:17px 0 } }
+.progress-bottom { grid-column:1; grid-row:2; display:flex; align-items:center; justify-content:space-between; gap:16px; min-width:0; min-height:42px }
+.launch-meta { display:flex; flex-direction:column; justify-content:center; gap:2px; min-width:0; flex:1 }
+#launch-status { font-size:18px; font-weight:750; line-height:1.2; white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+#launch-tip { font-size:14px; color:var(--ink-muted); line-height:1.25; white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+.launch-right-ctl { display:flex; align-items:center; gap:14px; flex:none }
+.launch-pips { display:flex; align-items:center; gap:6px; flex-wrap:nowrap; flex:none }
+.launch-pip {
+  width:16px; height:16px; flex:none; display:block;
+  border:1.5px solid var(--ink); background:transparent;
+  transition:background .12s,border-color .12s;
+}
+.launch-pip.pass { background:var(--sig); border-color:var(--sig) }
+.launch-pip.now { border-color:var(--sig); background:repeating-linear-gradient(135deg,var(--sig) 0 2px,transparent 2px 4px) }
+.percent {
+  grid-column:2; grid-row:1 / 3; align-self:center;
+  font:700 88px/0.86 "IBM Plex Sans","Helvetica Neue",sans-serif; letter-spacing:-.045em;
+  font-variant-numeric:tabular-nums; width:248px; min-width:248px; text-align:right; color:var(--ink);
+}
+.outline { padding:8px 16px; border:1.5px solid var(--ink); border-radius:3px }
+.outline:hover { color:var(--paper); background:var(--ink) }
+#cancel {
+  flex:none; height:34px; min-width:78px; padding:0 16px; border-radius:6px;
+  font-size:14.5px; font-weight:700; line-height:1;
+  color:var(--danger); border:1.5px solid var(--danger); background:var(--danger-bg);
+  transition:background .14s,color .14s,border-color .14s;
+}
+#cancel:hover:not(:disabled) { background:var(--danger); border-color:var(--danger); color:#fff }

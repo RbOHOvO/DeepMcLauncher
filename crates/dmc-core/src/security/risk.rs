@@ -92,6 +92,7 @@ fn ordinary_instance_command(command: &str) -> bool {
                 | "instance.clone"
                 | "instance.apply_clone"
                 | "snapshot.create"
+                | "snapshot.delete"
                 | "snapshot.rollback"
                 | "saves.backup"
                 | "workspace.write"

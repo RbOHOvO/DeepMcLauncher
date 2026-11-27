@@ -1,0 +1,17 @@
+[[permission]]
+identifier = "desktop-bridge"
+description = "Allow the main local WebView to invoke the desktop bridge."
+commands.allow = [
+  "dmc_call",
+  "dmc_call_session",
+  "dmc_cancel_call",
+  "dmc_resolve_l3_approval",
+  "dmc_resolve_ai_feedback",
+  "dmc_pending_approvals",
+  "dmc_open_instance_subdir",
+  "dmc_open_external_url",
+  "dmc_inspect_dropped_modpack",
+  "dmc_import_dropped_modpack",
+  "dmc_list_screenshots",
+  "dmc_read_screenshot",
+]

@@ -5,6 +5,8 @@
 
 #[path = "handlers_install_content.rs"]
 mod content_ops;
+#[path = "handlers_import.rs"]
+mod import_ops;
 #[path = "handlers_java.rs"]
 mod java_ops;
 #[path = "mirror_select.rs"]
@@ -17,13 +19,17 @@ pub(super) use mirror_select::ensure_mc_mirror;
 /// 读取或下载已校验的游戏版本详情清单。
 pub(super) use pool_metadata::{load_or_download_version_json, read_cached_version};
 
+use std::time::Duration;
+
 use serde_json::{json, Value};
 use ulid::Ulid;
 
+use crate::app::meta_cache::MetaCache;
 use crate::java::HostPlatform;
 use crate::mc::{
-    FabricLoader, ForgeLoader, NeoForgeLoader, QuiltLoader, RuleContext, SharedPool, VanillaLoader,
-    VersionManifestV2, FABRIC_META_BASE_URL, FORGE_MAVEN_BASE_URL, MOJANG_VERSION_MANIFEST_V2_URL,
+    filter_neoforge_versions, parse_forge_promotions_versions, FabricLoader, ForgeLoader,
+    NeoForgeLoader, QuiltLoader, RuleContext, SharedPool, VanillaLoader, VersionManifestV2,
+    FABRIC_META_BASE_URL, FORGE_MAVEN_BASE_URL, MOJANG_VERSION_MANIFEST_V2_URL,
     NEOFORGE_MAVEN_BASE_URL, QUILT_META_BASE_URL,
 };
 use crate::net::DEFAULT_BMCLAPI_BASE_URL;
@@ -40,53 +46,151 @@ use super::{check_cancel, Invocation};
 use mirror_select::with_mc_mirror;
 use pool_metadata::load_asset_index;
 
+const MANIFEST_CACHE_TTL: Duration = Duration::from_secs(600);
+const LOADER_CACHE_TTL: Duration = Duration::from_secs(600);
+
 /// 市场查询与单包模组安装命令。
 pub(super) use content_ops::{get_project, install_mod, list_project_versions};
+/// 本地整合包导入命令。
+pub(super) use import_ops::import_instance;
 /// Java 管理及启动脚本命令。
 pub(super) use java_ops::{install_java, match_java, mc_export_script};
 
-/// 拉取 Mojang 版本清单（遵循当前镜像优先级并在镜像关闭或故障时自动回退下一可用源）。
+/// 拉取 Mojang 版本清单（遵循当前镜像优先级，带二级缓存与单飞合并，镜像全关时仍守住 `PAUSED_NO_MIRROR`）。
 pub(super) async fn mc_list_versions(ctx: Invocation<'_>, p: ListMcVersions) -> DmcResult<Value> {
     check_cancel(&ctx.cancel)?;
-    let mut manifest = fetch_manifest_with_mirrors(&ctx).await?;
+    let mut manifest = fetch_manifest_with_mirrors_opts(&ctx, p.force_refresh).await?;
     if !p.include_snapshots {
         manifest.versions.retain(|v| v.version_type == "release");
     }
     result(manifest)
 }
 
-/// 校验版本号段后拉取对应加载器（Vanilla / Fabric / NeoForge / Forge / Quilt）可用版本列表。
+/// 校验版本号段后拉取对应加载器可用版本列表：
+/// - `NeoForge` / `Forge` 全量索引跨 MC 版本复用，切换任意游戏版本 0ms 零额外网络请求；
+/// - `Fabric` / `Quilt` 按版本二级缓存与单飞合并；`Vanilla` 直接复用已缓存清单。
 pub(super) async fn mc_list_loader_versions(
     ctx: Invocation<'_>,
     p: ListLoaderVersions,
 ) -> DmcResult<Value> {
     check_cancel(&ctx.cancel)?;
     validate_version_segment(&p.mc_version)?;
-    if p.loader == LoaderKind::Vanilla {
-        let manifest = fetch_manifest_with_mirrors(&ctx).await?;
-        let versions: Vec<LoaderVersion> = manifest
-            .versions
-            .into_iter()
-            .filter(|entry| entry.id == p.mc_version)
-            .map(|entry| LoaderVersion {
-                version: entry.id.clone(),
-                mc_version: entry.id,
-                stable: entry.version_type == "release",
-                released_at: Some(entry.release_time),
-            })
-            .collect();
-        return result(versions);
-    }
+    ensure_mc_mirror(ctx.core().mirrors())?;
+    let core = ctx.core().clone();
+    let scope = MetaCache::mirror_scope(core.mirrors());
 
-    let http = ctx.core().net_client().current_http();
-    let mc_version = &p.mc_version;
-    let cancel = &ctx.cancel;
-    let versions = with_mc_mirror(ctx.core().mirrors(), cancel, |snap| {
-        let loader = select_loader(p.loader, &http, snap.mirror.id())?;
-        Some(async move { loader.list_versions(mc_version, cancel.clone()).await })
-    })
-    .await?;
-    result(versions)
+    match p.loader {
+        LoaderKind::Vanilla => {
+            let manifest = fetch_manifest_with_mirrors_opts(&ctx, p.force_refresh).await?;
+            let versions: Vec<LoaderVersion> = manifest
+                .versions
+                .into_iter()
+                .filter(|entry| entry.id == p.mc_version)
+                .map(|entry| LoaderVersion {
+                    version: entry.id.clone(),
+                    mc_version: entry.id,
+                    stable: entry.version_type == "release",
+                    released_at: Some(entry.release_time),
+                })
+                .collect();
+            result(versions)
+        }
+        LoaderKind::NeoForge => {
+            let key = format!("loader_raw:neoforge:{scope}");
+            let core_fetch = core.clone();
+            let all_versions: Vec<String> = core
+                .meta_cache()
+                .get_or_fetch_json(
+                    core.db_opt(),
+                    &key,
+                    LOADER_CACHE_TTL,
+                    p.force_refresh,
+                    &ctx.cancel,
+                    |list: &Vec<String>| !list.is_empty(),
+                    move |leader_cancel| async move {
+                        let http = core_fetch.net_client().current_http();
+                        let bmcl = DEFAULT_BMCLAPI_BASE_URL.trim_end_matches('/');
+                        with_mc_mirror(core_fetch.mirrors(), &leader_cancel, |snap| {
+                            let base = if snap.mirror.id() == "bmclapi" {
+                                format!("{bmcl}/maven")
+                            } else {
+                                NEOFORGE_MAVEN_BASE_URL.to_owned()
+                            };
+                            let loader = NeoForgeLoader::with_base_url(http.clone(), base);
+                            let cancel = leader_cancel.clone();
+                            Some(async move { loader.fetch_all_versions(&cancel).await })
+                        })
+                        .await
+                    },
+                )
+                .await?;
+            result(filter_neoforge_versions(&all_versions, &p.mc_version))
+        }
+        LoaderKind::Forge => {
+            let key = format!("loader_raw:forge:{scope}");
+            let core_fetch = core.clone();
+            let raw_json: String = core
+                .meta_cache()
+                .get_or_fetch_json(
+                    core.db_opt(),
+                    &key,
+                    LOADER_CACHE_TTL,
+                    p.force_refresh,
+                    &ctx.cancel,
+                    |body: &String| !body.is_empty(),
+                    move |leader_cancel| async move {
+                        let http = core_fetch.net_client().current_http();
+                        let bmcl = DEFAULT_BMCLAPI_BASE_URL.trim_end_matches('/');
+                        with_mc_mirror(core_fetch.mirrors(), &leader_cancel, |snap| {
+                            let base = if snap.mirror.id() == "bmclapi" {
+                                format!("{bmcl}/maven")
+                            } else {
+                                FORGE_MAVEN_BASE_URL.to_owned()
+                            };
+                            let loader = ForgeLoader::with_base_url(http.clone(), base);
+                            let cancel = leader_cancel.clone();
+                            Some(async move { loader.fetch_promotions_json(&cancel).await })
+                        })
+                        .await
+                    },
+                )
+                .await?;
+            result(parse_forge_promotions_versions(&p.mc_version, &raw_json)?)
+        }
+        LoaderKind::Fabric | LoaderKind::Quilt => {
+            let key_scope = if p.loader == LoaderKind::Quilt {
+                "official"
+            } else {
+                scope.as_str()
+            };
+            let key = format!("loader_list:{}:{}:{key_scope}", p.loader, p.mc_version);
+            let core_fetch = core.clone();
+            let mc_version = p.mc_version.clone();
+            let loader_kind = p.loader;
+            let versions: Vec<LoaderVersion> = core
+                .meta_cache()
+                .get_or_fetch_json(
+                    core.db_opt(),
+                    &key,
+                    LOADER_CACHE_TTL,
+                    p.force_refresh,
+                    &ctx.cancel,
+                    |_| true,
+                    move |leader_cancel| async move {
+                        let http = core_fetch.net_client().current_http();
+                        with_mc_mirror(core_fetch.mirrors(), &leader_cancel, |snap| {
+                            let loader = select_loader(loader_kind, &http, snap.mirror.id())?;
+                            let mc = mc_version.clone();
+                            let cancel = leader_cancel.clone();
+                            Some(async move { loader.list_versions(&mc, cancel).await })
+                        })
+                        .await
+                    },
+                )
+                .await?;
+            result(versions)
+        }
+    }
 }
 
 /// 校验并下载实例缺失的原版核心、加载器补丁、依赖库与资源索引至共享池，返回安装摘要与推荐伴生 Mod。
@@ -144,16 +248,40 @@ pub(super) async fn mc_install_instance(
 }
 
 async fn fetch_manifest_with_mirrors(ctx: &Invocation<'_>) -> DmcResult<VersionManifestV2> {
-    let http = ctx.core().net_client().current_http();
-    let cancel = &ctx.cancel;
-    with_mc_mirror(ctx.core().mirrors(), cancel, |snap| {
-        let url = snap
-            .mirror
-            .rewrite_url(MOJANG_VERSION_MANIFEST_V2_URL, AssetKind::Manifest)?;
-        let loader = VanillaLoader::with_manifest_url(http.clone(), url);
-        Some(async move { loader.fetch_manifest(cancel).await })
-    })
-    .await
+    fetch_manifest_with_mirrors_opts(ctx, false).await
+}
+
+async fn fetch_manifest_with_mirrors_opts(
+    ctx: &Invocation<'_>,
+    force_refresh: bool,
+) -> DmcResult<VersionManifestV2> {
+    let core = ctx.core().clone();
+    ensure_mc_mirror(core.mirrors())?;
+    let scope = MetaCache::mirror_scope(core.mirrors());
+    let key = format!("mc_manifest:{scope}");
+    let core_fetch = core.clone();
+    core.meta_cache()
+        .get_or_fetch_json(
+            core.db_opt(),
+            &key,
+            MANIFEST_CACHE_TTL,
+            force_refresh,
+            &ctx.cancel,
+            |manifest: &VersionManifestV2| !manifest.versions.is_empty(),
+            move |leader_cancel| async move {
+                let http = core_fetch.net_client().current_http();
+                with_mc_mirror(core_fetch.mirrors(), &leader_cancel, |snap| {
+                    let url = snap
+                        .mirror
+                        .rewrite_url(MOJANG_VERSION_MANIFEST_V2_URL, AssetKind::Manifest)?;
+                    let loader = VanillaLoader::with_manifest_url(http.clone(), url);
+                    let cancel = leader_cancel.clone();
+                    Some(async move { loader.fetch_manifest(&cancel).await })
+                })
+                .await
+            },
+        )
+        .await
 }
 
 /// 解析当前游戏加载器所需的补丁与伴生模组。

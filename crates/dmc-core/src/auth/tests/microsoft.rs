@@ -38,6 +38,7 @@ struct MockState {
     device_errors: Vec<&'static str>,
     xsts_error: Option<u64>,
     profile_missing: bool,
+    profile_skins: Option<Value>,
 }
 
 #[derive(Clone)]
@@ -190,10 +191,11 @@ async fn profile(State(state): State<Arc<MockState>>, headers: HeaderMap) -> imp
     if state.profile_missing {
         return (StatusCode::NOT_FOUND, Json(json!({})));
     }
-    (
-        StatusCode::OK,
-        Json(json!({ "id": PROFILE_UUID, "name": "MockPlayer" })),
-    )
+    let mut body = json!({ "id": PROFILE_UUID, "name": "MockPlayer" });
+    if let Some(skins) = &state.profile_skins {
+        body["skins"] = skins.clone();
+    }
+    (StatusCode::OK, Json(body))
 }
 
 fn browser_parameters(session: &MicrosoftBrowserLogin, http: &MockHttp) -> BrowserParameters {
@@ -582,5 +584,48 @@ async fn padded_cred_key_resolves_canonical_store_entry_and_distinct_accounts_do
     assert_eq!(
         slow_handle.await.unwrap().unwrap_err().code,
         ErrorCode::AuthFailed
+    );
+}
+
+#[tokio::test]
+async fn microsoft_profile_extracts_active_skin_and_upgrades_textures_to_https() {
+    let state = Arc::new(MockState {
+        profile_skins: Some(json!([
+            {
+                "id": "inactive-skin",
+                "state": "INACTIVE",
+                "url": "http://textures.minecraft.net/texture/oldskin"
+            },
+            {
+                "id": "active-skin",
+                "state": "ACTIVE",
+                "url": "http://textures.minecraft.net/texture/activeskin123"
+            }
+        ])),
+        ..MockState::default()
+    });
+    let (http, provider, _) = mock_provider(state.clone()).await;
+    let browser = provider.begin_browser_login().await.unwrap();
+    let parameters = browser_parameters(&browser, &http);
+    *state.browser.lock().unwrap() = Some(parameters.clone());
+    let auth_url = browser.authorization_url().clone();
+    let cancel = CancellationToken::new();
+    let login = tokio::spawn(async move { browser.complete(cancel).await });
+    let status = browser_callback(
+        auth_url,
+        &[
+            ("client_id", CLIENT_ID),
+            ("state", &parameters.state),
+            ("code_challenge", &parameters.challenge),
+            ("code_challenge_method", "S256"),
+            ("redirect_uri", parameters.redirect.as_str()),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let outcome = login.await.unwrap().unwrap();
+    assert_eq!(
+        outcome.account.skin_url.as_deref(),
+        Some("https://textures.minecraft.net/texture/activeskin123")
     );
 }
