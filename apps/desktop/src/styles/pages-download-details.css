@@ -6,13 +6,16 @@
 .dl-field label {font-size:13px;font-weight:700;color:var(--ink-muted)}
 .dl-field input {min-height:36px!important;height:36px;padding:6px 11px!important;font-size:14.5px!important;font-family:"IBM Plex Mono",ui-monospace,monospace}
 .loader-grid {display:grid;grid-template-columns:1fr 1fr;gap:8px;flex:none}
-.loader-card {position:relative;display:flex;align-items:center;gap:10px;padding:9px 11px;border:1.5px solid var(--rule-soft);border-radius:6px;background:var(--surface-1);text-align:left;transition:border-color .12s,background .12s}
+.loader-card {position:relative;display:flex;align-items:center;gap:10px;padding:9px 11px;border:1.5px solid var(--rule-soft);border-radius:6px;background:var(--surface-1);text-align:left;transition:border-color var(--dur-micro) var(--ease-out),background var(--dur-micro) var(--ease-out)}
 .loader-card:hover {border-color:var(--ink);background:var(--surface-3)}
-.loader-card.sel {border-color:var(--sig);background:var(--surface-2);box-shadow:inset 3px 0 var(--sig)}
+/* [POLISH:P1-5] 加载器卡选中态统一为卡片语法（信号边框 + 右上角 6×6 方块，去左 inset） */
+.loader-card.sel {border-color:var(--sig);background:var(--surface-2);box-shadow:none}
+.loader-card.sel::after {content:"";position:absolute;top:6px;right:6px;width:6px;height:6px;background:var(--sig);pointer-events:none}
+.loader-card .sel-dot {display:none}
+/* [/POLISH:P1-5] */
 .loader-card.full {grid-column:1/-1}
 .loader-card b {display:block;font-size:14px;line-height:1.2}
 .loader-card small {display:block;font-size:12px;color:var(--ink-muted);margin-top:2px}
-.loader-card .sel-dot {margin-left:auto;width:7px;height:7px;background:var(--sig);flex:none}
 .dl-extras {display:flex;flex-direction:column;gap:7px;flex:none}
 .dl-check-row {display:flex;align-items:center;gap:10px;padding:8px 11px;border:1px solid var(--rule-soft);border-radius:5px;background:var(--surface-2);cursor:pointer;font-size:13.5px}
 .dl-check-row:hover {border-color:var(--rule-strong)}
@@ -23,8 +26,8 @@
 .dl-tagbar {display:flex;align-items:center;gap:6px;margin-top:9px;margin-bottom:6px;flex:none;flex-wrap:wrap}
 .dl-tag-chip {height:30px;padding:0 11px;border:1.5px solid var(--rule-soft);border-radius:6px;font-size:13px;font-weight:700;color:var(--ink-muted);display:inline-flex;align-items:center;justify-content:center;white-space:nowrap}
 .dl-tag-chip:hover {border-color:var(--ink);color:var(--ink)}
-.dl-tag-chip.sel {border-color:var(--sig);color:var(--sig);background:var(--surface-2)}
-.resource-row {display:grid!important;grid-template-columns:42px 1fr auto!important;align-items:center;gap:13px!important;padding:11px 12px!important}
+.dl-tag-chip.sel {border-color:var(--sig);color:var(--sig-text);background:var(--surface-2)}
+.resource-row {display:grid!important;grid-template-columns:42px 1fr auto!important;align-items:center;gap:13px!important;padding:11px 12px!important;contain:layout style}
 .resource-row-main {min-width:0}
 .resource-row-main strong {display:block;font-size:15.5px;line-height:1.25}
 .resource-row-main .row-desc {display:block;font-size:13px;color:var(--ink-muted);margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -33,16 +36,19 @@
 .compat-tag.ok {color:var(--ok);background:var(--ok-bg)}
 .compat-tag.warn {color:var(--warn);background:var(--warn-bg)}
 .compat-tag.bad {color:var(--danger);background:var(--danger-bg)}
-.compat-tag.info {color:var(--sig);background:var(--surface-2)}
+.compat-tag.info {color:var(--sig-text);background:var(--surface-2)}
 .dl-rel-list {display:flex;flex-direction:column;gap:6px;flex:none}
-.dl-rel-item {display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 11px;border:1.5px solid var(--rule-soft);border-radius:5px;background:var(--surface-1);text-align:left;transition:border-color .12s,background .12s}
+.dl-rel-item {position:relative;display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 14px 8px 11px;border:1.5px solid var(--rule-soft);border-radius:5px;background:var(--surface-1);text-align:left;transition:border-color var(--dur-micro) var(--ease-out),background var(--dur-micro) var(--ease-out)}
 .dl-rel-item:hover {border-color:var(--ink);background:var(--surface-3)}
-.dl-rel-item.sel {border-color:var(--sig);background:var(--surface-2);box-shadow:inset 3px 0 var(--sig)}
+/* [POLISH:P1-5] 发布构件卡选中态统一为卡片语法 */
+.dl-rel-item.sel {border-color:var(--sig);background:var(--surface-2);box-shadow:none}
+.dl-rel-item.sel::after {content:"";position:absolute;top:5px;right:5px;width:6px;height:6px;background:var(--sig);pointer-events:none}
+/* [/POLISH:P1-5] */
 .dl-rel-item b {font:700 13.5px/1.2 "IBM Plex Mono",monospace}
 .dl-rel-item small {display:block;font-size:12px;color:var(--ink-muted);margin-top:2px}
 .dl-steps {display:flex;flex-direction:column;gap:8px;flex:none}
 .dl-step-item {display:flex;align-items:flex-start;gap:10px;padding:9px 11px;background:var(--surface-2);border:1px solid var(--rule-soft);border-radius:5px}
-.dl-step-num {font:700 12px/1 "IBM Plex Mono",monospace;color:var(--sig);padding-top:2px;flex:none}
+.dl-step-num {font:700 12px/1 "IBM Plex Mono",monospace;color:var(--sig-text);padding-top:2px;flex:none}
 .dl-step-item b {display:block;font-size:13.5px;line-height:1.25}
 .dl-step-item small {display:block;font-size:12px;color:var(--ink-muted);margin-top:2px}
 .btn-blocked:disabled {border:1.5px dashed var(--rule-strong);background:var(--surface-2);color:var(--ink-muted);border-radius:10px;min-height:46px;width:100%;opacity:1;font-size:15px}

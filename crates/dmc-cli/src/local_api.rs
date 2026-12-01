@@ -1,29 +1,19 @@
 //! 桌面进程内嵌的回环 HTTP/SSE 服务，统一校验调用来源与 Bearer 口令。
 
-use std::collections::{BTreeSet, VecDeque};
-use std::convert::Infallible;
+mod events;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use axum::extract::rejection::{JsonRejection, QueryRejection};
-use axum::extract::{Query, Request, State};
+use axum::extract::rejection::JsonRejection;
+use axum::extract::{Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
-use axum::response::{
-    sse::{Event, KeepAlive, Sse},
-    IntoResponse, Response,
-};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use futures_util::stream;
-use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
-use tokio::sync::broadcast::{
-    error::{RecvError, TryRecvError},
-    Receiver,
-};
 use tokio::task::JoinHandle;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
@@ -33,7 +23,7 @@ use dmc_core::storage::{
 };
 use dmc_core::{
     is_forbidden_http_command, CallRequest, CallResponse, CommandDispatcher, DispatchChannel,
-    DmcError, DmcEventEnvelope, DmcResult, EventBus, TOPIC_MC_LOG_BATCH, TOPIC_TASK_PROGRESS_BATCH,
+    DmcError, DmcResult,
 };
 
 static ENDPOINT_LIFECYCLE: Mutex<()> = Mutex::new(());
@@ -68,7 +58,8 @@ pub fn build_local_api_router(state: LocalApiState) -> Router {
     Router::new()
         .route("/v1/health", get(health))
         .route("/v1/call", post(call))
-        .route("/v1/events", get(events))
+        .route("/v1/events", get(events::events))
+        .fallback(|| async { StatusCode::NOT_FOUND })
         .layer(middleware::from_fn_with_state(state.clone(), authorize))
         .with_state(state)
 }
@@ -124,16 +115,18 @@ async fn call(
     State(state): State<LocalApiState>,
     request: Result<Json<CallRequest>, JsonRejection>,
 ) -> Response {
-    let Json(request) = match request {
-        Ok(request) => request,
-        Err(_) => {
-            return failure(
-                StatusCode::BAD_REQUEST,
-                DmcError::invalid_params("请求必须是合法的 JSON 调用信封。"),
-            )
-        }
+    let Ok(Json(request)) = request else {
+        return failure(
+            StatusCode::BAD_REQUEST,
+            DmcError::invalid_params("请求必须是合法的 JSON 调用信封。"),
+        );
     };
-    if is_forbidden_http_command(&request.command) {
+    let name = request.command.to_ascii_lowercase();
+    if is_forbidden_http_command(&name)
+        || ["resolve_l3", "resolve_feedback", "resolve_ai_feedback"]
+            .iter()
+            .any(|part| name.contains(part))
+    {
         return failure(
             StatusCode::FORBIDDEN,
             DmcError::approval_denied("审批决议只能由桌面界面提交。"),
@@ -157,125 +150,6 @@ fn failure(status: StatusCode, error: DmcError) -> Response {
     (status, Json(CallResponse::failure(error))).into_response()
 }
 
-#[derive(Default, Deserialize)]
-struct EventQuery {
-    topics: Option<String>,
-}
-
-async fn events(
-    State(state): State<LocalApiState>,
-    query: Result<Query<EventQuery>, QueryRejection>,
-) -> Response {
-    let Query(query) = match query {
-        Ok(query) => query,
-        Err(_) => {
-            return failure(
-                StatusCode::BAD_REQUEST,
-                DmcError::invalid_params("事件频道参数无效。"),
-            )
-        }
-    };
-    let topics: BTreeSet<_> = query
-        .topics
-        .as_deref()
-        .unwrap_or_default()
-        .split(',')
-        .map(str::trim)
-        .filter(|topic| !topic.is_empty())
-        .map(str::to_owned)
-        .collect();
-    let frames = stream::unfold(
-        EventFrames {
-            rx: state.dispatcher.core().events().subscribe(),
-            shutdown: state.shutdown,
-            topics,
-            pending: VecDeque::new(),
-            dropped: 0,
-        },
-        |mut frames| async move {
-            let frame = frames.next().await?;
-            Some((Ok::<_, Infallible>(frame), frames))
-        },
-    );
-    Sse::new(frames)
-        .keep_alive(KeepAlive::default())
-        .into_response()
-}
-
-struct EventFrames {
-    rx: Receiver<DmcEventEnvelope>,
-    shutdown: CancellationToken,
-    topics: BTreeSet<String>,
-    pending: VecDeque<DmcEventEnvelope>,
-    dropped: u64,
-}
-
-impl EventFrames {
-    async fn next(&mut self) -> Option<Event> {
-        loop {
-            if self.shutdown.is_cancelled() {
-                return None;
-            }
-            if let Some(event) = self.pending.pop_front() {
-                let mut frame = json!(event);
-                if self.dropped > 0 {
-                    frame["dropped_frames"] = json!(std::mem::take(&mut self.dropped));
-                }
-                return Some(Event::default().data(frame.to_string()));
-            }
-            let received = tokio::select! {
-                biased;
-                () = self.shutdown.cancelled() => return None,
-                res = self.rx.recv() => res,
-            };
-            match received {
-                Ok(event) if self.matches(&event) => self.pending.push_back(event),
-                Ok(_) => {}
-                Err(RecvError::Lagged(skipped)) => {
-                    self.dropped = self.dropped.saturating_add(skipped);
-                    self.catch_up();
-                }
-                Err(RecvError::Closed) => return None,
-            }
-        }
-    }
-
-    fn matches(&self, event: &DmcEventEnvelope) -> bool {
-        self.topics.is_empty() || self.topics.contains(&event.topic)
-    }
-
-    fn catch_up(&mut self) {
-        // 有界追赶，仅合并日志、进度预览，保留下一条状态等普通事件。
-        for _ in 0..self.rx.len().min(EventBus::DEFAULT_CAPACITY) {
-            match self.rx.try_recv() {
-                Ok(event) if self.matches(&event) => {
-                    let preview = matches!(
-                        event.topic.as_str(),
-                        TOPIC_MC_LOG_BATCH | TOPIC_TASK_PROGRESS_BATCH
-                    );
-                    if preview {
-                        if let Some(index) =
-                            self.pending.iter().position(|old| old.topic == event.topic)
-                        {
-                            self.pending.remove(index);
-                            self.dropped = self.dropped.saturating_add(1);
-                        }
-                    }
-                    self.pending.push_back(event);
-                    if !preview {
-                        break;
-                    }
-                }
-                Ok(_) => {}
-                Err(TryRecvError::Lagged(skipped)) => {
-                    self.dropped = self.dropped.saturating_add(skipped)
-                }
-                Err(TryRecvError::Empty | TryRecvError::Closed) => break,
-            }
-        }
-    }
-}
-
 /// 已发布的回环服务句柄，关闭时撤销发现文件并终止事件流。
 pub struct LocalApiHandle {
     app_dir: PathBuf,
@@ -293,12 +167,12 @@ impl LocalApiHandle {
     /// 撤销端点、取消在途任务并等待服务退出。
     pub async fn shutdown(mut self) -> DmcResult<()> {
         let cleanup = self.stop();
-        let served = self
-            .task
-            .take()
-            .expect("server task exists")
-            .await
-            .map_err(|_| DmcError::internal("本机 API 服务任务异常结束。"))?;
+        let served = match self.task.take() {
+            Some(task) => task
+                .await
+                .map_err(|_| DmcError::internal("本机 API 服务任务异常结束。"))?,
+            None => Ok(()),
+        };
         cleanup.and(served)
     }
 
@@ -327,9 +201,7 @@ pub async fn spawn_local_api_server(
         version: env!("CARGO_PKG_VERSION").into(),
     };
     {
-        let _guard = ENDPOINT_LIFECYCLE
-            .lock()
-            .map_err(|_| DmcError::internal("本机端点锁不可用。"))?;
+        let _guard = ENDPOINT_LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
         write_api_endpoint(app_dir, &endpoint)?;
     }
     let state = LocalApiState::new(dispatcher, endpoint);
@@ -357,9 +229,7 @@ async fn serve(listener: TcpListener, state: LocalApiState, app_dir: PathBuf) ->
 }
 
 fn cleanup_endpoint(app_dir: &Path, endpoint: &ApiEndpointInfo) -> DmcResult<()> {
-    let _guard = ENDPOINT_LIFECYCLE
-        .lock()
-        .map_err(|_| DmcError::internal("本机端点锁不可用。"))?;
+    let _guard = ENDPOINT_LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
     // 同一 PID 若替换过监听器，旧句柄也不能清除新端点。
     if read_api_endpoint(app_dir)?.as_ref() == Some(endpoint) {
         remove_api_endpoint_if_pid(app_dir, endpoint.pid)?;

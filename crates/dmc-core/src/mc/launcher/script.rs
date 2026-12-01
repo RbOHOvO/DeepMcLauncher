@@ -41,7 +41,7 @@ pub fn export_launch_script(
             .map(|(_, value)| ("environment", value.as_str())),
     );
     let local = Redactor::with_home("");
-    local.register_batch(&secrets);
+    local.try_register_batch(&secrets)?;
     let redact = |text: &str| {
         let masked = local.redact_for_exit(RedactionExit::ToolResult, text);
         redactor.redact_for_exit(RedactionExit::ToolResult, &masked)
@@ -231,17 +231,19 @@ fn posix_script(
     let mut script = String::from("#!/bin/sh\n");
     for comment in comments {
         for line in comment.lines() {
-            writeln!(script, "# {line}").unwrap();
+            let _ = writeln!(script, "# {line}");
         }
     }
-    writeln!(script, "CDPATH= cd -- {} || exit 1", posix_arg(working_dir)).unwrap();
-    write!(script, "exec {}", posix_arg(program)).unwrap();
+    let _ = writeln!(script, "CDPATH= cd -- {} || exit 1", posix_arg(working_dir));
+    let _ = write!(script, "exec {}", posix_arg(program));
     for arg in args {
         match arg {
-            ScriptArg::Literal(text) => write!(script, " {}", posix_arg(text)).unwrap(),
+            ScriptArg::Literal(text) => {
+                let _ = write!(script, " {}", posix_arg(text));
+            }
             ScriptArg::AccessToken { inline } => {
                 let prefix = if *inline { "--accessToken=" } else { "" };
-                write!(script, " \"{prefix}${{DMC_ACCESS_TOKEN:-0}}\"").unwrap();
+                let _ = write!(script, " \"{prefix}${{DMC_ACCESS_TOKEN:-0}}\"");
             }
         }
     }
@@ -292,8 +294,8 @@ fn batch_bind(script: &mut String, next: &mut usize, literal: &str) -> String {
         if !part.is_empty() {
             let name = format!("DMC_SCRIPT_PART_{next}");
             *next += 1;
-            writeln!(script, "set {name}={}\r", batch_escape(part)).unwrap();
-            write!(operand, "!{name}!").unwrap();
+            let _ = writeln!(script, "set {name}={}\r", batch_escape(part));
+            let _ = write!(operand, "!{name}!");
         }
     }
     operand
@@ -315,7 +317,7 @@ fn windows_script(
     );
     for comment in comments {
         for line in comment.lines() {
-            writeln!(script, "rem {}\r", batch_escape(line)).unwrap();
+            let _ = writeln!(script, "rem {}\r", batch_escape(line));
         }
     }
     let mut next = 0;
@@ -350,9 +352,9 @@ fn windows_script(
             ")\r\n",
         ));
     }
-    writeln!(script, "pushd {working_dir} || exit /b 1\r").unwrap();
+    let _ = writeln!(script, "pushd {working_dir} || exit /b 1\r");
     script.push_str("set \"ERRORLEVEL=\"\r\n");
-    writeln!(script, "{program} {}\r", operands.join(" ")).unwrap();
+    let _ = writeln!(script, "{program} {}\r", operands.join(" "));
     script
         .push_str("set \"DMC_SCRIPT_EXIT=%ERRORLEVEL%\"\r\npopd\r\nexit /b %DMC_SCRIPT_EXIT%\r\n");
     Ok(script)

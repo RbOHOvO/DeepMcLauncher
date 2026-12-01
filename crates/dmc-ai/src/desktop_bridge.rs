@@ -31,6 +31,16 @@ use crate::cards::FeedbackChannel;
 use crate::diary::{redact_value, FeedbackDecision};
 use crate::AiWorkbench;
 
+/// 会话级排他操作槽位（统一互斥流式运行、压缩/撤回维护与会话删除）。
+pub(crate) enum SessionOpState {
+    /// 正在执行模型轮次，持有可由 `ai.cancel` 触发的取消令牌。
+    Running(CancellationToken),
+    /// 正在执行压缩或撤回维护。
+    Maintenance,
+    /// 正在排他删除会话日记与外置产物。
+    Deleting,
+}
+
 /// 供 Tauri 桌面端直接持有的统一总控门面，收敛核心命令、`ai.*` 指令与不可伪造进程内审批。
 #[derive(Clone)]
 pub struct DesktopBridge {
@@ -44,8 +54,8 @@ pub struct DesktopBridge {
     pub(crate) approval_hub: Arc<DesktopApprovalHub>,
     /// 进程内 AI 反馈中心。
     pub(crate) feedback_hub: Arc<DesktopFeedbackHub>,
-    /// 尚未完成结账的会话取消令牌。
-    pub(crate) active_turns: Arc<StdMutex<BTreeMap<String, CancellationToken>>>,
+    /// 会话级排他操作登记表（运行 / 维护 / 删除）。
+    pub(crate) session_ops: Arc<StdMutex<BTreeMap<String, SessionOpState>>>,
     /// 跨列表刷新共享的日记摘要。
     pub(crate) summaries: Arc<crate::diary_resume::summary::SummaryCache>,
     in_flight_requests: Arc<StdMutex<BTreeMap<String, CancellationToken>>>,
@@ -89,7 +99,7 @@ impl DesktopBridge {
             desktop_dispatcher,
             approval_hub,
             feedback_hub,
-            active_turns: Arc::new(StdMutex::new(BTreeMap::new())),
+            session_ops: Arc::new(StdMutex::new(BTreeMap::new())),
             summaries: Arc::default(),
             in_flight_requests: Arc::new(StdMutex::new(BTreeMap::new())),
         }
@@ -130,10 +140,12 @@ impl DesktopBridge {
 
     /// 当前正在执行流式推理或工具循环的活跃会话数。
     pub fn active_session_count(&self) -> usize {
-        self.active_turns
+        self.session_ops
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .len()
+            .values()
+            .filter(|op| matches!(op, SessionOpState::Running(_)))
+            .count()
     }
 
     /// 进程内提交真人类对 L3 红框弹窗的决议（仅限 Tauri 进程内调用）。
@@ -171,6 +183,17 @@ impl DesktopBridge {
         self.core.resolve_instance_subdir(instance_id, kind)
     }
 
+    /// 由桌面宿主核销原生目录选择票据后更新 DataRoot。
+    pub async fn apply_os_picked_data_root(
+        &self,
+        data_root: Option<PathBuf>,
+        cancel: CancellationToken,
+    ) -> DmcResult<dmc_core::AppConfig> {
+        self.desktop_dispatcher
+            .apply_os_picked_data_root(data_root, cancel)
+            .await
+    }
+
     /// 由桌面宿主提供可信会话 ID，在既有会话内读取产物。
     pub async fn invoke_desktop_for_session(
         &self,
@@ -178,20 +201,44 @@ impl DesktopBridge {
         session_id: &str,
         cancel: CancellationToken,
     ) -> DmcResult<Value> {
+        self.invoke_desktop_for_session_with_call_id(req, session_id, cancel, None)
+            .await
+    }
+
+    /// 由桌面宿主提供可信会话 ID 与可选 `call_id`，在既有会话内读取产物或派发命令。
+    pub async fn invoke_desktop_for_session_with_call_id(
+        &self,
+        req: CallRequest,
+        session_id: &str,
+        cancel: CancellationToken,
+        call_id: Option<&str>,
+    ) -> DmcResult<Value> {
         if req.command != "artifact.read" {
-            return self.invoke_desktop(req, cancel).await;
+            return self.invoke_desktop_with_call_id(req, cancel, call_id).await;
         }
-        self.workbench.validate_registered_session(session_id)?;
+        let workbench = Arc::clone(&self.workbench);
+        let id = session_id.to_owned();
+        crate::blocking::run(move || workbench.validate_registered_session(&id)).await?;
         self.desktop_dispatcher
-            .dispatch_for_session(req, cancel, session_id)
+            .dispatch_for_session_with_call_id(req, cancel, session_id, call_id)
             .await
     }
 
     /// 统一执行桌面端命令请求：`ai.*` 路由至内置 AI 工作台，其余转发至核心 `DesktopUi` 调度器。
     pub async fn invoke_desktop(
         &self,
+        req: CallRequest,
+        cancel: CancellationToken,
+    ) -> DmcResult<Value> {
+        self.invoke_desktop_with_call_id(req, cancel, None).await
+    }
+
+    /// 统一执行带可选 `call_id` 的桌面端命令请求（透传 `call_id` 供任务中心精确单行取消）。
+    pub async fn invoke_desktop_with_call_id(
+        &self,
         mut req: CallRequest,
         cancel: CancellationToken,
+        call_id: Option<&str>,
     ) -> DmcResult<Value> {
         let lower = req.command.to_ascii_lowercase();
         if is_forbidden_http_command(&lower)
@@ -204,7 +251,10 @@ impl DesktopBridge {
             ));
         }
         if !req.command.starts_with("ai.") {
-            return self.desktop_dispatcher.dispatch(req, cancel).await;
+            return self
+                .desktop_dispatcher
+                .dispatch_with_call_id(req, cancel, call_id)
+                .await;
         }
         if req.params.is_null() {
             req.params = Value::Object(Default::default());

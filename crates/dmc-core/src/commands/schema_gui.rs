@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
+use crate::mc::modpack::ModpackExportFormat;
 use crate::mc::ScriptPlatform;
 use crate::types::{LoaderKind, TargetArch};
 
@@ -201,22 +202,28 @@ pub(super) struct InstallJavaParams {
     pub(super) component: Option<String>,
 }
 
-/// 查询单个 Modrinth 市场项目详情并补全中文译名的参数。
+/// 查询单个市场项目详情并补全中文译名的参数（支持 Modrinth 与 CurseForge）。
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct GetProjectParams {
-    /// Modrinth 项目稳定 ID 或 slug（如 `"sodium"`、`"AANobbMI"`）。
+    /// 项目稳定 ID、slug 或 `cf:<数字ID>`。
     #[serde(alias = "project_id", alias = "slug")]
     pub(super) id_or_slug: String,
+    /// 可选来源平台（`"modrinth"` / `"curseforge"`；省略时按 `cf:` 前缀自动识别）。
+    #[serde(default, alias = "provider")]
+    pub(super) source: Option<String>,
 }
 
-/// 列出单个 Modrinth 市场项目可用发布版本的参数。
+/// 列出单个市场项目可用发布版本的参数（支持 Modrinth 与 CurseForge）。
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ListProjectVersionsParams {
-    /// Modrinth 项目稳定 ID 或 slug。
+    /// 项目稳定 ID、slug 或 `cf:<数字ID>`。
     #[serde(alias = "project_id", alias = "slug")]
     pub(super) id_or_slug: String,
+    /// 可选来源平台（`"modrinth"` / `"curseforge"`；省略时按 `cf:` 前缀自动识别）。
+    #[serde(default, alias = "provider")]
+    pub(super) source: Option<String>,
     /// 可选模组加载器过滤列表。
     #[serde(default)]
     pub(super) loaders: Vec<LoaderKind>,
@@ -225,7 +232,16 @@ pub(super) struct ListProjectVersionsParams {
     pub(super) game_versions: Vec<String>,
 }
 
-/// 单包 Mod 校验下载与 5 步事务安装参数（支持正式实例或 `clone_id` 隔离副本）。
+/// 加密保存或清除 CurseForge API Key 的参数（传空或 `null` 表示清除）。
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SetCurseForgeApiKeyParams {
+    /// 原始 CurseForge API Key（进入核心立即登记至全局脱敏器，绝不回显明文）。
+    #[serde(default)]
+    pub(super) api_key: Option<String>,
+}
+
+/// 单包 Mod 校验下载与 5 步事务安装参数（支持 Modrinth / CurseForge 与正式实例或隔离副本）。
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct InstallModParams {
@@ -235,10 +251,13 @@ pub(super) struct InstallModParams {
     /// 可选物理隔离测试副本 ID；非空时仅写入副本目录且不改动正式实例。
     #[serde(default)]
     pub(super) clone_id: Option<String>,
-    /// Modrinth 项目 ID 或 slug（与 `version_id` 搭配使用，或省略 `version_id` 选兼容最新主文件）。
+    /// 可选来源平台（`"modrinth"` / `"curseforge"`；省略时按 `cf:` 前缀自动识别）。
+    #[serde(default, alias = "provider")]
+    pub(super) source: Option<String>,
+    /// 项目 ID、slug 或 `cf:<数字ID>`（与 `version_id` 搭配使用，或省略 `version_id` 选兼容最新主文件）。
     #[serde(default, alias = "project_id", alias = "slug")]
     pub(super) project_id_or_slug: Option<String>,
-    /// 可选指定的 Modrinth 发布版本 ID。
+    /// 可选指定的发布版本 / CurseForge 文件 ID。
     #[serde(default)]
     pub(super) version_id: Option<String>,
     /// 直接下载链接（HTTPS 或本机回环地址，须同时提供 `file_name` 与至少一种期望哈希）。
@@ -258,6 +277,36 @@ pub(super) struct InstallModParams {
     pub(super) expected_sha512: Option<String>,
 }
 
+/// 统一市场资源安装参数（支持 Modrinth / CurseForge 的模组、资源包、光影包、数据包与整合包）。
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct InstallContentParams {
+    /// 目标正式实例 ID（安装整合包新建独立版本时可省略）。
+    #[serde(default, alias = "id")]
+    pub(super) instance_id: Option<String>,
+    /// 可选物理隔离测试副本 ID（仅对非整合包生效）。
+    #[serde(default)]
+    pub(super) clone_id: Option<String>,
+    /// 来源平台（`"modrinth"` / `"curseforge"`；省略时按 `cf:` 前缀自动识别）。
+    #[serde(default, alias = "provider")]
+    pub(super) source: Option<String>,
+    /// 资源类型（`"mod"` / `"resourcepack"` / `"shader"` / `"datapack"` / `"modpack"`）。
+    #[serde(alias = "project_type")]
+    pub(super) content_kind: String,
+    /// 项目稳定 ID、slug 或 `cf:<数字ID>`。
+    #[serde(alias = "project_id", alias = "slug")]
+    pub(super) project_id_or_slug: String,
+    /// 可选指定的发布版本 / CurseForge 文件 ID。
+    #[serde(default)]
+    pub(super) version_id: Option<String>,
+    /// 安装整合包时的可选自定义版本展示名。
+    #[serde(default)]
+    pub(super) name: Option<String>,
+    /// 安装整合包后是否自动补齐游戏核心与加载器（默认 `true`）。
+    #[serde(default = "default_true")]
+    pub(super) install_core: bool,
+}
+
 /// 从本地整合包（`.mrpack` / `.zip`）导入并新建独立版本的参数（读取宿主机路径受 L3 审批保护）。
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -271,4 +320,59 @@ pub(super) struct ImportModpackParams {
     /// 导入后是否自动补齐该版本所需的游戏核心、加载器与资源文件（默认 `true`）。
     #[serde(default = "default_true")]
     pub(super) install_core: bool,
+}
+
+/// 变更已安装版本的模组加载器（支持原版补装、升级加载器或退回原版）的参数。
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ChangeLoaderParams {
+    /// 目标正式实例 ID。
+    #[serde(alias = "id")]
+    pub(super) instance_id: String,
+    /// 目标模组加载器类型。
+    pub(super) loader: LoaderKind,
+    /// 目标加载器版本（原版留空）。
+    #[serde(default)]
+    pub(super) loader_version: String,
+    /// 变更后是否立即补齐该加载器依赖与安装处理器（默认 `true`）。
+    #[serde(default = "default_true")]
+    pub(super) install_core: bool,
+}
+
+/// 将已安装版本导出为标准整合包（`.mrpack` 或 MCBBS `.zip`）的参数（写宿主机路径受 L3 审批保护）。
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ExportModpackParams {
+    /// 目标正式实例 ID。
+    #[serde(alias = "id")]
+    pub(super) instance_id: String,
+    /// 宿主机目标归档路径（支持 `~/` 开头自动展开）。
+    #[serde(alias = "path")]
+    pub(super) output_path: PathBuf,
+    /// 导出格式（`mrpack` 或 `zip`）。
+    pub(super) format: ModpackExportFormat,
+    /// 可选整合包展示名（省略时使用实例名称）。
+    #[serde(default)]
+    pub(super) name: Option<String>,
+    /// 可选整合包版本号（默认 `1.0.0`）。
+    #[serde(default)]
+    pub(super) version: Option<String>,
+    /// 可选整合包简介。
+    #[serde(default)]
+    pub(super) summary: Option<String>,
+    /// 可选作者名称。
+    #[serde(default)]
+    pub(super) author: Option<String>,
+    /// 是否包含资源包（默认 `true`）。
+    #[serde(default = "default_true")]
+    pub(super) include_resourcepacks: bool,
+    /// 是否包含光影包（默认 `true`）。
+    #[serde(default = "default_true")]
+    pub(super) include_shaderpacks: bool,
+    /// 是否包含游戏设置 `options.txt`（默认 `true`）。
+    #[serde(default = "default_true")]
+    pub(super) include_options: bool,
+    /// 是否包含世界存档（默认 `false`）。
+    #[serde(default)]
+    pub(super) include_saves: bool,
 }

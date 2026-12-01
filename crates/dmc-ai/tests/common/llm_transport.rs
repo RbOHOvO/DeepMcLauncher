@@ -77,6 +77,8 @@ async fn llm_client_from_net_client_uses_configured_doh_and_refuses_redirects() 
         turn_id: "t1".into(),
         text: "hi".into(),
         attached_run_id: None,
+        mode: None,
+        images: Vec::new(),
         created_at: 0,
     }];
     let turn = ChatTurn {

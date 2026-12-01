@@ -11,6 +11,9 @@ async fn expired_pending_approval_returns_timeout_and_rejects_late_click() {
         request_id: id.into(),
         channel: "desktop_ui".into(),
         command: "instance.delete".into(),
+        origin_session_id: None,
+        origin_turn_id: None,
+        require_typed_confirmation: true,
         target_summary: "instance".into(),
         risk_summary: "test".into(),
         fixed_timeout_secs: 60,
@@ -31,16 +34,31 @@ async fn expired_pending_approval_returns_timeout_and_rejects_late_click() {
 
 #[tokio::test]
 async fn approved_click_stays_approved_after_executor_deadline() {
-    let hub = DesktopApprovalHub::new(EventBus::default(), Arc::new(Redactor::with_home("")));
+    let redactor = Arc::new(Redactor::with_home(""));
+    redactor.register("fixture", "private-id");
+    let hub = DesktopApprovalHub::new(EventBus::default(), redactor);
     let mut request = std::pin::pin!(hub.request_approval(L3ApprovalRequest {
-        channel: DispatchChannel::DesktopUi,
+        channel: DispatchChannel::AiAgent,
         command: "instance.delete".into(),
+        origin_session_id: Some("private-id-session".into()),
+        origin_turn_id: Some("private-id-turn".into()),
+        require_typed_confirmation: true,
         target_summary: "instance".into(),
         risk_summary: "test".into(),
         fixed_timeout_secs: 1,
     }));
     assert!(futures_util::poll!(&mut request).is_pending());
-    let id = hub.pending_l3_approvals().pop().unwrap().request_id;
+    let event = hub.pending_l3_approvals().pop().unwrap();
+    assert_eq!(
+        event.origin_session_id.as_deref(),
+        Some("<REDACTED:fixture>-session")
+    );
+    assert_eq!(
+        event.origin_turn_id.as_deref(),
+        Some("<REDACTED:fixture>-turn")
+    );
+    assert!(event.require_typed_confirmation);
+    let id = event.request_id;
     let deadline = hub.pending.lock().unwrap()[&id].deadline;
     assert!(hub.resolve_l3_approval(&id, L3Decision::Approved).unwrap());
     tokio::time::sleep_until(deadline).await;

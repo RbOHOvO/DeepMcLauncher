@@ -3,6 +3,9 @@
 //! 严格防 Zip Slip 与防解压炸弹（单文件上限 512 MiB、总解压上限 4 GiB、条目上限 20,000、拒绝软链与 `.dmc`/`instance.toml` 覆写），
 //! 为 `instance.import` 事务与桌面拖放预检提供统一强类型结构。
 
+mod export;
+#[cfg(test)]
+mod export_tests;
 mod extract;
 mod parsers;
 mod parsers_extra;
@@ -10,7 +13,6 @@ mod parsers_extra;
 #[cfg(test)]
 mod tests;
 
-use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
 
@@ -21,6 +23,10 @@ use zip::ZipArchive;
 use crate::error::{DmcError, DmcResult};
 use crate::types::LoaderKind;
 
+pub use export::{
+    export_instance_modpack, export_instance_modpack_with_call_id, ModpackExportFormat,
+    ModpackExportOptions, ModpackExportReport,
+};
 pub use extract::{extract_modpack_overrides, validate_pack_rel_path};
 
 /// 识别出的整合包归档格式。
@@ -138,21 +144,15 @@ pub struct ModpackImportReport {
     pub required_java_major: Option<u32>,
 }
 
-/// 只读探测本地整合包归档并返回完整解析计划（自动处理可选单层顶层目录包装）。
+/// 只读探测本地整合包归档并返回完整解析计划（自动处理可选单层顶层目录包装，拒绝软链/重解析点）。
 pub fn parse_modpack_archive(path: &Path) -> DmcResult<ParsedModpack> {
-    let file = File::open(path).map_err(|err| {
-        if err.kind() == std::io::ErrorKind::NotFound {
+    let (file, _) = crate::storage::metadata_dir::open_regular_nofollow(path).map_err(|err| {
+        if err.code == crate::error::ErrorCode::NotFound {
             DmcError::not_found("整合包文件不存在。")
         } else {
-            DmcError::from(err)
+            err
         }
     })?;
-    let meta = file.metadata()?;
-    if !meta.is_file() {
-        return Err(DmcError::invalid_params(
-            "请选择有效的整合包文件，而非目录。",
-        ));
-    }
     let mut archive = ZipArchive::new(BufReader::new(file)).map_err(|_| {
         DmcError::invalid_params("无法解析整合包：不是有效的 ZIP / .mrpack 压缩归档。")
     })?;

@@ -1,36 +1,48 @@
-//! 将冻结工具参数转换为类型化的核心操作和提交回执。
+//! 将冻结工具参数转换为类型化的核心操作、L2 令牌协同和提交回执。
 
 use std::collections::BTreeMap;
-use std::path::Path;
 
 use dmc_core::mc::clones::CloneApplyRequest;
-use dmc_core::security::{resolve_in_sandbox, RedactionExit};
-use dmc_core::{CallRequest, DmcError, DmcResult, ErrorCode, SandboxAccessMode};
+use dmc_core::security::RedactionExit;
+use dmc_core::{DmcError, DmcResult, ErrorCode};
 use serde::Serialize;
 use serde_json::{json, Value};
-use tokio_util::sync::CancellationToken;
 
 use super::{
-    mutation::{workspace_receipt, Receipt},
+    execute_compact::compact_tool_output_for_ai,
+    execute_core::{finalize_formal_core_result, read_clone_log_with_wait},
+    mutation::Receipt,
     params::Target,
-    BatchContext, ToolBatchScheduler,
+    policy, BatchContext, ToolBatchScheduler,
 };
 
-/// 工具成功结果及其可选正式实例提交凭据。
+/// 工具执行结果及其可选正式实例提交凭据。
+#[derive(Default)]
 pub(crate) struct Executed {
     /// 可作为结账内容的序列化输出。
     pub(super) value: Value,
+    /// Full diagnostic evidence for the session-bound artifact store.
+    pub(super) detail: Option<Value>,
     /// 此次已提交的正式实例写入。
     pub(crate) mutation: Option<Receipt>,
+    /// 推进了正式版本但无连续指纹凭据的写入目标，需显式中断该版本的快捷撤回锚点。
+    pub(crate) interrupted_instance: Option<String>,
+    /// 工具已执行但返回了业务级错误（如 MCP `isError: true`），需按 `ToolResultStatus::Error` 结账。
+    pub(super) is_error: bool,
 }
 
 impl Executed {
     /// 将工具的返回值转换为结构化结账结果。
     pub(super) fn new(value: impl Serialize, mutation: Option<Receipt>) -> DmcResult<Self> {
-        Ok(Self {
-            value: serde_json::to_value(value)?,
+        Ok(Self::from_value(serde_json::to_value(value)?, mutation))
+    }
+
+    pub(super) fn from_value(value: Value, mutation: Option<Receipt>) -> Self {
+        Self {
+            value,
             mutation,
-        })
+            ..Self::default()
+        }
     }
 }
 
@@ -43,14 +55,71 @@ impl ToolBatchScheduler {
         args: &Value,
         target: Target,
         apply_request: Option<CloneApplyRequest>,
+        approved_l2: bool,
     ) -> DmcResult<Executed> {
         let core = &self.core;
+        if let Some(binding) = self.tools.mcp_binding(name) {
+            return self.dispatch_mcp(turn, binding, args).await;
+        }
         let instance = target.instance.as_deref().unwrap_or_default();
         let clone = target.clone.as_deref();
-        let rel = text(args, "rel_path");
+        let rel = text(args, "rel_path").replace('\\', "/");
         let run = text(args, "run_id");
         let value = match name {
+            "artifact.read" => super::artifact_page::read(core, turn.session, args).await?,
             "goal.update" => args.clone(),
+            "web.search" => super::web_tools::execute_web_search(core, args, &turn.cancel).await?,
+            "web.fetch" => super::web_tools::execute_web_fetch(core, args, &turn.cancel).await?,
+            "memory.save" => return self.save_memory(args).await,
+            "launcher.schema" => policy::launcher_schema_payload(&self.tools, args)?,
+            "launcher.invoke" => {
+                let inner_cmd = text(args, "command");
+                let mut inner_params = args
+                    .get("params")
+                    .filter(|v| v.is_object())
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                let is_modpack = inner_cmd == "content.install"
+                    && inner_params
+                        .get("content_kind")
+                        .or_else(|| inner_params.get("project_type"))
+                        .and_then(Value::as_str)
+                        .is_some_and(|k| k.trim().eq_ignore_ascii_case("modpack"));
+                let has_instance_id = inner_params
+                    .get("instance_id")
+                    .or_else(|| inner_params.get("id"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty());
+                if clone.is_some()
+                    && !instance.is_empty()
+                    && !is_modpack
+                    && !has_instance_id
+                    && matches!(
+                        inner_cmd,
+                        "content.install"
+                            | "jar.inspect"
+                            | "mod.list"
+                            | "workspace.list"
+                            | "workspace.read"
+                            | "workspace.write"
+                            | "workspace.delete"
+                            | "workspace.search"
+                    )
+                {
+                    inner_params["instance_id"] = json!(instance);
+                }
+                if inner_cmd == "saves.list" && turn.mode == crate::runtime::HarnessMode::Plan {
+                    let list = core.list_instance_saves_readonly(instance).await?;
+                    return Executed::new(list, None);
+                }
+                let value = self
+                    .dispatch_core_with_confirm(turn, inner_cmd, inner_params, approved_l2)
+                    .await?;
+                let value = compact_tool_output_for_ai(inner_cmd, value);
+                return Ok(finalize_formal_core_result(
+                    inner_cmd, instance, clone, value,
+                ));
+            }
             "instance.clone" => {
                 let meta = core.create_instance_clone(instance).await?;
                 json!({"clone_id": meta.clone_id, "source_instance_id": meta.source_instance_id,
@@ -85,64 +154,45 @@ impl ToolBatchScheduler {
             }
             "workspace.edit" => {
                 return self
-                    .edit_workspace(instance, clone, rel, args, &turn.cancel)
+                    .edit_workspace(instance, clone, &rel, args, &turn.cancel)
                     .await;
             }
             "mod.toggle" | "mod.remove" => {
-                return self.change_mod(name, instance, clone, rel, args).await;
+                return self.change_mod(name, instance, clone, &rel, args).await;
             }
             "mod.install" => return self.install_mod(instance, clone, args, &turn.cancel).await,
+            "mc.preflight" => return self.preflight(turn, args).await,
+            "mod.bisect" => return self.bisect(turn, args).await,
             "mc.launch" => return self.launch(turn, instance, clone).await,
             "mc.stop" => {
                 core.stop_run(run).await?;
                 Value::Null
             }
             "log.read" if clone.is_some() => {
-                let root = dmc_core::mc::clones::clone_root_for_instance(
-                    &core.paths()?.data_root,
-                    instance,
-                    clone.unwrap_or_default(),
-                )?;
-                let rel = format!(".dmc/game_logs/{run}.log");
-                let path = resolve_in_sandbox(&root, &rel, SandboxAccessMode::CoreInternal)?;
-                if path != root.canonicalize()?.join(rel) {
-                    return Err(DmcError::sandbox_violation("运行日志不能包含链接别名"));
-                }
-                let redactor = core.redactor().clone();
+                let clone_id = clone.unwrap_or_default();
                 let lines = number(args, "tail_lines", 200);
-                let tail = tokio::task::spawn_blocking(move || {
-                    use std::io::{BufRead, BufReader, Seek, SeekFrom};
-                    let mut file = std::fs::File::open(path)?;
-                    let offset = file.metadata()?.len().saturating_sub(512 * 1024);
-                    file.seek(SeekFrom::Start(offset))?;
-                    let mut reader = BufReader::new(file);
-                    if offset != 0 {
-                        reader.read_until(b'\n', &mut Vec::new())?;
-                    }
-                    let mut safe = Vec::new();
-                    redactor.redact_stream(reader, &mut safe)?;
-                    let content = String::from_utf8_lossy(&safe);
-                    let tail: Vec<_> = content
-                        .lines()
-                        .rev()
-                        .take(lines.min(4_096))
-                        .map(str::to_owned)
-                        .collect();
-                    Ok::<_, DmcError>(tail.into_iter().rev().collect::<Vec<_>>())
-                })
-                .await
-                .map_err(|_| DmcError::internal("读取副本日志失败"))??;
-                json!({
-                    "instance_id": instance,
-                    "run_id": run,
-                    "lines": tail,
-                    "state": core.db()?.get_run(run)?.map(|record| record.state),
-                })
+                let wait_secs = number(args, "wait_secs", 0) as u64;
+                read_clone_log_with_wait(
+                    core,
+                    instance,
+                    clone_id,
+                    run,
+                    lines,
+                    wait_secs,
+                    &turn.cancel,
+                )
+                .await?
             }
             _ => {
                 let mut params = args.clone();
+                let is_modpack = name == "content.install"
+                    && text(args, "content_kind").eq_ignore_ascii_case("modpack");
                 if !instance.is_empty()
-                    && !matches!(name, "instance.diff_clone" | "instance.discard_clone")
+                    && !is_modpack
+                    && !matches!(
+                        name,
+                        "instance.diff_clone" | "instance.discard_clone" | "instance.create"
+                    )
                 {
                     params["instance_id"] = json!(instance);
                 }
@@ -154,6 +204,7 @@ impl ToolBatchScheduler {
                             | "mod.list"
                             | "workspace.read"
                             | "workspace.search"
+                            | "content.install"
                     )
                 {
                     params["clone_id"] = json!(clone);
@@ -161,107 +212,105 @@ impl ToolBatchScheduler {
                 if name == "jar.inspect" {
                     params["compact"] = json!(true);
                 }
-                let token = if super::params::access(name) == super::AccessMode::Mutating {
-                    CancellationToken::new()
-                } else {
-                    turn.cancel.clone()
-                };
-                let result = self
-                    .dispatcher
-                    .dispatch_for_session(
-                        CallRequest {
-                            command: name.to_owned(),
-                            params,
-                            confirm_token: None,
-                        },
-                        token,
-                        turn.session,
-                    )
+                let value = self
+                    .dispatch_core_with_confirm(turn, name, params, approved_l2)
                     .await?;
-                result
+                let value = compact_tool_output_for_ai(name, value);
+                return Ok(finalize_formal_core_result(name, instance, clone, value));
             }
         };
-        Executed::new(value, None)
+        Ok(Executed::from_value(value, None))
     }
 
-    async fn edit_workspace(
-        &self,
-        instance: &str,
-        clone: Option<&str>,
-        rel: &str,
-        args: &Value,
-        cancel: &CancellationToken,
-    ) -> DmcResult<Executed> {
-        let old = text(args, "old");
-        let new = text(args, "new");
-        if let Some(clone) = clone {
-            let result = self
-                .core
-                .workspace_edit_clone(instance, clone, rel, old, new)
+    async fn save_memory(&self, args: &Value) -> DmcResult<Executed> {
+        use crate::memory_store::{
+            merge_memory_content, read_instance_notes, require_editable, update_global_memory,
+            write_instance_notes, GLOBAL_MEMORY_MAX_BYTES, INSTANCE_NOTES_MAX_BYTES,
+            INSTANCE_NOTES_REL,
+        };
+
+        let scope = text(args, "scope").trim().to_ascii_lowercase();
+        let mode = text(args, "mode").trim().to_ascii_lowercase();
+        let content = text(args, "content");
+        let (target, bytes, mutation) = match scope.as_str() {
+            "global" => {
+                let core = std::sync::Arc::clone(&self.core);
+                let update_mode = mode.clone();
+                let content = content.to_owned();
+                let saved = crate::blocking::run(move || {
+                    update_global_memory(&core, |note| {
+                        require_editable(note)?;
+                        merge_memory_content(
+                            &note.content,
+                            &update_mode,
+                            &content,
+                            GLOBAL_MEMORY_MAX_BYTES,
+                            core.redactor(),
+                        )
+                    })
+                })
                 .await?;
-            return Executed::new(result, None);
-        }
-        let before_rev = self.core.load_instance(instance)?.mutation_rev;
-        if cancel.is_cancelled() {
-            return Err(DmcError::cancelled("文件编辑尚未提交"));
-        }
-        let result = self.core.workspace_edit(instance, rel, old, new).await?;
-        let receipt = workspace_receipt(&self.core, instance, before_rev, rel, &result).await;
-        Executed::new(result, receipt)
-    }
-
-    async fn change_mod(
-        &self,
-        name: &str,
-        instance: &str,
-        clone: Option<&str>,
-        rel: &str,
-        args: &Value,
-    ) -> DmcResult<Executed> {
-        let file = Path::new(rel)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or_else(|| DmcError::invalid_params("无效的模组文件名"))?;
-        let enable = args["enabled"].as_bool().unwrap_or_default();
-        let toggle = name == "mod.toggle";
-        if let Some(id) = clone {
-            let result = if toggle {
-                self.core
-                    .toggle_clone_mod(instance, id, file, enable)
-                    .await?
-            } else {
-                self.core.remove_clone_mod(instance, id, file).await?
-            };
-            return Executed::new(result, None);
-        }
-        let result = if toggle {
-            self.core
-                .toggle_instance_mod(instance, file, enable)
-                .await?
-        } else {
-            self.core.remove_instance_mod(instance, file, false).await?
-        };
-        let source = result.before_fingerprints.get(rel).cloned().flatten();
-        let expected = result
-            .changed_paths
-            .iter()
-            .map(|path| {
-                (
-                    path.clone(),
-                    if path == rel { None } else { source.clone() },
-                )
-            })
-            .collect();
-        let unverifiable =
-            source.is_none() || result.before_fingerprints.len() != result.changed_paths.len();
-        let receipt = Receipt::from_mod(instance, &result, expected).map(|receipt| {
-            if unverifiable {
-                receipt.interrupted()
-            } else {
-                receipt
+                ("global:ai_memory.md".to_owned(), saved.bytes, None)
             }
-        });
-        Executed::new(result, receipt)
+            "instance" => {
+                let id = text(args, "instance_id").trim();
+                if id.is_empty() {
+                    return Err(DmcError::invalid_params(
+                        "memory.save(scope=instance) 必须指定 instance_id。",
+                    ));
+                }
+                let note = read_instance_notes(&self.core, id).await?;
+                require_editable(&note)?;
+                let merged = merge_memory_content(
+                    &note.content,
+                    &mode,
+                    content,
+                    INSTANCE_NOTES_MAX_BYTES,
+                    self.core.redactor(),
+                )?;
+                let (committed, saved) = write_instance_notes(
+                    &self.core,
+                    id,
+                    &merged,
+                    note.sha256.as_deref(),
+                    "memory.save",
+                )
+                .await?;
+                let receipt = committed.snapshot_id.map(|snapshot| {
+                    let before = BTreeMap::from([(INSTANCE_NOTES_REL.to_owned(), note.sha256)]);
+                    let after = committed
+                        .changed_files
+                        .into_iter()
+                        .map(|path| (path, saved.sha256.clone()))
+                        .collect();
+                    Receipt::new(
+                        id,
+                        snapshot,
+                        committed.before_rev,
+                        committed.after_rev,
+                        after,
+                    )
+                    .with_before(before)
+                });
+                (
+                    format!("instance:{id}/{INSTANCE_NOTES_REL}"),
+                    saved.bytes,
+                    receipt,
+                )
+            }
+            _ => {
+                return Err(DmcError::invalid_params(
+                    "scope 必须为 global 或 instance。",
+                ))
+            }
+        };
+        Executed::new(
+            json!({
+                "saved": true, "target": target, "mode": mode, "bytes": bytes,
+                "note": "已保存并脱敏，将在后续新建会话时自动注入上下文。",
+            }),
+            mutation,
+        )
     }
 }
 

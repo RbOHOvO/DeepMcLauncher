@@ -1,61 +1,61 @@
 /** 锁定稿的构造主义转场、壁纸视差与常驻微动效。 */
-/* Smooth keep-alive page transition (zero ghosting, zero text displacement, zero button flicker) */
 @keyframes dmc-fade-in {
   from { opacity:.86 }
   to   { opacity:1 }
 }
-@keyframes dmc-page-in {
-  from { opacity:.82 }
-  to   { opacity:1 }
-}
+/* 导航与子标签动效改用非合成几何属性（width/left/top），避免在 transform:scale() 画布下触发 WKWebView 整窗 CALayer 升降级重栅格化跳字。 */
 @keyframes dmc-underline-in {
-  from { transform:scaleX(.35) }
-  to   { transform:scaleX(1) }
+  from { width:35% }
+  to   { width:100% }
+}
+@keyframes dmc-head-sweep {
+  0%   { left:0;     width:0 }
+  45%  { left:0;     width:168px }
+  100% { left:168px; width:0 }
 }
 @keyframes dmc-surface-pop {
   from { opacity:0; transform:scale(.985) }
   to   { opacity:1; transform:scale(1) }
 }
-.page {
-  opacity:1;
-  visibility:visible;
-}
 .page.page-active {
-  animation:dmc-page-in 100ms ease-out backwards;
-}
-#home.page-active {
+  visibility:visible;
+  pointer-events:auto;
   animation:none;
 }
+.page.page-active .sub-head::after {
+  content:""; position:absolute; left:0; bottom:-1.5px; width:0; height:2.5px;
+  background:var(--sig); pointer-events:none;
+  animation:dmc-head-sweep 220ms cubic-bezier(.22,1,.36,1) both;
+}
+#home.page-active { animation:none }
 .page.page-hidden {
-  opacity:0;
   visibility:hidden;
   pointer-events:none;
   animation:none;
 }
-.tab-fade,.settings-workspace .st-canvas { animation:dmc-fade-in 100ms ease-out backwards }
+.tab-fade,.settings-workspace .st-canvas { animation:none }
 .tab.sel::after,.st-tabs button[aria-pressed="true"]::after {
-  transform-origin:left center;
+  right:auto;
+  width:100%;
   animation:dmc-underline-in 180ms cubic-bezier(.22,1,.36,1) backwards;
 }
-.sw-menu,.a-sess-menu,.pop,#shot-modal {
+.sw-menu,.pop,#shot-modal {
   transform-origin:top center;
-  animation:dmc-surface-pop 120ms cubic-bezier(.22,1,.36,1) backwards;
+  animation:dmc-surface-pop var(--dur-fast) var(--ease-out) backwards;
 }
 .btn,.cta,.pcl-btn,.catalog-entry,.flat,.st-choice,.st-palette,.a-sess-row {
-  transition:background-color 120ms ease,border-color 120ms ease,color 120ms ease;
+  transition:background-color var(--dur-micro) var(--ease-out),border-color var(--dur-micro) var(--ease-out),color var(--dur-micro) var(--ease-out);
 }
 .toggle span { transition:background-color 160ms ease,color 160ms ease }
-.cross { transition:transform 200ms cubic-bezier(.22,1,.36,1) }
-.cross.tick { transform:translate(-50%,-50%) rotate(90deg) }
-.cross.cross-r.tick, #home > .cross[style*="right:"].tick { transform:translateY(-50%) rotate(90deg) }
+/* 十字准星旋转由 RegistrationCross.tsx 的 rAF 驱动，禁用 CSS transition:transform 防触发整窗合成层升降级。 */
+.cross { transition:none }
 /* Flat screen tints for the layered home prints. */
 #dmc-hero-sculpture {
   shape-rendering:geometricPrecision;
   contain:layout paint style;
   isolation:isolate;
-  transform:translateZ(0);
   z-index:0;
-  --wp-light:var(--paper); --wp-dark:var(--ink); --wp-rule:var(--ink);
+  --wp-light:var(--paper); --wp-cut:var(--paper); --wp-dark:var(--ink); --wp-rule:var(--ink);
   --wp-accent:var(--sig); --wp-rim:none;
   --wp-facet:color-mix(in srgb,var(--wp-dark),var(--wp-light) 9%);
   --wp-fold:color-mix(in srgb,var(--wp-dark),var(--wp-light) 16%);
@@ -65,31 +65,58 @@
   --wp-violet-shadow:color-mix(in srgb,var(--wp-accent),var(--wp-dark) 58%);
   --wp-redshade:color-mix(in srgb,var(--wp-accent),var(--wp-dark) 13%);
 }
-:root[data-theme="oled-cobalt"] #dmc-hero-sculpture { --wp-graphite:#1B1E2A }
-:root[data-theme="oled-emerald"] #dmc-hero-sculpture { --wp-graphite:#16221B }
-:root[data-theme="oled-purple"] #dmc-hero-sculpture { --wp-graphite:#241D30; --wp-seam-strength:72% }
-:root[data-theme="oled-vermilion"] #dmc-hero-sculpture { --wp-graphite:#241A1A }
-:root[data-theme="oled-ochre"] #dmc-hero-sculpture { --wp-graphite:#221E18 }
+/* [POLISH:P2-4] 提升 OLED 石墨体块明度，依靠纯色平面分层消除次像素白边毛刺 */
+:root[data-theme="oled-cobalt"] #dmc-hero-sculpture { --wp-graphite:#232838 }
+/* [/POLISH:P2-4] */
+:root[data-theme="oled-emerald"] #dmc-hero-sculpture { --wp-graphite:#1C2B22 }
+:root[data-theme="oled-purple"] #dmc-hero-sculpture { --wp-graphite:#2A223A }
+:root[data-theme="oled-vermilion"] #dmc-hero-sculpture { --wp-graphite:#2D2121 }
+:root[data-theme="oled-ochre"] #dmc-hero-sculpture { --wp-graphite:#2A251D }
+:root[data-theme="oled-nailong"] #dmc-hero-sculpture { --wp-graphite:#262019 }
 
 :root[data-theme^="oled-"] #dmc-hero-sculpture {
-  --wp-dark:var(--wp-graphite); --wp-light:var(--ink); --wp-rule:var(--ink);
-  --sculpt-seam:color-mix(in srgb,var(--ink) var(--wp-seam-strength,52%),transparent);
-  --wp-rim:var(--sculpt-seam);
+  --wp-dark:var(--wp-graphite); --wp-light:var(--ink); --wp-cut:var(--paper); --wp-rule:var(--paper);
+  --sculpt-seam:none;
+  --wp-rim:none;
 }
 [data-plate="blaze-head"], .st-print[data-print="ochre"] { --blaze-eye:#171411 }
 :root[data-theme="oled-ochre"] [data-plate="blaze-head"], .st-print[data-print="ochre"][data-mode="oled"] { --blaze-eye:#000 }
-.st-print[data-print="ochre"][data-mode="oled"] { --em-dark:#221E18 }
-.nether-joint { stroke:var(--wp-light); stroke-width:1.65; stroke-linejoin:bevel }
+#dmc-hero-sculpture, .st-print[data-print="nailong"] { --nl-red:#C42014; --nl-cream:#F2E2BE; --nl-pupil:#141210 }
+:root[data-theme="oled-nailong"] #dmc-hero-sculpture, .st-print[data-print="nailong"][data-mode="oled"] { --nl-red:#DC2F24; --nl-cream:#EFE3C8; --nl-pupil:#080706 }
+.nether-joint { stroke:var(--wp-cut); stroke-width:1.65; stroke-linejoin:bevel }
 .nether-fragment { stroke:var(--wp-rule); stroke-width:.7; stroke-linejoin:bevel }
+:root[data-theme^="oled-"] .nether-joint { stroke-linejoin:round }
+:root[data-theme^="oled-"] .nether-fragment { stroke-width:.95; stroke-linejoin:round }
 .wp-rim { stroke:var(--wp-rim); stroke-width:.8; stroke-linejoin:bevel; paint-order:stroke fill }
-.st-print { background:var(--paper); overflow:hidden; --em-dark:var(--ink); --em-rim:none; --em-light:var(--paper); --em-facet:color-mix(in srgb,var(--em-dark),var(--em-light) 17%); --em-eye:color-mix(in srgb,var(--sig),white 36%) }
-.st-print[data-mode="oled"] { --wp-graphite:color-mix(in srgb,#1B1C20,var(--sig) 8%); --em-dark:var(--wp-graphite); --em-rim:#AAA7AD; --em-light:var(--ink) }
-.st-print[data-print="cobalt"][data-mode="oled"] { --em-dark:#1B1E2A }
-.st-print .em-dark { fill:var(--em-dark); stroke:var(--em-rim); stroke-width:.7; stroke-linejoin:miter; paint-order:stroke fill }
+.st-print {
+  background:var(--paper); overflow:hidden; shape-rendering:geometricPrecision;
+  --em-dark:var(--ink); --em-rim:none; --em-light:var(--paper); --em-cut:var(--paper);
+  --em-hatch:var(--ink); --em-frag:var(--em-dark);
+  --em-lit:var(--em-light); --em-front:var(--em-light); --em-shadow:var(--em-dark);
+  --em-face:var(--em-dark); --em-edge:var(--em-dark);
+  --em-facet:color-mix(in srgb,var(--em-dark),var(--em-light) 17%); --em-eye:color-mix(in srgb,var(--sig),white 36%);
+}
+.st-print[data-mode="oled"] {
+  --wp-graphite:color-mix(in srgb,#22242B,var(--sig) 10%);
+  --em-dark:var(--wp-graphite); --em-rim:none; --em-light:var(--ink); --em-cut:var(--paper);
+  --em-hatch:color-mix(in srgb,var(--ink) 30%,transparent); --em-frag:var(--paper);
+  --em-edge:#0B0812;
+}
+/* [POLISH:P2-4] 同步各主题 OLED 迷你海报石墨明度，零白边描边，强化主体明暗对比 */
+.st-print[data-print="cobalt"][data-mode="oled"] { --em-dark:#232838 }
+.st-print[data-print="emerald"][data-mode="oled"] {
+  --em-dark:#121D17; --em-lit:#3E5E4D; --em-front:#2F4B3D; --em-shadow:#182920; --em-face:#000000; --em-edge:#5C856F;
+}
+.st-print[data-print="purple"][data-mode="oled"] { --em-dark:#261E36; --em-edge:#0B0812 }
+.st-print[data-print="vermilion"][data-mode="oled"] { --em-dark:#3A2B2B }
+.st-print[data-print="ochre"][data-mode="oled"] { --em-dark:#2B241A }
+.st-print[data-print="nailong"][data-mode="oled"] { --em-dark:#262019 }
+/* [/POLISH:P2-4] */
+.st-print .em-dark { fill:var(--em-dark); stroke:none }
 @media (hover:hover) and (pointer:fine) and (prefers-reduced-motion:no-preference) {
+  /* 视差位移改由 JS rAF 平滑插值驱动纯 2D transform，避免 WebKit CSS translate 过渡启停触发叠加文字合成层闪烁。 */
   :root:not([data-reduce="on"]) #dmc-hero-sculpture .sc-layer {
-    translate:calc(var(--plate-x,0px) * var(--d)) calc(var(--plate-y,0px) * var(--d));
-    transition:translate 220ms cubic-bezier(.22,1,.36,1);
+    transform:translate(calc(var(--plate-x,0px) * var(--d)),calc(var(--plate-y,0px) * var(--d)));
   }
   #dmc-hero-sculpture [data-axis="x"], #dmc-hero-sculpture [data-axis="diag"] { --plate-x:var(--pointer-x,0px) }
   #dmc-hero-sculpture [data-axis="y"], #dmc-hero-sculpture [data-axis="diag"] { --plate-y:var(--pointer-y,0px) }
@@ -108,14 +135,14 @@
   to   { opacity:1;   transform:translate(0,0) }
 }
 #dmc-hero-sculpture.wall-enter .sc-layer {
-  animation:dmc-layer-register 240ms cubic-bezier(.22,1,.36,1) backwards;
-  animation-delay:calc((var(--d,1) - 1) * 28ms);
+  animation:dmc-layer-register var(--dur-slow) var(--ease-out) backwards;
+  animation-delay:calc((var(--d,1) - 1) * var(--stagger));
 }
 @keyframes dmc-index-stamp {
-  from { opacity:.72 }
-  to   { opacity:1 }
+  from { stroke-opacity:.35 }
+  to   { stroke-opacity:1 }
 }
-.index.stamp-enter { animation:dmc-index-stamp 120ms ease-out backwards }
+.index.stamp-enter #index-glyphs { animation:dmc-index-stamp 140ms ease-out backwards }
 #dmc-hero-sculpture.ver-shift .sc-layer[data-axis="x"]    { --sc-dx:8px; --sc-dy:0px }
 #dmc-hero-sculpture.ver-shift .sc-layer[data-axis="y"]    { --sc-dx:0px; --sc-dy:6px }
 #dmc-hero-sculpture.ver-shift .sc-layer[data-axis="diag"] { --sc-dx:7px; --sc-dy:-4px }
@@ -124,13 +151,14 @@
   to   { transform:translate(0,0) }
 }
 #dmc-hero-sculpture.ver-shift .sc-layer {
-  animation:dmc-layer-shift 240ms cubic-bezier(.22,1,.36,1) backwards;
-  animation-delay:calc((var(--d,1) - 1) * 22ms);
+  animation:dmc-layer-shift var(--dur-slow) var(--ease-out) backwards;
+  animation-delay:calc((var(--d,1) - 1) * var(--stagger));
 }
 
   /* Content-matched subtle ambient micro-motion (2D vector transforms avoid WebKit 1x bitmap rasterization on scaled SVG) */
   #dmc-hero-sculpture .amb { transform-box: fill-box; }
-  #sheet:not([data-mode="home"]) #dmc-hero-sculpture .amb { animation-play-state: paused !important; }
+  #sheet:not([data-mode="home"]) #dmc-hero-sculpture .amb,
+  #sheet[data-window-hidden="true"] #dmc-hero-sculpture .amb { animation-play-state: paused !important; }
 
   /* 1. Cobalt (深蓝领航): gentle wind sway on hair, calm breathing, micro-gravity cubes, soft beacon pulse */
   @keyframes dmc-amb-hair {
@@ -146,13 +174,13 @@
     50%      { transform: translate(0, -4.2px); }
   }
   @keyframes dmc-amb-beacon {
-    0%, 100% { opacity: 1; }
+    0%, 100% { opacity: .999; }
     50%      { opacity: .52; }
   }
-  #dmc-hero-sculpture .amb-hair   { transform-origin: 36% 18%; animation: dmc-amb-hair 7.4s ease-in-out infinite; }
-  #dmc-hero-sculpture .amb-nav    { animation: dmc-amb-nav 6.8s ease-in-out infinite; }
-  #dmc-hero-sculpture .amb-cube   { animation: dmc-amb-cube var(--dur, 5.6s) ease-in-out var(--del, 0s) infinite; }
-  #dmc-hero-sculpture .amb-beacon { animation: dmc-amb-beacon 3.8s ease-in-out var(--del, 0s) infinite; }
+  #dmc-hero-sculpture .amb-hair   { transform-origin: 36% 18%; animation: dmc-amb-hair 7.4s var(--ease-sine) infinite; }
+  #dmc-hero-sculpture .amb-nav    { animation: dmc-amb-nav 6.8s var(--ease-sine) infinite; }
+  #dmc-hero-sculpture .amb-cube   { animation: dmc-amb-cube var(--dur, 5.6s) var(--ease-sine) var(--del, 0s) infinite; }
+  #dmc-hero-sculpture .amb-beacon { animation: dmc-amb-beacon 3.8s var(--ease-sine) var(--del, 0s) infinite; }
 
   /* 2. Emerald (苦力怕): calm steady charge-breath on Creeper prism, slow 45° solar drift */
   @keyframes dmc-amb-creeper {
@@ -160,18 +188,18 @@
     50%      { transform: translate(0, -1.8px) scale(1.007); }
   }
   @keyframes dmc-amb-creeper-face {
-    0%, 100% { opacity: 1; }
+    0%, 100% { opacity: .999; }
     50%      { opacity: .88; }
   }
   @keyframes dmc-amb-disc-diag {
     0%, 100% { transform: translate(0, 0); }
     50%      { transform: translate(2.0px, -2.0px); }
   }
-  #dmc-hero-sculpture .amb-creeper      { transform-origin: 50% 62%; animation: dmc-amb-creeper 5.8s ease-in-out infinite; }
-  #dmc-hero-sculpture .amb-creeper-face { animation: dmc-amb-creeper-face 5.8s ease-in-out infinite; }
-  #dmc-hero-sculpture .amb-disc-diag    { animation: dmc-amb-disc-diag 8.2s ease-in-out infinite; }
+  #dmc-hero-sculpture .amb-creeper      { transform-origin: 50% 62%; animation: dmc-amb-creeper 5.8s var(--ease-sine) infinite; }
+  #dmc-hero-sculpture .amb-creeper-face { animation: dmc-amb-creeper-face 5.8s var(--ease-sine) infinite; }
+  #dmc-hero-sculpture .amb-disc-diag    { animation: dmc-amb-disc-diag 8.2s var(--ease-sine) infinite; }
 
-  /* 3. Purple (潜影贝): authentic subtle lid peek-lift & settle, floating Shulker Bullet cube, gentle sliced disc drift */
+  /* 3. Purple (潜影贝): authentic subtle lid peek-lift & settle, floating Shulker Bullet cube, hovering End Crystal diamond */
   @keyframes dmc-amb-shulker-lid {
     0%, 38%, 100% { transform: translate(0, 0); }
     56%, 72%      { transform: translate(0, -5.2px); }
@@ -180,25 +208,35 @@
     0%, 100% { transform: translate(0, 0); }
     50%      { transform: translate(0, -4.6px); }
   }
-  #dmc-hero-sculpture .amb-shulker-lid    { animation: dmc-amb-shulker-lid 7.2s cubic-bezier(.45,.05,.55,.95) infinite; }
-  #dmc-hero-sculpture .amb-shulker-bullet { animation: dmc-amb-shulker-bullet 4.8s ease-in-out -1.1s infinite; }
+  @keyframes dmc-amb-crystal-frame {
+    0%, 100% { transform: scale(1); }
+    50%      { transform: scale(1.018); }
+  }
+  @keyframes dmc-amb-crystal-core {
+    0%, 100% { transform: translate(0, 0); }
+    50%      { transform: translate(0, -3.2px); }
+  }
+  #dmc-hero-sculpture .amb-shulker-lid    { animation: dmc-amb-shulker-lid 7.2s var(--ease-sine) infinite; }
+  #dmc-hero-sculpture .amb-shulker-bullet { animation: dmc-amb-shulker-bullet 4.8s var(--ease-sine) -1.1s infinite; }
+  #dmc-hero-sculpture .amb-crystal-frame  { transform-origin: 50% 50%; animation: dmc-amb-crystal-frame 7.6s var(--ease-sine) infinite; }
+  #dmc-hero-sculpture .amb-crystal-core   { animation: dmc-amb-crystal-core 5.6s var(--ease-sine) -0.6s infinite; }
 
   /* 4. Vermilion (下界之门): portal energy hum, dimensional rift shimmer, staggered weightless debris blocks */
   @keyframes dmc-amb-portal {
-    0%, 100% { opacity: 1; }
+    0%, 100% { opacity: .999; }
     50%      { opacity: .86; }
   }
   @keyframes dmc-amb-rift {
-    0%, 100% { transform: translate(0, 0); opacity: 1; }
+    0%, 100% { transform: translate(0, 0); opacity: .999; }
     50%      { transform: translate(1.4px, -2.0px); opacity: .82; }
   }
   @keyframes dmc-amb-nether-block {
     0%, 100% { transform: translate(0, 0); }
     50%      { transform: translate(0, var(--amp, -4.5px)); }
   }
-  #dmc-hero-sculpture .amb-portal       { animation: dmc-amb-portal 5.4s ease-in-out infinite; }
-  #dmc-hero-sculpture .amb-rift         { animation: dmc-amb-rift 4.6s ease-in-out -0.8s infinite; }
-  #dmc-hero-sculpture .amb-nether-block { animation: dmc-amb-nether-block var(--dur, 5.6s) ease-in-out var(--del, 0s) infinite; }
+  #dmc-hero-sculpture .amb-portal       { animation: dmc-amb-portal 5.4s var(--ease-sine) infinite; }
+  #dmc-hero-sculpture .amb-rift         { animation: dmc-amb-rift 4.6s var(--ease-sine) -0.8s infinite; }
+  #dmc-hero-sculpture .amb-nether-block { animation: dmc-amb-nether-block var(--dur, 5.6s) var(--ease-sine) var(--del, 0s) infinite; }
 
   /* 5. Ochre (烈焰人): levitating Blaze head, 6 staggered orbiting Blaze rods, warm solar disc breath */
   @keyframes dmc-amb-blaze-head {
@@ -215,27 +253,68 @@
     0%, 100% { transform: scale(1); }
     50%      { transform: scale(1.012); }
   }
-  #dmc-hero-sculpture .amb-blaze-head { animation: dmc-amb-blaze-head 5.2s ease-in-out infinite; }
-  #dmc-hero-sculpture .amb-blaze-rod  { animation: dmc-amb-blaze-rod var(--dur, 5.4s) ease-in-out var(--del, 0s) infinite; }
-  #dmc-hero-sculpture .amb-solar      { transform-origin: 50% 50%; animation: dmc-amb-solar 7.6s ease-in-out infinite; }
+  #dmc-hero-sculpture .amb-blaze-head { animation: dmc-amb-blaze-head 5.2s var(--ease-sine) infinite; }
+  #dmc-hero-sculpture .amb-blaze-rod  { animation: dmc-amb-blaze-rod var(--dur, 5.4s) var(--ease-sine) var(--del, 0s) infinite; }
+  #dmc-hero-sculpture .amb-solar      { transform-origin: 50% 50%; animation: dmc-amb-solar 7.6s var(--ease-sine) infinite; }
 
+  /* 6. Nailong (奶龙): calm thoughtful breathing, subtle pondering pupil drift, micro chin-hand poise, floating Suprematist orb & square */
+  @keyframes dmc-amb-nailong-body {
+    0%, 100% { transform: translate(0, 0); }
+    50%      { transform: translate(0, -1.8px); }
+  }
+  @keyframes dmc-amb-nailong-pupils {
+    0%, 42%, 100% { transform: translate(0, 0); }
+    58%, 82%      { transform: translate(2.4px, -1.4px); }
+  }
+  @keyframes dmc-amb-nailong-hand {
+    0%, 100% { transform: rotate(0deg); }
+    50%      { transform: rotate(0.75deg); }
+  }
+  @keyframes dmc-amb-nailong-orb {
+    0%, 100% { transform: translate(0, 0); }
+    50%      { transform: translate(0, -3.6px); }
+  }
+  @keyframes dmc-amb-nailong-sq {
+    0%, 100% { transform: translate(0, 0); }
+    50%      { transform: translate(1.8px, -2.6px); }
+  }
+  #dmc-hero-sculpture .amb-nailong-body   { animation: dmc-amb-nailong-body 6.4s var(--ease-sine) infinite; }
+  #dmc-hero-sculpture .amb-nailong-pupils { animation: dmc-amb-nailong-pupils 7.8s var(--ease-sine) infinite; }
+  #dmc-hero-sculpture .amb-nailong-hand   { transform-origin: 35% 88%; animation: dmc-amb-nailong-hand 6.4s var(--ease-sine) -0.8s infinite; }
+  #dmc-hero-sculpture .amb-nailong-orb    { animation: dmc-amb-nailong-orb 5.8s var(--ease-sine) -1.2s infinite; }
+  #dmc-hero-sculpture .amb-nailong-sq     { animation: dmc-amb-nailong-sq 6.2s var(--ease-sine) -2.4s infinite; }
+
+/* [POLISH:P1-3] 全站唯一权威 reduce-motion 兜底收口 */
 :root[data-reduce="on"] .page,
 :root[data-reduce="on"] .tab-fade,
 :root[data-reduce="on"] .settings-workspace .st-canvas,
-:root[data-reduce="on"] .tab.sel::after,
-:root[data-reduce="on"] .st-tabs button[aria-pressed="true"]::after,
 :root[data-reduce="on"] .sw-menu,
-:root[data-reduce="on"] .a-sess-menu,
+:root[data-reduce="on"] .ctx-menu,
 :root[data-reduce="on"] .pop,
 :root[data-reduce="on"] #shot-modal,
+:root[data-reduce="on"] .toast-card,
+:root[data-reduce="on"] .toast-timer,
+:root[data-reduce="on"] #l3-modal,
+:root[data-reduce="on"] .wizard-panel,
+:root[data-reduce="on"] .batch-float,
+:root[data-reduce="on"] .run-popover > div,
+:root[data-reduce="on"] .pack-drop-overlay,
 :root[data-reduce="on"] #dmc-hero-sculpture .sc-layer,
 :root[data-reduce="on"] #dmc-hero-sculpture .amb,
-:root[data-reduce="on"] .index.stamp-enter { animation:none!important; transition:none!important; clip-path:none!important; transform:none!important }
+:root[data-reduce="on"] .index.stamp-enter,
+:root[data-reduce="on"] .index.stamp-enter #index-glyphs { animation:none!important; transition:none!important; clip-path:none!important; transform:none!important }
+:root[data-reduce="on"] :is(.rail-indicator,.cross) { transition:none!important }
+:root[data-reduce="on"] *,
+:root[data-reduce="on"] *::before,
+:root[data-reduce="on"] *::after { animation-duration:0ms!important; animation-iteration-count:1!important; transition-duration:0ms!important; transition-delay:0ms!important; scroll-behavior:auto!important }
 @media(prefers-reduced-motion:reduce) {
-  .page, .tab-fade, .settings-workspace .st-canvas, .tab.sel::after, .st-tabs button[aria-pressed="true"]::after,
-  .sw-menu, .a-sess-menu, .pop, #shot-modal, #dmc-hero-sculpture .sc-layer, #dmc-hero-sculpture .amb, .index.stamp-enter {
+  .page, .tab-fade, .settings-workspace .st-canvas,
+  .sw-menu, .ctx-menu, .pop, #shot-modal, .toast-card, .toast-timer, #l3-modal, .wizard-panel, .batch-float,
+  .run-popover > div, .pack-drop-overlay, #dmc-hero-sculpture .sc-layer, #dmc-hero-sculpture .amb,
+  .index.stamp-enter, .index.stamp-enter #index-glyphs {
     animation:none!important; transition:none!important; clip-path:none!important; transform:none!important;
   }
-  .cross, .rail-indicator { transition:none!important }
+  .rail-indicator,.cross { transition:none!important }
+  *, *::before, *::after { animation-duration:0ms!important; animation-iteration-count:1!important; transition-duration:0ms!important; transition-delay:0ms!important; scroll-behavior:auto!important }
 }
-:root[data-reduce="on"] *,:root[data-reduce="on"] *::before,:root[data-reduce="on"] *::after{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:0s!important;scroll-behavior:auto!important}
+/* [/POLISH:P1-3] */

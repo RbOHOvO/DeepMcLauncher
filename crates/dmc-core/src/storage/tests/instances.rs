@@ -1,5 +1,6 @@
 //! Instance creation, snapshot recovery and guarded mutation tests.
 
+use super::journal::{snapshot, ARCHIVE};
 use super::*;
 use crate::types::{GameSpec, LoaderKind};
 
@@ -205,6 +206,17 @@ async fn fingerprint_cas_detects_manual_toml_edits_and_pending_op_is_queryable()
     );
 }
 
+#[test]
+fn unsupported_schema_takes_precedence_over_unknown_field_types() {
+    let bytes = b"schema_version = 9\nid = 42";
+    let error = journal::decode(bytes, "inst_future").unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidParams);
+    assert_eq!(
+        error.message,
+        "Unsupported instance.toml schema_version 9 (supported: 1..=1)"
+    );
+}
+
 #[tokio::test]
 async fn fault_tolerant_listing_future_schema_and_interrupted_deletion_recovery() {
     let (_temp, store, cfg) = setup();
@@ -243,6 +255,7 @@ async fn fault_tolerant_listing_future_schema_and_interrupted_deletion_recovery(
     fs::set_permissions(&ro_file, perms).unwrap();
 
     let marker = PendingInstanceDeletion {
+        identity: None,
         tomb_dir: tomb_dir.clone(),
         original_id: "inst_old_deleted".into(),
         created_at: "2026-11-25T00:00:00Z".into(),
@@ -286,7 +299,7 @@ async fn startup_save_recovery_queries_only_for_journals_and_waits_for_idle() ->
     let conn = rusqlite::Connection::open(store.paths.db_path())?;
     // 查询故障只在发现日志时可见，直接验证无日志路径不会访问 active_runs。
     conn.execute_batch("ALTER TABLE active_runs RENAME TO unavailable")?;
-    store.recover_save_restores_on_open()?;
+    store.recover_journals_on_open()?;
 
     let root = store.paths.instances_dir().join(&config.id);
     let journal = root.join(".dmc/pending_save_restore.json");
@@ -301,23 +314,79 @@ async fn startup_save_recovery_queries_only_for_journals_and_waits_for_idle() ->
             "phase": "Staging"
         }))?,
     )?;
-    assert!(store.recover_save_restores_on_open().is_err());
+    assert!(store.recover_journals_on_open().is_err());
     conn.execute_batch("ALTER TABLE unavailable RENAME TO active_runs")?;
     store.db.insert_run_starting("live", &config.id, None)?;
-    store.recover_save_restores_on_open()?;
+    store.recover_journals_on_open()?;
     assert!(journal.is_file());
     let pid = std::process::id();
     let started = crate::mc::query_proc_start_time_ns(pid).expect("current process start time");
     store.db.mark_run_running("live", pid, started)?;
-    store.recover_save_restores_on_open()?;
+    store.recover_journals_on_open()?;
     assert!(journal.is_file());
 
     store.db.mark_run_exited("live")?;
     let guard = InstanceLockManager.acquire(&config.id).await?;
-    store.recover_save_restores_on_open()?;
+    store.recover_journals_on_open()?;
     assert!(journal.is_file());
     drop(guard);
-    store.recover_save_restores_on_open()?;
+    store.recover_journals_on_open()?;
     assert!(!journal.exists());
     Ok(())
+}
+
+#[tokio::test]
+async fn deletion_approval_cannot_remove_recreated_identical_instance() {
+    let (_temp, store, cfg) = setup();
+    store.create_instance(&cfg).await.unwrap();
+    let old = store.capture_identity(&cfg.id).unwrap();
+    store.delete_instance_dir(&cfg.id).await.unwrap();
+    store.create_instance(&cfg).await.unwrap();
+    let err = store
+        .delete_instance_checked(&cfg.id, &old)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::Conflict);
+    assert_eq!(store.load_instance(&cfg.id).unwrap(), cfg);
+}
+
+#[tokio::test]
+async fn open_rolls_back_an_idle_ordinary_pending_journal() -> DmcResult<()> {
+    use crate::storage::{write_pending_op, PendingOpItem, PendingOpJournal};
+    let (_temp, store, mut config) = setup();
+    config.id = "startup_ordinary_journal".into();
+    store.create_instance(&config).await?;
+    let root = store.paths.instances_dir().join(&config.id);
+    fs::create_dir_all(root.join("config"))?;
+    fs::write(root.join("config/partial.txt"), b"partial")?;
+    write_pending_op(
+        &root,
+        &PendingOpJournal {
+            pre_snapshot_id: "test".into(),
+            op_kind: "workspace_write".into(),
+            created_at: 1,
+            items: vec![PendingOpItem {
+                rel_path: "config/partial.txt".into(),
+                existed_before: false,
+                old_backup_ref: None,
+                old_sha256: None,
+                expected_new_sha256: Some(fingerprint(b"partial")),
+            }],
+        },
+    )?;
+    let _core = crate::AppCore::open(store.paths.clone())?;
+    assert!(!root.join(".dmc/pending_op.json").exists());
+    assert!(!root.join("config/partial.txt").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn oversized_initial_config_is_rejected_before_publication() {
+    let (_dir, store, mut cfg) = setup();
+    cfg.name = "x".repeat(MAX_INSTANCE_TOML_BYTES as usize);
+    assert_eq!(
+        store.create_instance(&cfg).await.unwrap_err().code,
+        ErrorCode::InvalidParams
+    );
+    assert_eq!(store.paths.instances_dir().read_dir().unwrap().count(), 0);
 }

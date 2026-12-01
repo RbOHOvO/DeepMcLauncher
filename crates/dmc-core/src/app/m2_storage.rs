@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::{m2_content::m2_blocking, AppCore};
-use crate::content::{Change, Mutation};
+use crate::content::Mutation;
 use crate::error::{DmcError, DmcResult};
 use crate::mc::saves::{recover_pending_save_restore, recover_save_restore_if_idle, scan_saves};
 use crate::mc::{
@@ -12,17 +12,16 @@ use crate::mc::{
     InstanceSubdirKind, LaunchCommandSpec, SaveBackupRecord, SaveRestoreOutcome, SaveSummary,
     ScriptPlatform,
 };
-use crate::security::RedactionExit;
+use crate::storage::dir_handle::BoundDir;
 use crate::storage::{
-    compute_toml_fingerprint, PendingOpRecoveryOutcome, RollbackPreflight, SnapshotManager,
-    SnapshotManifest, SnapshotSummary, TrashStore, WorkspaceEntry, WorkspaceSearchHit,
-    WorkspaceStore, WorkspaceWriteOutcome,
+    PendingOpRecoveryOutcome, RollbackPreflight, SnapshotManager, SnapshotManifest,
+    SnapshotSummary, TrashStore,
 };
 
 #[path = "m2_storage_io.rs"]
 mod io;
 
-use io::{instance_backup, legacy_pending_snapshot, workspace_replace, workspace_sha};
+use io::{instance_backup, legacy_pending_snapshot};
 
 impl AppCore {
     /// 获取与应用数据根和数据库绑定的回收区。
@@ -50,15 +49,17 @@ impl AppCore {
         snapshot_id: &str,
         rel_path: &str,
     ) -> DmcResult<Option<String>> {
-        let root = self.m2_root(instance_id)?;
-        let manager = self.snapshot_manager();
+        let (core, manager) = (self.clone(), self.snapshot_manager());
         let (instance, snapshot, rel) = (
             instance_id.to_owned(),
             snapshot_id.to_owned(),
             rel_path.to_owned(),
         );
-        m2_blocking(move || manager.snapshot_entry_fingerprint(&root, &instance, &snapshot, &rel))
-            .await
+        m2_blocking(move || {
+            let root = core.m2_root(&instance)?;
+            manager.snapshot_entry_fingerprint(&root, &instance, &snapshot, &rel)
+        })
+        .await
     }
 
     /// 将指定会话中显式引用的产物复制到分叉会话。
@@ -82,9 +83,12 @@ impl AppCore {
         &self,
         instance_id: &str,
     ) -> DmcResult<Vec<SnapshotSummary>> {
-        let root = self.m2_root(instance_id)?;
-        let manager = self.snapshot_manager();
-        m2_blocking(move || manager.list_snapshots(&root)).await
+        let (core, manager, id) = (
+            self.clone(),
+            self.snapshot_manager(),
+            instance_id.to_owned(),
+        );
+        m2_blocking(move || manager.list_snapshots(&core.m2_root(&id)?)).await
     }
 
     /// 在写锁中以当前实例修订号创建手动快照。
@@ -121,11 +125,10 @@ impl AppCore {
         instance_id: &str,
         snapshot_id: &str,
     ) -> DmcResult<RollbackPreflight> {
-        let root = self.m2_root(instance_id)?;
-        let trash = self.trash_store()?;
-        let manager = self.snapshot_manager();
-        let id = snapshot_id.to_owned();
-        m2_blocking(move || manager.preflight_rollback(&root, &id, &trash)).await
+        let (core, trash, manager) = (self.clone(), self.trash_store()?, self.snapshot_manager());
+        let (instance, id) = (instance_id.to_owned(), snapshot_id.to_owned());
+        m2_blocking(move || manager.preflight_rollback(&core.m2_root(&instance)?, &id, &trash))
+            .await
     }
 
     /// 预检并恢复中断写入，兼容 Wave 1 的实例配置日志。
@@ -133,8 +136,8 @@ impl AppCore {
         &self,
         instance_id: &str,
     ) -> DmcResult<PendingOpRecoveryOutcome> {
-        let root = self.m2_root(instance_id)?;
-        {
+        let root = self.m2_root_async(instance_id).await?;
+        let legacy = {
             let guard = self
                 .instance_locks
                 .acquire_for_write(instance_id, self.db()?)
@@ -142,11 +145,12 @@ impl AppCore {
             let root = root.clone();
             m2_blocking(move || {
                 let _guard = guard;
-                recover_pending_save_restore(&root)
+                recover_pending_save_restore(&root)?;
+                legacy_pending_snapshot(&root)
             })
-            .await?;
-        }
-        if let Some(snapshot_id) = legacy_pending_snapshot(&root)? {
+            .await?
+        };
+        if let Some(snapshot_id) = legacy {
             if self.recover_instance_config(instance_id).await? {
                 return Ok(PendingOpRecoveryOutcome::Recovered {
                     snapshot_id,
@@ -161,14 +165,37 @@ impl AppCore {
             .await
     }
 
-    /// 列出实例内的真实存档目录。
+    /// 列出实例内的真实存档目录（仅在实例锁内完成待恢复存档检查，释放锁后再执行只读目录遍历）。
     pub async fn list_instance_saves(&self, instance_id: &str) -> DmcResult<Vec<SaveSummary>> {
-        let root = self.m2_root(instance_id)?;
-        let guard = self.instance_locks.acquire(instance_id).await?;
-        let (db, instance_id) = (Arc::clone(self.db()?), instance_id.to_owned());
+        crate::storage::validate_id(instance_id)?;
+        let guard = self
+            .instance_locks
+            .acquire_scoped(instance_id, self.db()?)
+            .await?;
+        let (core, db, instance_id) =
+            (self.clone(), Arc::clone(self.db()?), instance_id.to_owned());
         m2_blocking(move || {
-            let _guard = guard;
-            recover_save_restore_if_idle(&root, &db, &instance_id)?;
+            let root = {
+                let _guard = guard;
+                let root = core.m2_root(&instance_id)?;
+                recover_save_restore_if_idle(&root, &db, &instance_id)?;
+                root
+            };
+            scan_saves(&root)
+        })
+        .await
+    }
+
+    /// 纯只读列出实例存档（不触发 `recover_save_restore_if_idle` 写盘恢复，供 AI 规划只读模式调用）。
+    pub async fn list_instance_saves_readonly(
+        &self,
+        instance_id: &str,
+    ) -> DmcResult<Vec<SaveSummary>> {
+        crate::storage::validate_id(instance_id)?;
+        let core = self.clone();
+        let instance_id = instance_id.to_owned();
+        m2_blocking(move || {
+            let root = core.m2_root(&instance_id)?;
             scan_saves(&root)
         })
         .await
@@ -229,6 +256,16 @@ impl AppCore {
         resolve_instance_subdir(&self.m2_root(instance_id)?, kind)
     }
 
+    /// 在阻塞池异步定位实例根目录或标准子目录，避免阻塞 Tokio 工作线程。
+    pub(crate) async fn resolve_instance_subdir_async(
+        &self,
+        instance_id: &str,
+        kind: InstanceSubdirKind,
+    ) -> DmcResult<PathBuf> {
+        let (core, id) = (self.clone(), instance_id.to_owned());
+        m2_blocking(move || core.resolve_instance_subdir(&id, kind)).await
+    }
+
     /// 将已组装的启动规格脱敏后导出为指定平台的脚本。
     pub fn export_instance_launch_script(
         &self,
@@ -238,150 +275,44 @@ impl AppCore {
         export_launch_script(spec, platform, &self.redactor)
     }
 
-    /// 列出沙盒内允许访问的目录项。
-    pub async fn workspace_list(&self, id: &str, rel_path: &str) -> DmcResult<Vec<WorkspaceEntry>> {
-        let store = WorkspaceStore::new(self.m2_root(id)?);
-        let rel_path = rel_path.to_owned();
-        m2_blocking(move || store.list_dir(&rel_path)).await
-    }
-
-    /// 读取并脱敏返回沙盒中指定的文本行段。
-    pub async fn workspace_read(
-        &self,
-        id: &str,
-        rel_path: &str,
-        offset_line: usize,
-        limit_lines: usize,
-        max_bytes: Option<u64>,
-    ) -> DmcResult<String> {
-        let store = WorkspaceStore::new(self.m2_root(id)?);
-        let rel_path = rel_path.to_owned();
-        let redactor = Arc::clone(&self.redactor);
-        m2_blocking(move || {
-            let text = store.read_text(&rel_path, offset_line, limit_lines, max_bytes)?;
-            Ok(redactor.redact_for_exit(RedactionExit::ToolResult, &text))
-        })
-        .await
-    }
-
-    /// 在正式实例写事务中创建或替换沙盒文本，提交后推进修订号。
-    pub async fn workspace_write(
-        &self,
-        id: &str,
-        rel_path: &str,
-        text: &str,
-    ) -> DmcResult<WorkspaceWriteOutcome> {
-        let (rel, bytes) = (rel_path.to_owned(), text.as_bytes().to_vec());
-        self.with_m2_write(id, move |ctx| {
-            let before = workspace_sha(ctx.root, &rel)?;
-            workspace_replace(ctx, "workspace_write", rel, before, bytes)
-        })
-        .await
-    }
-
-    /// 在正式实例写事务中编辑唯一字面匹配，提交后推进修订号。
-    pub async fn workspace_edit(
-        &self,
-        id: &str,
-        rel_path: &str,
-        old: &str,
-        new: &str,
-    ) -> DmcResult<WorkspaceWriteOutcome> {
-        let (rel, old, new) = (rel_path.to_owned(), old.to_owned(), new.to_owned());
-        self.with_m2_write(id, move |ctx| {
-            let before = workspace_sha(ctx.root, &rel)?;
-            let text = WorkspaceStore::new(ctx.root).read_text(&rel, 0, usize::MAX, None)?;
-            if old.is_empty() || text.match_indices(&old).take(2).count() != 1 {
-                return Err(DmcError::invalid_params(
-                    "Expected exactly one matching text fragment",
-                ));
-            }
-            if before.as_deref() != Some(&compute_toml_fingerprint(text.as_bytes())) {
-                return Err(DmcError::instance_busy(
-                    "Workspace text changed during edit preparation",
-                ));
-            }
-            workspace_replace(
-                ctx,
-                "workspace_edit",
-                rel,
-                before,
-                text.replacen(&old, &new, 1).into_bytes(),
-            )
-        })
-        .await
-    }
-
-    /// 在正式实例写事务中删除一个沙盒文件，提交后推进修订号。
-    pub async fn workspace_delete(&self, id: &str, rel_path: &str) -> DmcResult<()> {
-        let rel = rel_path.to_owned();
-        self.with_m2_write(id, move |ctx| {
-            let old = workspace_sha(ctx.root, &rel)?;
-            if old.is_none() {
-                return Err(DmcError::not_found("Workspace file does not exist"));
-            }
-            ctx.commit(
-                "workspace_delete",
-                vec![Change {
-                    rel,
-                    old,
-                    new: None,
-                    remote: None,
-                }],
-            )?;
-            Ok(())
-        })
-        .await
-    }
-
-    /// 在沙盒目录递归查找文本，并脱敏返回匹配行。
-    pub async fn workspace_search(
-        &self,
-        id: &str,
-        rel_path: &str,
-        query: &str,
-        case_insensitive: bool,
-        max_files: usize,
-        max_hits: usize,
-    ) -> DmcResult<Vec<WorkspaceSearchHit>> {
-        let store = WorkspaceStore::new(self.m2_root(id)?);
-        let (rel, query) = (rel_path.to_owned(), query.to_owned());
-        let redactor = Arc::clone(&self.redactor);
-        m2_blocking(move || {
-            let mut hits =
-                store.search_text(&rel, &query, case_insensitive, max_files, max_hits)?;
-            for hit in &mut hits {
-                hit.text = redactor.redact_for_exit(RedactionExit::ToolResult, &hit.text);
-            }
-            Ok(hits)
-        })
-        .await
-    }
-
     /// 持有正式实例写锁，在阻塞池中处理恢复并执行事务。
     pub(super) async fn with_m2_write<T: Send + 'static>(
         &self,
         id: &str,
         run: impl FnOnce(Mutation<'_>) -> DmcResult<T> + Send + 'static,
     ) -> DmcResult<T> {
-        let root = self.m2_root(id)?;
+        self.with_m2_write_bound(id, move |ctx, _| run(ctx)).await
+    }
+
+    pub(super) async fn with_m2_write_bound<T: Send + 'static>(
+        &self,
+        id: &str,
+        run: impl FnOnce(Mutation<'_>, &BoundDir) -> DmcResult<T> + Send + 'static,
+    ) -> DmcResult<T> {
+        crate::storage::validate_id(id)?;
         let guard = self
             .instance_locks
             .acquire_for_write(id, self.db()?)
             .await?;
-        let persistence = Arc::clone(self.persistent()?);
+        let core = self.clone();
         let (id, snapshots, trash) = (id.to_owned(), self.snapshot_manager(), self.trash_store()?);
         m2_blocking(move || {
             let _guard = guard;
+            let bound = core.m2_bound_root(&id)?;
+            let root = bound.path();
+            let persistence = core.persistent()?;
             persistence.instance_store.require_no_pending_op(&id)?;
-            recover_pending_save_restore(&root)?;
-            run(Mutation {
-                root: &root,
-                id: &id,
-                snapshots: &snapshots,
-                trash: &trash,
-                db: &persistence.db,
-            })
+            recover_pending_save_restore(root)?;
+            run(
+                Mutation {
+                    root,
+                    id: &id,
+                    snapshots: &snapshots,
+                    trash: &trash,
+                    db: &persistence.db,
+                },
+                &bound,
+            )
         })
         .await
     }

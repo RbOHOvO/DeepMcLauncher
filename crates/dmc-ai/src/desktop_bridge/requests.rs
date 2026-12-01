@@ -41,7 +41,11 @@ impl DesktopBridge {
         } else {
             None
         };
-        match self.invoke_desktop(req, cancel).await {
+        let call_id = _guard.as_ref().map(|g| g.id.clone());
+        match self
+            .invoke_desktop_with_call_id(req, cancel, call_id.as_deref())
+            .await
+        {
             Ok(value) => CallResponse::success(value),
             Err(error) => CallResponse::failure(error),
         }

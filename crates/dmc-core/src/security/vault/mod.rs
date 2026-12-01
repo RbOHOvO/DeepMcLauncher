@@ -109,7 +109,7 @@ impl CredentialVault {
                 entries
                     .iter()
                     .map(|(id, value)| (id.as_str(), "secret", value.0.as_str())),
-            );
+            )?;
         } else {
             vault.save(&key, &Entries::new())?;
         }
@@ -124,7 +124,7 @@ impl CredentialVault {
             .get(id)
             .map(|value| RedactedSecret::new(value.0.clone()));
         if let Some(secret) = &found {
-            self.register_values([(id, "secret", secret.expose_secret())]);
+            self.register_values([(id, "secret", secret.expose_secret())])?;
         }
         Ok(found)
     }
@@ -140,7 +140,10 @@ impl CredentialVault {
     }
 
     /// 批量登记原始值和旧版 JSON 封装中的敏感字段。
-    fn register_values<'a>(&self, values: impl IntoIterator<Item = (&'a str, &'a str, &'a str)>) {
+    fn register_values<'a>(
+        &self,
+        values: impl IntoIterator<Item = (&'a str, &'a str, &'a str)>,
+    ) -> DmcResult<()> {
         use serde_json::Value;
         let mut batch = Vec::new();
         let mut nested = Vec::new();
@@ -158,7 +161,7 @@ impl CredentialVault {
             }
         }
         batch.extend(nested.iter().map(|(kind, value)| (*kind, value.as_str())));
-        self.redactor.register_batch(&batch);
+        self.redactor.try_register_batch(&batch)
     }
 
     /// 获取保管库排他文件锁。

@@ -122,7 +122,7 @@ impl CredentialVault {
             results
                 .iter()
                 .map(|(id, secret)| (id.as_str(), "secret", secret.expose_secret())),
-        );
+        )?;
         Ok(results)
     }
 
@@ -143,7 +143,7 @@ impl CredentialVault {
                 value.expose_secret(),
             )),
             VaultOp::Remove { .. } => None,
-        }));
+        }))?;
 
         let _lock = self.lock()?;
         let key = read_key(&self.dir.join(KEY_FILE))?;

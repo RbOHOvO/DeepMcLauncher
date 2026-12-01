@@ -4,11 +4,11 @@ import { THEMES, type ThemeFamily } from "./wallpapers";
 export const themeEmblems = {
   cobalt: `
       <g style="--wp-accent:var(--sig);--wp-light:var(--em-light);--wp-dark:var(--em-dark);--wp-rim:var(--em-rim)">
-      <path d="M0 0H216L75 90H0Z M134 90 216 32V90Z" fill="var(--wp-accent)"/>
-      <path d="M0 90V66L91 0H166L43 90Z M128 90 216 18V40L156 90Z" fill="var(--wp-dark)" class="wp-rim"/>
-      <path fill="var(--paper)" d="M0 0H49L0 45Z"/>
-      <path fill="url(#print-hatch-cobalt)" d="M0 0H49L0 45Z"/>
-      <g transform="translate(-149 -21) scale(.25)">
+      <path d="M0 0H72L14 90H0Z M162 90 216 48V90Z" fill="var(--wp-accent)"/>
+      <path d="M58 0H72L14 90H0V84Z" class="em-dark"/>
+      <path fill="var(--paper)" d="M0 0H38L0 36Z"/>
+      <path fill="url(#print-hatch-cobalt)" d="M0 0H38L0 36Z"/>
+      <g transform="translate(-168 -28) scale(.272)">
       <path d="M932 287 968 297 956 369 926 411 912 454 911 470 899 483 892 442 908 419 923 395 930 363Z" fill="var(--wp-accent)"/>
       <path d="M1054 127 1123 133 1236 232 1169 200 1193 233 1241 269 1372 449 1312 428 1504 541 1673 651V785L1450 595 1526 765 1417 656 1335 539 1249 424 1217 489 1168 417 1224 397 1165 316 1141 323 1109 257 1085 260Z" fill="var(--wp-accent)"/>
       <path d="M1169 200 1236 232 1259 255 1194 235Z M1312 428 1477 485 1661 570 1504 541Z M1217 489 1249 424 1417 655 1430 714Z" fill="var(--wp-dark)" class="wp-rim"/>
@@ -38,53 +38,55 @@ export const themeEmblems = {
       <path d="M988 231 993 226.3 1003.7 220.8 1000.7 223.2 994.7 225.9Z M989.7 308.9 993.8 307 992.5 308.6Z" fill="var(--wp-accent)"/>
       <path d="M1090 178 1101 176 1099 180 1168 243 1204 313 1164 264 1116 221 1106 193 1103 194 1090 203Z" fill="var(--wp-dark)"/>
       </g>
-      <g transform="translate(25 29) scale(.47)">
+      <g transform="translate(24 38) scale(.42)">
       <g data-form="isometric-cube" stroke="var(--wp-dark)" stroke-width="1.25" stroke-linejoin="round">
 <path d="M0 0 36 20.785 0 41.569 -36 20.785Z" fill="var(--wp-light)"/>
 <path d="M-36 20.785 0 41.569 0 83.138 -36 62.354Z" fill="var(--wp-dark)"/>
 <path d="M0 41.569 36 20.785 36 62.354 0 83.138Z" fill="var(--wp-accent)"/>
 <path d="M0 0 36 20.785 36 62.354 0 83.138 -36 62.354 -36 20.785Z" fill="none" stroke="var(--wp-rim)" stroke-width="1.1"/></g>
-      <path d="M-36 20.785V62.354L0 83.138" stroke="var(--wp-light)" stroke-width="1.35" fill="none"/>
+      <path d="M-36 20.785V62.354L0 83.138" stroke="var(--em-cut)" stroke-width="1.35" stroke-linejoin="round" fill="none"/>
       </g>
-      <path d="M183 33h6v6h-6Z M192 24h6v6h-6Z M201 15h6v6h-6Z" fill="var(--wp-accent)"/>
+      <path d="M178 30h6v6h-6Z M187 21h6v6h-6Z M196 12h6v6h-6Z" fill="var(--wp-accent)"/>
       </g>`,
   emerald: `
-      <g style="--wp-accent:var(--sig);--wp-light:var(--em-light);--wp-dark:var(--em-dark);--wp-rim:var(--em-rim);--wp-rule:var(--em-dark);--wp-facet:var(--em-facet);--wp-lid:color-mix(in srgb,var(--em-light),var(--sig) 8%);--wp-redshade:color-mix(in srgb,var(--sig),var(--em-dark) 16%);--sculpt-lit:var(--em-light);--sculpt-front:var(--em-light);--sculpt-slab:var(--paper);--sculpt-shadow:var(--em-dark);--sculpt-face:var(--em-dark);--sculpt-wedge:var(--em-dark);--sculpt-edge:var(--em-dark);--sculpt-face-outline:var(--em-rim);--sculpt-wedge-outline:var(--em-rim);--sculpt-cube-stroke:3.2;">
-      <path d="M0 0H216L76 90H0Z M142 90 216 34V90Z" fill="var(--sig)"/>
-      <path d="M0 90V64L88 0H156L38 90Z M136 90 216 24V46L164 90Z" class="em-dark"/>
-      <path d="M40 90 194 0H202L48 90Z" fill="var(--paper)"/>
-      <path fill="var(--paper)" d="M0 0H48L0 44Z"/>
-      <path fill="url(#print-hatch-emerald)" d="M0 0H48L0 44Z"/>
-      <g transform="translate(154 20) scale(0.21)">
+      <g style="--wp-accent:var(--sig);--wp-light:var(--em-light);--wp-dark:var(--em-dark);--wp-rim:var(--em-rim);--wp-rule:var(--em-dark);--wp-facet:var(--em-facet);--wp-lid:color-mix(in srgb,var(--em-light),var(--sig) 8%);--wp-redshade:color-mix(in srgb,var(--sig),var(--em-dark) 16%);--sculpt-lit:var(--em-lit);--sculpt-front:var(--em-front);--sculpt-slab:var(--paper);--sculpt-shadow:var(--em-shadow);--sculpt-face:var(--em-face);--sculpt-wedge:var(--em-dark);--sculpt-edge:var(--em-edge);--sculpt-face-outline:none;--sculpt-wedge-outline:none;--sculpt-cube-stroke:4.2;">
+      <path d="M0 0H70L12 90H0Z M162 90 216 48V90Z" fill="var(--sig)"/>
+      <path d="M56 0H70L12 90H0V84Z" class="em-dark"/>
+      <path fill="var(--paper)" d="M0 0H38L0 36Z"/>
+      <path fill="url(#print-hatch-emerald)" d="M0 0H38L0 36Z"/>
+      <g transform="translate(168 25) scale(0.205)">
         <line x1="67" y1="-67" x2="110" y2="-110" stroke="var(--sig)" stroke-width="10"/>
-        <circle cx="0" cy="0" r="94" fill="var(--sig)" stroke="var(--em-light)" stroke-width="5"/>
+        <circle cx="0" cy="0" r="94" fill="var(--sig)" stroke="var(--em-cut)" stroke-width="5"/>
         <line x1="-67" y1="67" x2="67" y2="-67" stroke="var(--paper)" stroke-width="14"/>
-        <line x1="-67" y1="67" x2="-155" y2="155" stroke="var(--em-light)" stroke-width="7"/>
+        <line x1="-67" y1="67" x2="-155" y2="155" stroke="var(--em-edge)" stroke-width="7"/>
       </g>
-      <g transform="translate(15 -22) scale(0.188)">
-        <g stroke-linejoin="miter"><g><polygon points="460.5,161.5 664,253.5 460.5,365.5 266.5,253.5" fill="var(--sculpt-lit)" stroke="var(--sculpt-edge)" stroke-width="var(--sculpt-cube-stroke)" /><polygon points="460.5,161.5 367.86,205.43 439.93,242.04 534.25,194.84" fill="var(--sig)" /><polygon points="460.5,365.5 664,253.5 664,452.5 460.5,571" fill="var(--sculpt-shadow)" stroke="var(--sculpt-edge)" stroke-width="var(--sculpt-cube-stroke)" /><polygon points="266.5,253.5 460.5,365.5 460.5,571 266.5,467.5" fill="var(--sculpt-front)" stroke="var(--sculpt-edge)" stroke-width="var(--sculpt-cube-stroke)" /><g fill="var(--sculpt-face)" stroke="var(--sculpt-face-outline)" stroke-width="1.1"><polygon points="298.36,323.19 343.3,348.66 343.3,391.31 298.36,366.24" /><polygon points="387.42,373.66 430.74,398.21 430.74,440.09 387.42,415.92" /><polygon points="343.3,391.31 387.42,415.92 387.42,440.22 407.01,451.05 407.01,514.18 387.42,503.62 387.42,478.26 343.3,454.22 343.3,479.82 323.18,468.96 323.18,404.71 343.3,415.84" /></g></g></g>
+      <g transform="translate(15 -25) scale(0.192)">
+        <g stroke-linejoin="round"><g><polygon points="465,148 654,257 465,366 276,257" fill="var(--sculpt-lit)" stroke="var(--sculpt-edge)" stroke-width="var(--sculpt-cube-stroke)" /><polygon points="465,148 379.95,197.05 447.99,236.29 533.04,187.24" fill="var(--sig)" /><polygon points="465,366 654,257 654,475 465,584" fill="var(--sculpt-shadow)" stroke="var(--sculpt-edge)" stroke-width="var(--sculpt-cube-stroke)" /><polygon points="276,257 465,366 465,584 276,475" fill="var(--sculpt-front)" stroke="var(--sculpt-edge)" stroke-width="var(--sculpt-cube-stroke)" /><g fill="var(--sculpt-face)" stroke="var(--sculpt-face-outline)" stroke-width="1.1"><polygon points="303.17,323.08 348.06,348.97 348.06,400.74 303.17,374.86" /><polygon points="392.94,374.86 437.83,400.74 437.83,452.52 392.94,426.63" /><polygon points="348.06,400.74 392.94,426.63 392.94,452.52 415.39,465.46 415.39,534.95 392.94,522.01 392.94,496.12 348.06,470.23 348.06,496.12 325.61,483.18 325.61,413.69 348.06,426.63" /></g></g></g>
       </g>
       </g>`,
   purple: `
-      <g style="--wp-accent:var(--sig);--wp-light:var(--em-light);--wp-dark:var(--em-dark);--wp-rim:var(--em-rim);--wp-rule:var(--em-dark);--wp-facet:var(--em-facet);--wp-lid:color-mix(in srgb,var(--em-light),var(--sig) 8%);--wp-redshade:color-mix(in srgb,var(--sig),var(--em-dark) 16%);--sculpt-lit:var(--em-light);--sculpt-front:var(--em-light);--sculpt-slab:var(--paper);--sculpt-shadow:var(--em-dark);--sculpt-face:var(--em-dark);--sculpt-wedge:var(--em-dark);--sculpt-edge:var(--em-dark);--sculpt-face-outline:var(--em-rim);--sculpt-wedge-outline:var(--em-rim);--sculpt-cube-stroke:3.2;">
-      <path d="M0 0H216L84 90H0Z M148 90 216 40V90Z" fill="var(--sig)"/>
-      <path d="M0 90V60L98 0H168L40 90Z M138 90 216 32V56L170 90Z" class="em-dark"/>
-      <path d="M42 90 190 0H216V18L94 90Z" fill="var(--paper)"/>
-      <path d="M138 90 216 44V62L168 90Z" class="em-dark"/>
-      <path fill="var(--paper)" d="M0 0H48L0 44Z"/>
-      <path fill="url(#print-hatch-purple)" d="M0 0H48L0 44Z"/>
-      <g transform="translate(24 14) scale(0.194)">
+      <g style="--wp-accent:var(--sig);--wp-light:var(--em-light);--wp-dark:var(--em-dark);--wp-rim:var(--em-rim);--wp-rule:var(--em-dark);--wp-facet:var(--em-facet);--wp-lid:color-mix(in srgb,var(--em-light),var(--sig) 8%);--wp-redshade:color-mix(in srgb,var(--sig),var(--em-dark) 16%);--sculpt-lit:var(--em-light);--sculpt-front:var(--em-light);--sculpt-slab:var(--paper);--sculpt-shadow:var(--em-dark);--sculpt-face:var(--em-dark);--sculpt-wedge:var(--em-dark);--sculpt-edge:var(--em-edge);--sculpt-face-outline:none;--sculpt-wedge-outline:none;--sculpt-cube-stroke:3.2;">
+      <path d="M0 0H68L10 90H0Z M168 90 216 54V90Z" fill="var(--sig)"/>
+      <path d="M54 0H68L10 90H0V84Z" class="em-dark"/>
+      <path fill="var(--paper)" d="M0 0H38L0 36Z"/>
+      <path fill="url(#print-hatch-purple)" d="M0 0H38L0 36Z"/>
+      <g transform="translate(18 6) scale(0.205)">
         <g>
-      <g><line x1="663.9" y1="200.5" x2="818.4" y2="45.9" stroke="var(--sig)" stroke-width="4.24" stroke-linecap="butt" />
-      <circle cx="734.4" cy="129.4" r="78.0" fill="var(--sig)" />
-      <line x1="679.0" y1="184.9" x2="789.9" y2="74.0" stroke="var(--paper)" stroke-width="8.13" stroke-linecap="butt" /></g>
-      <g><path d="M792.5 162.1 L822.3 178.4 L792.5 194.7 L761.8 178.4 Z" fill="var(--wp-light)" stroke="var(--sculpt-edge)" stroke-width="1.94" stroke-linejoin="round" />
-      <path d="M761.8 178.4 L792.5 194.7 L792.5 230.2 L761.8 213.9 Z" fill="var(--wp-light)" stroke="var(--sculpt-edge)" stroke-width="1.94" stroke-linejoin="round" />
-      <path d="M792.5 194.7 L822.3 178.4 L822.3 213.9 L792.5 230.2 Z" fill="var(--sig)" stroke="var(--sculpt-edge)" stroke-width="1.94" stroke-linejoin="round" /></g>
+      <g>
+        <path d="M672 124 L736 60 L800 124 M672 164 L736 228 L800 164" fill="none" stroke="var(--sig)" stroke-width="8" stroke-linecap="square" stroke-linejoin="miter" />
+        <polygon points="736,92 788,144 736,196 684,144" fill="var(--sig)" />
+        <polygon points="736,119 761,144 736,169 711,144" fill="var(--paper)" />
+        <polygon points="736,132 748,144 736,156 724,144" fill="var(--ink)" />
+      </g>
+      <g transform="translate(816 218) scale(1.18)">
+        <path d="M0 0 L30 16.3 L0 32.6 L-30 16.3 Z" fill="var(--wp-light)" stroke="var(--sculpt-edge)" stroke-width="1.94" stroke-linejoin="round" />
+        <path d="M-30 16.3 L0 32.6 L0 68.1 L-30 51.8 Z" fill="var(--wp-light)" stroke="var(--sculpt-edge)" stroke-width="1.94" stroke-linejoin="round" />
+        <path d="M0 32.6 L30 16.3 L30 51.8 L0 68.1 Z" fill="var(--sig)" stroke="var(--sculpt-edge)" stroke-width="1.94" stroke-linejoin="round" />
+      </g>
     </g>
 
       </g>
-      <g transform="translate(-4 -23) scale(0.194)">
+      <g transform="translate(-12 -26.5) scale(0.206)">
         <g>
       <path d="M401.8 316.6 L707.1 316.6 L707.1 463.5 L553.5 549.9 L401.8 463.5 Z" fill="var(--sculpt-wedge)" />
       <path d="M444.0 353.1 L464.2 342.6 L470.0 346.4 L449.8 357.0 Z" fill="var(--sig)" />
@@ -119,12 +121,11 @@ export const themeEmblems = {
       </g>`,
   vermilion: `
       <g style="--wp-accent:var(--sig);--wp-light:var(--em-light);--wp-dark:var(--em-dark);--wp-rim:var(--em-rim);--wp-rule:var(--em-dark);--wp-facet:var(--em-facet);--wp-lid:color-mix(in srgb,var(--em-light),var(--sig) 8%);--wp-redshade:color-mix(in srgb,var(--sig),var(--em-dark) 16%);--sculpt-lit:var(--em-light);--sculpt-front:var(--em-light);--sculpt-slab:var(--paper);--sculpt-shadow:var(--em-dark);--sculpt-face:var(--em-dark);--sculpt-wedge:var(--em-dark);--sculpt-edge:var(--em-dark);--sculpt-face-outline:var(--em-rim);--sculpt-wedge-outline:var(--em-rim);--sculpt-cube-stroke:3.2;">
-      <path d="M0 0H216L80 90H0Z M148 90 216 40V90Z" fill="var(--sig)"/>
-      <path d="M0 90V66L86 0H140L24 90Z M148 90 216 34V90Z" class="em-dark"/>
-      <path d="M138 90 216 26V42L158 90Z" fill="var(--paper)" opacity=".88"/>
-      <path fill="var(--paper)" d="M0 0H48L0 44Z"/>
-      <path fill="url(#print-hatch-vermilion)" d="M0 0H48L0 44Z"/>
-      <g transform="translate(32 -14) scale(0.172)">
+      <path d="M0 0H66L10 90H0Z M172 90 216 54V90Z" fill="var(--sig)"/>
+      <path d="M54 0H66L10 90H0V84Z" class="em-dark"/>
+      <path fill="var(--paper)" d="M0 0H38L0 36Z"/>
+      <path fill="url(#print-hatch-vermilion)" d="M0 0H38L0 36Z"/>
+      <g transform="translate(46 0.5) scale(0.14)">
         <g>
     <polygon points="704.996,566.719 426.423,594.120 426.423,229.767 704.996,155.687" fill="var(--wp-accent)" />
     <g>
@@ -136,90 +137,80 @@ export const themeEmblems = {
   </g>
 
         <g>
-    <polygon points="362.170,354.441 426.423,385.918 426.423,333.868 362.170,298.508" fill="var(--wp-dark)" stroke="var(--em-light)" stroke-width="4.2" stroke-linejoin="bevel" />
-    <polygon points="362.170,354.441 299.697,367.868 299.697,313.592 362.170,298.508" fill="var(--wp-dark)" stroke="var(--em-light)" stroke-width="4.2" stroke-linejoin="bevel" />
-    <polygon points="362.170,410.373 426.423,437.968 426.423,385.918 362.170,354.441" fill="var(--wp-dark)" stroke="var(--em-light)" stroke-width="4.2" stroke-linejoin="bevel" />
-    <polygon points="362.170,410.373 299.697,422.145 299.697,367.868 362.170,354.441" fill="var(--wp-dark)" stroke="var(--em-light)" stroke-width="4.2" stroke-linejoin="bevel" />
-    <polygon points="362.170,466.305 426.423,490.019 426.423,437.968 362.170,410.373" fill="var(--wp-dark)" stroke="var(--em-light)" stroke-width="4.2" stroke-linejoin="bevel" />
-    <polygon points="362.170,466.305 299.697,476.421 299.697,422.145 362.170,410.373" fill="var(--wp-dark)" stroke="var(--em-light)" stroke-width="4.2" stroke-linejoin="bevel" />
-    <polygon points="362.170,522.237 426.423,542.069 426.423,490.019 362.170,466.305" fill="var(--wp-dark)" stroke="var(--em-light)" stroke-width="4.2" stroke-linejoin="bevel" />
-    <polygon points="362.170,522.237 299.697,530.697 299.697,476.421 362.170,466.305" fill="var(--wp-dark)" stroke="var(--em-light)" stroke-width="4.2" stroke-linejoin="bevel" />
-    <polygon points="362.170,607.814 426.423,621.707 426.423,542.069 362.170,522.237" fill="var(--wp-dark)" stroke="var(--em-light)" stroke-width="4.2" stroke-linejoin="bevel" />
-    <polygon points="362.170,607.814 299.697,613.740 299.697,530.697 362.170,522.237" fill="var(--wp-dark)" stroke="var(--em-light)" stroke-width="4.2" stroke-linejoin="bevel" />
-    <polygon points="428.573,167.091 362.170,186.644 426.423,229.767 489.961,212.870" fill="var(--wp-dark)" stroke="var(--em-light)" stroke-width="4.2" stroke-linejoin="bevel" />
-    <polygon points="428.573,167.091 362.170,186.644 362.170,130.712 428.573,109.399" fill="var(--wp-dark)" stroke="var(--em-light)" stroke-width="4.2" stroke-linejoin="bevel" />
-    <polygon points="499.292,146.267 428.573,167.091 489.961,212.870 557.324,194.956" fill="var(--wp-dark)" stroke="var(--em-light)" stroke-width="4.2" stroke-linejoin="bevel" />
-    <polygon points="499.292,146.267 428.573,167.091 428.573,109.399 499.292,86.700" fill="var(--wp-dark)" stroke="var(--em-light)" stroke-width="4.2" stroke-linejoin="bevel" />
-    <polygon points="574.761,124.045 499.292,146.267 557.324,194.956 628.869,175.931" fill="var(--wp-dark)" stroke="var(--em-light)" stroke-width="4.2" stroke-linejoin="bevel" />
-    <polygon points="574.761,124.045 499.292,146.267 499.292,86.700 574.761,62.478" fill="var(--wp-dark)" stroke="var(--em-light)" stroke-width="4.2" stroke-linejoin="bevel" />
-    <polygon points="655.475,100.278 574.761,124.045 628.869,175.931 704.996,155.687" fill="var(--wp-dark)" stroke="var(--em-light)" stroke-width="4.2" stroke-linejoin="bevel" />
-    <polygon points="655.475,100.278 574.761,124.045 574.761,62.478 655.475,36.571" fill="var(--wp-dark)" stroke="var(--em-light)" stroke-width="4.2" stroke-linejoin="bevel" />
-    <polygon points="742.000,74.800 786.162,134.103 786.162,73.441 742.000,8.800" fill="var(--wp-dark)" stroke="var(--em-light)" stroke-width="4.2" stroke-linejoin="bevel" />
-    <polygon points="742.000,74.800 655.475,100.278 655.475,36.571 742.000,8.800" fill="var(--wp-dark)" stroke="var(--em-light)" stroke-width="4.2" stroke-linejoin="bevel" />
-    <polygon points="742.000,140.800 786.162,194.765 786.162,134.103 742.000,74.800" fill="var(--wp-dark)" stroke="var(--em-light)" stroke-width="4.2" stroke-linejoin="bevel" />
-    <polygon points="742.000,140.800 655.475,163.985 655.475,100.278 742.000,74.800" fill="var(--wp-dark)" stroke="var(--em-light)" stroke-width="4.2" stroke-linejoin="bevel" />
-    <polygon points="742.000,206.800 786.162,255.427 786.162,194.765 742.000,140.800" fill="var(--wp-dark)" stroke="var(--em-light)" stroke-width="4.2" stroke-linejoin="bevel" />
-    <polygon points="742.000,206.800 655.475,227.691 655.475,163.985 742.000,140.800" fill="var(--wp-dark)" stroke="var(--em-light)" stroke-width="4.2" stroke-linejoin="bevel" />
-    <polygon points="742.000,272.800 786.162,316.088 786.162,255.427 742.000,206.800" fill="var(--wp-dark)" stroke="var(--em-light)" stroke-width="4.2" stroke-linejoin="bevel" />
-    <polygon points="742.000,272.800 655.475,291.398 655.475,227.691 742.000,206.800" fill="var(--wp-dark)" stroke="var(--em-light)" stroke-width="4.2" stroke-linejoin="bevel" />
-    <polygon points="742.000,338.800 786.162,376.750 786.162,316.088 742.000,272.800" fill="var(--wp-dark)" stroke="var(--em-light)" stroke-width="4.2" stroke-linejoin="bevel" />
-    <polygon points="742.000,338.800 655.475,355.104 655.475,291.398 742.000,272.800" fill="var(--wp-dark)" stroke="var(--em-light)" stroke-width="4.2" stroke-linejoin="bevel" />
-    <polygon points="742.000,404.800 786.162,437.412 786.162,376.750 742.000,338.800" fill="var(--wp-dark)" stroke="var(--em-light)" stroke-width="4.2" stroke-linejoin="bevel" />
-    <polygon points="742.000,404.800 655.475,418.811 655.475,355.104 742.000,338.800" fill="var(--wp-dark)" stroke="var(--em-light)" stroke-width="4.2" stroke-linejoin="bevel" />
-    <polygon points="742.000,470.800 786.162,498.073 786.162,437.412 742.000,404.800" fill="var(--wp-dark)" stroke="var(--em-light)" stroke-width="4.2" stroke-linejoin="bevel" />
-    <polygon points="742.000,470.800 655.475,482.517 655.475,418.811 742.000,404.800" fill="var(--wp-dark)" stroke="var(--em-light)" stroke-width="4.2" stroke-linejoin="bevel" />
-    <polygon points="742.000,536.800 786.162,558.735 786.162,498.073 742.000,470.800" fill="var(--wp-dark)" stroke="var(--em-light)" stroke-width="4.2" stroke-linejoin="bevel" />
-    <polygon points="742.000,536.800 655.475,546.224 655.475,482.517 742.000,470.800" fill="var(--wp-dark)" stroke="var(--em-light)" stroke-width="4.2" stroke-linejoin="bevel" />
+    <polygon points="362.170,354.441 426.423,385.918 426.423,333.868 362.170,298.508" fill="var(--wp-dark)" stroke="var(--em-cut)" stroke-width="4.2" stroke-linejoin="round" />
+    <polygon points="362.170,354.441 299.697,367.868 299.697,313.592 362.170,298.508" fill="var(--wp-dark)" stroke="var(--em-cut)" stroke-width="4.2" stroke-linejoin="round" />
+    <polygon points="362.170,410.373 426.423,437.968 426.423,385.918 362.170,354.441" fill="var(--wp-dark)" stroke="var(--em-cut)" stroke-width="4.2" stroke-linejoin="round" />
+    <polygon points="362.170,410.373 299.697,422.145 299.697,367.868 362.170,354.441" fill="var(--wp-dark)" stroke="var(--em-cut)" stroke-width="4.2" stroke-linejoin="round" />
+    <polygon points="362.170,466.305 426.423,490.019 426.423,437.968 362.170,410.373" fill="var(--wp-dark)" stroke="var(--em-cut)" stroke-width="4.2" stroke-linejoin="round" />
+    <polygon points="362.170,466.305 299.697,476.421 299.697,422.145 362.170,410.373" fill="var(--wp-dark)" stroke="var(--em-cut)" stroke-width="4.2" stroke-linejoin="round" />
+    <polygon points="362.170,522.237 426.423,542.069 426.423,490.019 362.170,466.305" fill="var(--wp-dark)" stroke="var(--em-cut)" stroke-width="4.2" stroke-linejoin="round" />
+    <polygon points="362.170,522.237 299.697,530.697 299.697,476.421 362.170,466.305" fill="var(--wp-dark)" stroke="var(--em-cut)" stroke-width="4.2" stroke-linejoin="round" />
+    <polygon points="362.170,607.814 426.423,621.707 426.423,542.069 362.170,522.237" fill="var(--wp-dark)" stroke="var(--em-cut)" stroke-width="4.2" stroke-linejoin="round" />
+    <polygon points="362.170,607.814 299.697,613.740 299.697,530.697 362.170,522.237" fill="var(--wp-dark)" stroke="var(--em-cut)" stroke-width="4.2" stroke-linejoin="round" />
+    <polygon points="428.573,167.091 362.170,186.644 426.423,229.767 489.961,212.870" fill="var(--wp-dark)" stroke="var(--em-cut)" stroke-width="4.2" stroke-linejoin="round" />
+    <polygon points="428.573,167.091 362.170,186.644 362.170,130.712 428.573,109.399" fill="var(--wp-dark)" stroke="var(--em-cut)" stroke-width="4.2" stroke-linejoin="round" />
+    <polygon points="499.292,146.267 428.573,167.091 489.961,212.870 557.324,194.956" fill="var(--wp-dark)" stroke="var(--em-cut)" stroke-width="4.2" stroke-linejoin="round" />
+    <polygon points="499.292,146.267 428.573,167.091 428.573,109.399 499.292,86.700" fill="var(--wp-dark)" stroke="var(--em-cut)" stroke-width="4.2" stroke-linejoin="round" />
+    <polygon points="574.761,124.045 499.292,146.267 557.324,194.956 628.869,175.931" fill="var(--wp-dark)" stroke="var(--em-cut)" stroke-width="4.2" stroke-linejoin="round" />
+    <polygon points="574.761,124.045 499.292,146.267 499.292,86.700 574.761,62.478" fill="var(--wp-dark)" stroke="var(--em-cut)" stroke-width="4.2" stroke-linejoin="round" />
+    <polygon points="655.475,100.278 574.761,124.045 628.869,175.931 704.996,155.687" fill="var(--wp-dark)" stroke="var(--em-cut)" stroke-width="4.2" stroke-linejoin="round" />
+    <polygon points="655.475,100.278 574.761,124.045 574.761,62.478 655.475,36.571" fill="var(--wp-dark)" stroke="var(--em-cut)" stroke-width="4.2" stroke-linejoin="round" />
+    <polygon points="742.000,74.800 786.162,134.103 786.162,73.441 742.000,8.800" fill="var(--wp-dark)" stroke="var(--em-cut)" stroke-width="4.2" stroke-linejoin="round" />
+    <polygon points="742.000,74.800 655.475,100.278 655.475,36.571 742.000,8.800" fill="var(--wp-dark)" stroke="var(--em-cut)" stroke-width="4.2" stroke-linejoin="round" />
+    <polygon points="742.000,140.800 786.162,194.765 786.162,134.103 742.000,74.800" fill="var(--wp-dark)" stroke="var(--em-cut)" stroke-width="4.2" stroke-linejoin="round" />
+    <polygon points="742.000,140.800 655.475,163.985 655.475,100.278 742.000,74.800" fill="var(--wp-dark)" stroke="var(--em-cut)" stroke-width="4.2" stroke-linejoin="round" />
+    <polygon points="742.000,206.800 786.162,255.427 786.162,194.765 742.000,140.800" fill="var(--wp-dark)" stroke="var(--em-cut)" stroke-width="4.2" stroke-linejoin="round" />
+    <polygon points="742.000,206.800 655.475,227.691 655.475,163.985 742.000,140.800" fill="var(--wp-dark)" stroke="var(--em-cut)" stroke-width="4.2" stroke-linejoin="round" />
+    <polygon points="742.000,272.800 786.162,316.088 786.162,255.427 742.000,206.800" fill="var(--wp-dark)" stroke="var(--em-cut)" stroke-width="4.2" stroke-linejoin="round" />
+    <polygon points="742.000,272.800 655.475,291.398 655.475,227.691 742.000,206.800" fill="var(--wp-dark)" stroke="var(--em-cut)" stroke-width="4.2" stroke-linejoin="round" />
+    <polygon points="742.000,338.800 786.162,376.750 786.162,316.088 742.000,272.800" fill="var(--wp-dark)" stroke="var(--em-cut)" stroke-width="4.2" stroke-linejoin="round" />
+    <polygon points="742.000,338.800 655.475,355.104 655.475,291.398 742.000,272.800" fill="var(--wp-dark)" stroke="var(--em-cut)" stroke-width="4.2" stroke-linejoin="round" />
+    <polygon points="742.000,404.800 786.162,437.412 786.162,376.750 742.000,338.800" fill="var(--wp-dark)" stroke="var(--em-cut)" stroke-width="4.2" stroke-linejoin="round" />
+    <polygon points="742.000,404.800 655.475,418.811 655.475,355.104 742.000,338.800" fill="var(--wp-dark)" stroke="var(--em-cut)" stroke-width="4.2" stroke-linejoin="round" />
+    <polygon points="742.000,470.800 786.162,498.073 786.162,437.412 742.000,404.800" fill="var(--wp-dark)" stroke="var(--em-cut)" stroke-width="4.2" stroke-linejoin="round" />
+    <polygon points="742.000,470.800 655.475,482.517 655.475,418.811 742.000,404.800" fill="var(--wp-dark)" stroke="var(--em-cut)" stroke-width="4.2" stroke-linejoin="round" />
+    <polygon points="742.000,536.800 786.162,558.735 786.162,498.073 742.000,470.800" fill="var(--wp-dark)" stroke="var(--em-cut)" stroke-width="4.2" stroke-linejoin="round" />
+    <polygon points="742.000,536.800 655.475,546.224 655.475,482.517 742.000,470.800" fill="var(--wp-dark)" stroke="var(--em-cut)" stroke-width="4.2" stroke-linejoin="round" />
   </g>
 
         <g>
-    <polygon points="248.800,635.027 487.446,628.039 487.446,668.300 248.800,668.300" fill="var(--wp-accent)" stroke="var(--em-light)" stroke-width="3.6" stroke-linejoin="bevel" />
-    <polygon points="767.200,619.847 767.200,668.300 487.446,668.300 487.446,628.039" fill="var(--wp-dark)" stroke="var(--em-light)" stroke-width="3.6" stroke-linejoin="bevel" />
-    <polygon points="767.200,619.847 767.200,668.300 868.000,668.300 868.000,634.102" fill="var(--wp-dark)" stroke="var(--em-light)" stroke-width="3.6" stroke-linejoin="bevel" />
-    <polygon points="374.088,606.532 374.088,634.669 256.000,637.942 256.000,611.371" fill="var(--wp-accent)" stroke="var(--em-light)" stroke-width="3.6" stroke-linejoin="bevel" />
-    <polygon points="624.599,596.265 624.599,627.724 374.088,634.669 374.088,606.532" fill="var(--wp-dark)" stroke="var(--em-light)" stroke-width="3.6" stroke-linejoin="bevel" />
-    <polygon points="744.400,591.356 744.400,624.402 624.599,627.724 624.599,596.265" fill="var(--wp-accent)" stroke="var(--em-light)" stroke-width="3.6" stroke-linejoin="bevel" />
-    <polygon points="744.400,591.356 744.400,624.402 844.107,637.076 844.107,610.091" fill="var(--wp-dark)" stroke="var(--em-light)" stroke-width="3.6" stroke-linejoin="bevel" />
-    <polygon points="324.518,589.243 324.518,612.111 264.400,614.471 264.400,592.268" fill="var(--wp-dark)" stroke="var(--em-light)" stroke-width="3.6" stroke-linejoin="bevel" />
-    <polygon points="515.151,579.654 515.151,604.624 324.518,612.111 324.518,589.243" fill="var(--wp-accent)" stroke="var(--em-light)" stroke-width="3.6" stroke-linejoin="bevel" />
-    <polygon points="733.600,568.665 733.600,596.046 515.151,604.624 515.151,579.654" fill="var(--wp-dark)" stroke="var(--em-light)" stroke-width="3.6" stroke-linejoin="bevel" />
-    <polygon points="733.600,568.665 733.600,596.046 818.236,610.923 818.236,587.723" fill="var(--wp-dark)" stroke="var(--em-light)" stroke-width="3.6" stroke-linejoin="bevel" />
-    <polygon points="401.290,569.226 401.290,589.018 271.600,595.322 271.600,576.725" fill="var(--wp-accent)" stroke="var(--em-light)" stroke-width="3.6" stroke-linejoin="bevel" />
-    <polygon points="616.219,556.799 616.219,578.569 401.290,589.018 401.290,569.226" fill="var(--wp-dark)" stroke="var(--em-light)" stroke-width="3.6" stroke-linejoin="bevel" />
-    <polygon points="721.600,550.705 721.600,573.447 616.219,578.569 616.219,556.799" fill="var(--wp-accent)" stroke="var(--em-light)" stroke-width="3.6" stroke-linejoin="bevel" />
-    <polygon points="721.600,550.705 721.600,573.447 793.720,588.733 793.720,568.887" fill="var(--wp-dark)" stroke="var(--em-light)" stroke-width="3.6" stroke-linejoin="bevel" />
-    <polygon points="501.511,548.400 501.511,567.115 406.000,572.481 406.000,554.560" fill="var(--wp-accent)" stroke="var(--em-light)" stroke-width="3.6" stroke-linejoin="bevel" />
-    <polygon points="736.000,533.274 736.000,553.941 501.511,567.115 501.511,548.400" fill="var(--wp-dark)" stroke="var(--em-light)" stroke-width="3.6" stroke-linejoin="bevel" />
-    <polygon points="736.000,533.274 736.000,553.941 794.892,568.830 794.892,550.369" fill="var(--wp-dark)" stroke="var(--em-light)" stroke-width="3.6" stroke-linejoin="bevel" />
+    <polygon points="248.800,635.027 487.446,628.039 487.446,668.300 248.800,668.300" fill="var(--wp-accent)" stroke="var(--em-cut)" stroke-width="3.6" stroke-linejoin="round" />
+    <polygon points="767.200,619.847 767.200,668.300 487.446,668.300 487.446,628.039" fill="var(--wp-dark)" stroke="var(--em-cut)" stroke-width="3.6" stroke-linejoin="round" />
+    <polygon points="767.200,619.847 767.200,668.300 868.000,668.300 868.000,634.102" fill="var(--wp-dark)" stroke="var(--em-cut)" stroke-width="3.6" stroke-linejoin="round" />
+    <polygon points="374.088,606.532 374.088,634.669 256.000,637.942 256.000,611.371" fill="var(--wp-accent)" stroke="var(--em-cut)" stroke-width="3.6" stroke-linejoin="round" />
+    <polygon points="624.599,596.265 624.599,627.724 374.088,634.669 374.088,606.532" fill="var(--wp-dark)" stroke="var(--em-cut)" stroke-width="3.6" stroke-linejoin="round" />
+    <polygon points="744.400,591.356 744.400,624.402 624.599,627.724 624.599,596.265" fill="var(--wp-accent)" stroke="var(--em-cut)" stroke-width="3.6" stroke-linejoin="round" />
+    <polygon points="744.400,591.356 744.400,624.402 844.107,637.076 844.107,610.091" fill="var(--wp-dark)" stroke="var(--em-cut)" stroke-width="3.6" stroke-linejoin="round" />
+    <polygon points="324.518,589.243 324.518,612.111 264.400,614.471 264.400,592.268" fill="var(--wp-dark)" stroke="var(--em-cut)" stroke-width="3.6" stroke-linejoin="round" />
+    <polygon points="515.151,579.654 515.151,604.624 324.518,612.111 324.518,589.243" fill="var(--wp-accent)" stroke="var(--em-cut)" stroke-width="3.6" stroke-linejoin="round" />
+    <polygon points="733.600,568.665 733.600,596.046 515.151,604.624 515.151,579.654" fill="var(--wp-dark)" stroke="var(--em-cut)" stroke-width="3.6" stroke-linejoin="round" />
+    <polygon points="733.600,568.665 733.600,596.046 818.236,610.923 818.236,587.723" fill="var(--wp-dark)" stroke="var(--em-cut)" stroke-width="3.6" stroke-linejoin="round" />
+    <polygon points="401.290,569.226 401.290,589.018 271.600,595.322 271.600,576.725" fill="var(--wp-accent)" stroke="var(--em-cut)" stroke-width="3.6" stroke-linejoin="round" />
+    <polygon points="616.219,556.799 616.219,578.569 401.290,589.018 401.290,569.226" fill="var(--wp-dark)" stroke="var(--em-cut)" stroke-width="3.6" stroke-linejoin="round" />
+    <polygon points="721.600,550.705 721.600,573.447 616.219,578.569 616.219,556.799" fill="var(--wp-accent)" stroke="var(--em-cut)" stroke-width="3.6" stroke-linejoin="round" />
+    <polygon points="721.600,550.705 721.600,573.447 793.720,588.733 793.720,568.887" fill="var(--wp-dark)" stroke="var(--em-cut)" stroke-width="3.6" stroke-linejoin="round" />
+    <polygon points="501.511,548.400 501.511,567.115 406.000,572.481 406.000,554.560" fill="var(--wp-accent)" stroke="var(--em-cut)" stroke-width="3.6" stroke-linejoin="round" />
+    <polygon points="736.000,533.274 736.000,553.941 501.511,567.115 501.511,548.400" fill="var(--wp-dark)" stroke="var(--em-cut)" stroke-width="3.6" stroke-linejoin="round" />
+    <polygon points="736.000,533.274 736.000,553.941 794.892,568.830 794.892,550.369" fill="var(--wp-dark)" stroke="var(--em-cut)" stroke-width="3.6" stroke-linejoin="round" />
   </g>
 
       </g>
-      <g transform="translate(-8 -4) scale(0.165)">
+      <g transform="translate(18 4) scale(0.165)">
         <g>
-    <g transform="translate(421 48) scale(1.08)"><g>
-      <path d="M0 0 20 11.55 0 23.1 -20 11.55Z" fill="var(--wp-dark)" stroke="var(--em-dark)" stroke-width="2.2" stroke-linejoin="bevel" />
-      <path d="M-20 11.55 0 23.1V46.2L-20 34.65Z" fill="var(--sig)" stroke="var(--em-dark)" stroke-width="2.2" stroke-linejoin="bevel" />
-      <path d="M0 23.1 20 11.55V34.65L0 46.2Z" fill="var(--wp-light)" stroke="var(--em-dark)" stroke-width="2.2" stroke-linejoin="bevel" />
+    <g transform="translate(415 58) scale(1.38)"><g>
+      <path d="M0 0 20 11.55 0 23.1 -20 11.55Z" fill="var(--wp-dark)" stroke="var(--em-frag)" stroke-width="2.2" stroke-linejoin="round" />
+      <path d="M-20 11.55 0 23.1V46.2L-20 34.65Z" fill="var(--sig)" stroke="var(--em-frag)" stroke-width="2.2" stroke-linejoin="round" />
+      <path d="M0 23.1 20 11.55V34.65L0 46.2Z" fill="var(--wp-light)" stroke="var(--em-frag)" stroke-width="2.2" stroke-linejoin="round" />
     </g></g>
-    <g transform="translate(382 78) scale(0.77)"><g>
-      <path d="M0 0 20 11.55 0 23.1 -20 11.55Z" fill="var(--sig)" stroke="var(--em-dark)" stroke-width="2.2" stroke-linejoin="bevel" />
-      <path d="M-20 11.55 0 23.1V46.2L-20 34.65Z" fill="var(--wp-dark)" stroke="var(--em-dark)" stroke-width="2.2" stroke-linejoin="bevel" />
-      <path d="M0 23.1 20 11.55V34.65L0 46.2Z" fill="var(--wp-light)" stroke="var(--em-dark)" stroke-width="2.2" stroke-linejoin="bevel" />
+    <g transform="translate(320 225) scale(1.26)"><g>
+      <path d="M0 0 20 11.55 0 23.1 -20 11.55Z" fill="var(--wp-light)" stroke="var(--em-frag)" stroke-width="2.2" stroke-linejoin="round" />
+      <path d="M-20 11.55 0 23.1V46.2L-20 34.65Z" fill="var(--wp-dark)" stroke="var(--em-frag)" stroke-width="2.2" stroke-linejoin="round" />
+      <path d="M0 23.1 20 11.55V34.65L0 46.2Z" fill="var(--sig)" stroke="var(--em-frag)" stroke-width="2.2" stroke-linejoin="round" />
     </g></g>
-    <g transform="translate(314 247) scale(0.98)"><g>
-      <path d="M0 0 20 11.55 0 23.1 -20 11.55Z" fill="var(--wp-light)" stroke="var(--em-dark)" stroke-width="2.2" stroke-linejoin="bevel" />
-      <path d="M-20 11.55 0 23.1V46.2L-20 34.65Z" fill="var(--wp-dark)" stroke="var(--em-dark)" stroke-width="2.2" stroke-linejoin="bevel" />
-      <path d="M0 23.1 20 11.55V34.65L0 46.2Z" fill="var(--sig)" stroke="var(--em-dark)" stroke-width="2.2" stroke-linejoin="bevel" />
-    </g></g>
-    <g transform="translate(249 308) scale(0.63)"><g>
-      <path d="M0 0 20 11.55 0 23.1 -20 11.55Z" fill="var(--sig)" stroke="var(--em-dark)" stroke-width="2.2" stroke-linejoin="bevel" />
-      <path d="M-20 11.55 0 23.1V46.2L-20 34.65Z" fill="var(--wp-dark)" stroke="var(--em-dark)" stroke-width="2.2" stroke-linejoin="bevel" />
-      <path d="M0 23.1 20 11.55V34.65L0 46.2Z" fill="var(--wp-light)" stroke="var(--em-dark)" stroke-width="2.2" stroke-linejoin="bevel" />
-    </g></g>
-    <g transform="translate(206 351) scale(0.4)"><g>
-      <path d="M0 0 20 11.55 0 23.1 -20 11.55Z" fill="var(--wp-dark)" stroke="var(--em-dark)" stroke-width="2.2" stroke-linejoin="bevel" />
-      <path d="M-20 11.55 0 23.1V46.2L-20 34.65Z" fill="var(--sig)" stroke="var(--em-dark)" stroke-width="2.2" stroke-linejoin="bevel" />
-      <path d="M0 23.1 20 11.55V34.65L0 46.2Z" fill="var(--wp-light)" stroke="var(--em-dark)" stroke-width="2.2" stroke-linejoin="bevel" />
+    <g transform="translate(245 335) scale(0.98)"><g>
+      <path d="M0 0 20 11.55 0 23.1 -20 11.55Z" fill="var(--sig)" stroke="var(--em-frag)" stroke-width="2.2" stroke-linejoin="round" />
+      <path d="M-20 11.55 0 23.1V46.2L-20 34.65Z" fill="var(--wp-dark)" stroke="var(--em-frag)" stroke-width="2.2" stroke-linejoin="round" />
+      <path d="M0 23.1 20 11.55V34.65L0 46.2Z" fill="var(--wp-light)" stroke="var(--em-frag)" stroke-width="2.2" stroke-linejoin="round" />
     </g></g>
   </g>
 
@@ -227,23 +218,22 @@ export const themeEmblems = {
       </g>`,
   ochre: `
       <g style="--wp-accent:var(--sig);--wp-light:var(--em-light);--wp-dark:var(--em-dark);--wp-rim:var(--em-rim);--wp-rule:var(--em-dark);--wp-facet:var(--em-facet);--wp-lid:color-mix(in srgb,var(--em-light),var(--sig) 8%);--wp-redshade:color-mix(in srgb,var(--sig),var(--em-dark) 16%);--sculpt-lit:var(--em-light);--sculpt-front:var(--em-light);--sculpt-slab:var(--paper);--sculpt-shadow:var(--em-dark);--sculpt-face:var(--em-dark);--sculpt-wedge:var(--em-dark);--sculpt-edge:var(--em-dark);--sculpt-face-outline:var(--em-rim);--sculpt-wedge-outline:var(--em-rim);--sculpt-cube-stroke:3.2;">
-      <path d="M0 0H216L76 90H0Z M142 90 216 34V90Z" fill="var(--sig)"/>
-      <path d="M0 90V64L88 0H156L36 90Z M136 90 216 24V90Z" class="em-dark"/>
-      <path d="M40 90 194 0H202L48 90Z" fill="var(--paper)"/>
-      <path fill="var(--paper)" d="M0 0H48L0 44Z"/>
-      <path fill="url(#print-hatch-ochre)" d="M0 0H48L0 44Z"/>
-      <path d="M42 90V84H180L188 90Z" fill="var(--sig)" stroke="var(--em-light)" stroke-width=".85"/>
-      <g transform="translate(22 -4) scale(0.166)">
-        <g>
+      <path d="M0 0H66L10 90H0Z" fill="var(--sig)"/>
+      <path d="M54 0H66L10 90H0V84Z M172 90 216 58V90Z" class="em-dark"/>
+      <path fill="var(--paper)" d="M0 0H38L0 36Z"/>
+      <path fill="url(#print-hatch-ochre)" d="M0 0H38L0 36Z"/>
+      <path d="M48 90V84H178L186 90Z" fill="var(--sig)" stroke="var(--em-cut)" stroke-width=".85" stroke-linejoin="round"/>
+      <g transform="translate(16 -6) scale(0.174)">
+        <g transform="translate(110 8)">
     <g>
-    <circle cx="700" cy="148" r="102" fill="var(--sig)" />
-    <path d="M627 221 773 75" fill="none" stroke="var(--paper)" stroke-width="8" />
+    <path d="M608 56H784L608 232Z" fill="var(--sig)" />
+    <path d="M792 64V240H616Z" fill="var(--sig)" />
     </g>
   </g>
 
         <g>
     <g>
-    <g fill="var(--wp-dark)" stroke="var(--wp-light)" stroke-width="6.0">
+    <g fill="var(--wp-dark)" stroke="var(--em-cut)" stroke-width="6.0" stroke-linejoin="round">
       <path d="M616 151 704 208V421L616 364Z" />
       <path d="M424 419 616 364 704 421 512 476Z" />
     </g>
@@ -258,37 +248,37 @@ export const themeEmblems = {
 
         <g>
       <g transform="translate(532 46)"><g>
-        <path d="M0 0 -21 12.124v83l21 12.124 21 -12.124v-83Z" fill="none" stroke="var(--wp-light)" stroke-width="5.2" />
+        <path d="M0 0 -21 12.124v83l21 12.124 21 -12.124v-83Z" fill="none" stroke="var(--em-cut)" stroke-width="5.2" stroke-linejoin="round" />
         <path d="M0 0 -21 12.124v83L0 83Z" fill="var(--sig)" />
         <path d="M0 0 21 12.124v83L0 83Z" fill="var(--wp-dark)" stroke="var(--wp-rim)" />
         <path d="M0 83l21 12.124 -21 12.124 -21 -12.124Z" fill="var(--wp-light)" stroke="var(--sig)" />
       </g></g>
       <g transform="translate(390 139)"><g>
-        <path d="M0 0 -25 14.434v109l25 14.434 25 -14.434v-109Z" fill="none" stroke="var(--wp-light)" stroke-width="5.2" />
+        <path d="M0 0 -25 14.434v109l25 14.434 25 -14.434v-109Z" fill="none" stroke="var(--em-cut)" stroke-width="5.2" stroke-linejoin="round" />
         <path d="M0 0 -25 14.434v109L0 109Z" fill="var(--sig)" />
         <path d="M0 0 25 14.434v109L0 109Z" fill="var(--wp-dark)" stroke="var(--wp-rim)" />
         <path d="M0 109l25 14.434 -25 14.434 -25 -14.434Z" fill="var(--wp-light)" stroke="var(--sig)" />
       </g></g>
       <g transform="translate(350 386)"><g>
-        <path d="M0 0 -25 14.434v109l25 14.434 25 -14.434v-109Z" fill="none" stroke="var(--wp-light)" stroke-width="5.2" />
+        <path d="M0 0 -25 14.434v109l25 14.434 25 -14.434v-109Z" fill="none" stroke="var(--em-cut)" stroke-width="5.2" stroke-linejoin="round" />
         <path d="M0 0 -25 14.434v109L0 109Z" fill="var(--sig)" />
         <path d="M0 0 25 14.434v109L0 109Z" fill="var(--wp-dark)" stroke="var(--wp-rim)" />
         <path d="M0 109l25 14.434 -25 14.434 -25 -14.434Z" fill="var(--wp-light)" stroke="var(--sig)" />
       </g></g>
       <g transform="translate(535 482)"><g>
-        <path d="M0 0 -20 11.547v52l20 11.547 20 -11.547v-52Z" fill="none" stroke="var(--wp-light)" stroke-width="5.2" />
+        <path d="M0 0 -20 11.547v52l20 11.547 20 -11.547v-52Z" fill="none" stroke="var(--em-cut)" stroke-width="5.2" stroke-linejoin="round" />
         <path d="M0 0 -20 11.547v52L0 52Z" fill="var(--sig)" />
         <path d="M0 0 20 11.547v52L0 52Z" fill="var(--wp-dark)" stroke="var(--wp-rim)" />
         <path d="M0 52l20 11.547 -20 11.547 -20 -11.547Z" fill="var(--wp-light)" stroke="var(--sig)" />
       </g></g>
       <g transform="translate(747 172)"><g>
-        <path d="M0 0 -25 14.434v109l25 14.434 25 -14.434v-109Z" fill="none" stroke="var(--wp-light)" stroke-width="5.2" />
+        <path d="M0 0 -25 14.434v109l25 14.434 25 -14.434v-109Z" fill="none" stroke="var(--em-cut)" stroke-width="5.2" stroke-linejoin="round" />
         <path d="M0 0 -25 14.434v109L0 109Z" fill="var(--sig)" />
         <path d="M0 0 25 14.434v109L0 109Z" fill="var(--wp-dark)" stroke="var(--wp-rim)" />
         <path d="M0 109l25 14.434 -25 14.434 -25 -14.434Z" fill="var(--wp-light)" stroke="var(--sig)" />
       </g></g>
       <g transform="translate(749 398)"><g>
-        <path d="M0 0 -24 13.856v107l24 13.856 24 -13.856v-107Z" fill="none" stroke="var(--wp-light)" stroke-width="5.2" />
+        <path d="M0 0 -24 13.856v107l24 13.856 24 -13.856v-107Z" fill="none" stroke="var(--em-cut)" stroke-width="5.2" stroke-linejoin="round" />
         <path d="M0 0 -24 13.856v107L0 107Z" fill="var(--sig)" />
         <path d="M0 0 24 13.856v107L0 107Z" fill="var(--wp-dark)" stroke="var(--wp-rim)" />
         <path d="M0 107l24 13.856 -24 13.856 -24 -13.856Z" fill="var(--wp-light)" stroke="var(--sig)" />
@@ -296,6 +286,32 @@ export const themeEmblems = {
   </g>
 
       </g>
+      </g>`,
+  nailong: `
+      <g style="--wp-accent:var(--sig);--wp-light:var(--em-light);--wp-dark:var(--em-dark);--wp-rim:var(--em-rim)">
+      <path d="M0 0H66L10 90H0Z" fill="var(--sig)"/>
+      <path d="M54 0H66L10 90H0V84Z" class="em-dark"/>
+      <path d="M168 90 216 50V90Z" fill="var(--nl-red)"/>
+      <path fill="var(--paper)" d="M0 0H38L0 36Z"/>
+      <path fill="url(#print-hatch-nailong)" d="M0 0H38L0 36Z"/>
+      <g transform="translate(56 -11) scale(0.148)">
+        <polygon points="0,0 404,0 582,316 218,390" fill="var(--nl-red)"/>
+        <polygon points="481,0 500,0 704,362 686,374" fill="var(--wp-dark)"/>
+        <polygon points="518,192 662,106 674,126 530,212" fill="var(--nl-red)"/>
+        <polygon points="654,270 788,192 788,332 704,380" fill="var(--nl-red)"/>
+        <path d="M210,336 C192,262 206,184 264,142 C320,102 406,104 464,160 C486,182 510,218 548,278 L763,602 L680,664 L594,580 L504,724 L232,692 L248,632 L262,538 L224,376 Z" fill="var(--wp-accent)"/>
+        <polygon points="204,488 286,528 212,806 58,724" fill="var(--wp-accent)"/>
+        <polygon points="304,468 342,464 256,648 248,642" fill="var(--nl-red)"/>
+        <polygon points="244,624 522,704 434,832 232,696" fill="var(--nl-cream)"/>
+        <circle cx="226" cy="256" r="39" fill="var(--nl-cream)"/>
+        <circle cx="386" cy="204" r="44" fill="var(--nl-cream)"/>
+        <circle cx="215" cy="259" r="24" fill="var(--nl-pupil)"/>
+        <circle cx="370" cy="207" r="28" fill="var(--nl-pupil)"/>
+        <polygon points="254,344 352,299 356,307 258,352" fill="var(--nl-pupil)"/>
+        <polygon points="205,360 238,354 248,398 258,398 292,352 318,376 266,406 326,404 324,426 266,428 266,440 338,440 336,464 294,468 286,526 204,486" fill="var(--nl-pupil)"/>
+      </g>
+      <circle cx="60" cy="75" r="12" fill="var(--nl-red)"/>
+      <polygon points="187,26 194,19 201,26 194,33" class="em-dark"/>
       </g>`
 };
 export function themePrint(family: ThemeFamily, darkMode: boolean): string {
@@ -303,7 +319,7 @@ export function themePrint(family: ThemeFamily, darkMode: boolean): string {
   const [paper, ink, sig] = THEMES[family][mode];
   return `<svg class="st-print" viewBox="0 0 216 90" data-print="${family}" data-mode="${mode}" aria-hidden="true"
     style="--paper:${paper};--ink:${ink};--sig:${sig};">
-    <defs><pattern id="print-hatch-${family}" width="6" height="6" patternUnits="userSpaceOnUse"><path d="M-1 1 1 -1 M-1 7 7 -1 M5 7 7 5" stroke="var(--ink)" stroke-width=".8" fill="none"/></pattern></defs>
+    <defs><pattern id="print-hatch-${family}" width="6" height="6" patternUnits="userSpaceOnUse"><path d="M-1 1 1 -1 M-1 7 7 -1 M5 7 7 5" stroke="var(--em-hatch)" stroke-width=".8" fill="none"/></pattern></defs>
     <rect width="216" height="90" fill="var(--paper)"/>${themeEmblems[family]}
   </svg>`;
 }

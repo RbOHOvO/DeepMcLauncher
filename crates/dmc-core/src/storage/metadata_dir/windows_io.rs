@@ -24,10 +24,16 @@ impl MetadataDir {
     }
 }
 
-/// 禁止跟随重解析点，按默认目录共享规则打开。
+/// 禁止跟随重解析点，按目录防改名规则打开（不含 `FILE_SHARE_DELETE`）。
 pub(super) fn windows_open(options: &mut OpenOptions) -> &mut OpenOptions {
     use std::os::windows::fs::OpenOptionsExt;
     options.share_mode(1).custom_flags(0x02200000) // BACKUP_SEMANTICS | OPEN_REPARSE_POINT
+}
+
+/// 禁止跟随重解析点，按普通文件只读共享规则打开（`FILE_SHARE_READ | WRITE | DELETE` + `BACKUP_SEMANTICS | OPEN_REPARSE_POINT`）。
+pub(super) fn windows_open_file_read(options: &mut OpenOptions) -> &mut OpenOptions {
+    use std::os::windows::fs::OpenOptionsExt;
+    options.share_mode(7).custom_flags(0x02200000) // BACKUP_SEMANTICS | OPEN_REPARSE_POINT
 }
 
 /// 通过 Windows 写穿接口在同卷内原子改名。

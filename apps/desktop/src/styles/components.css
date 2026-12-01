@@ -1,24 +1,24 @@
 /** 锁定稿的弹出控件、工作区变量与共享界面组件。 */
-.pop { position:absolute; z-index:8; bottom:calc(100% - var(--stage-height) - 12px); width:386px; background:var(--paper); border:2px solid var(--ink); box-shadow:6px 6px var(--ink); padding:20px }
+/* [POLISH:P0-3] 删除 .pop 硬偏移阴影，统一 10px 主弹窗倒角与信号色斜纹顶条 */
+.pop { position:absolute; z-index:8; bottom:calc(100% - var(--stage-height) - 12px); width:386px; background:var(--paper); border:2px solid var(--ink); border-radius:10px; box-shadow:none; padding:20px; overflow-x:hidden }
+.pop::before { content:""; display:block; height:6px; margin:-20px -20px 14px; background:repeating-linear-gradient(135deg,var(--sig) 0 2px,transparent 2px 6px) }
+/* [/POLISH:P0-3] */
 .pop header { display:flex; justify-content:space-between; align-items:center; border-bottom:2px solid var(--ink); padding-bottom:12px; margin-bottom:12px }
 .pop header h2 { font-size:23px }
 .close { width:30px; height:30px; font:400 28px/1 sans-serif }
 .row-choice { width:100%; text-align:left; display:flex; align-items:center; gap:16px; padding:13px 5px; border-bottom:1px solid var(--ink); font-size:18px }
 .row-choice strong { font:700 27px var(--numeric) }
-.row-choice[aria-pressed="true"] { color:var(--sig) }
+.row-choice[aria-pressed="true"] { color:var(--sig-text) }
 .pop fieldset { border:0; padding:0; margin:18px 0 4px }
 .pop legend,.field { font-size:17px; margin-bottom:12px }
 .field { display:block; padding-top:5px }
 .field select { width:100%; padding:7px; background:var(--paper); border:1.5px solid var(--ink); margin-top:7px }
 .field input { width:100%; margin:12px 0; accent-color:var(--sig) }
 .skin-picks { display:flex; gap:12px }
-.skin-picks button { padding:6px; border:1.5px solid transparent; border-radius:6px; transition:background .12s,border-color .12s }
+.skin-picks button { padding:6px; border:1.5px solid transparent; border-radius:6px; transition:background var(--dur-micro) var(--ease-out),border-color var(--dur-micro) var(--ease-out) }
 .skin-picks button:hover { background:var(--surface-3) }
 .skin-picks [aria-pressed="true"] { border-color:var(--sig); background:var(--surface-2) }
 .skin-picks svg { width:48px; height:48px; display:block; overflow:visible; image-rendering:pixelated }
-@media(prefers-reduced-motion:reduce) {
-  *,*::before,*::after { animation-duration:.01ms!important; animation-iteration-count:1!important; transition-duration:.01ms!important }
-}
 
 /* V9 · shared printed workspace */
 :root {
@@ -27,36 +27,83 @@
   --ok:#15803d; --warn:#b45309; --danger:#b91c1c;
   --warn-bg:rgba(180,83,9,.11); --danger-bg:rgba(185,28,28,.09); --ok-bg:rgba(21,128,61,.09);
 }
+/* [POLISH:P0-2] 修复 OLED 死规则并改为中性表面随主题信号色微染 4–6% */
 :root[data-theme^="oled"] {
-  --surface-1:#0d1017; --surface-2:#141822; --surface-3:#1e222d; --ink-muted:#9a9892;
-  --rule-strong:rgba(239,236,230,.78); --rule-soft:rgba(239,236,230,.20);
-  --ok:#22c55e; --warn:#eab308; --danger:#f04832; --warn-bg:rgba(234,179,8,.14); --danger-bg:rgba(240,72,50,.15); --ok-bg:rgba(34,197,94,.12);
+  --surface-1:color-mix(in srgb,#0C0C0E 96%,var(--sig));
+  --surface-2:color-mix(in srgb,#131316 95%,var(--sig));
+  --surface-3:color-mix(in srgb,#1B1B1F 94%,var(--sig));
+  --ink-muted:#9a9892;
+  --rule-strong:#4C4C55; --rule-soft:#34343B;
+  --ok:#22c55e; --warn:#eab308; --danger:#FF645C;
+  --warn-bg:rgba(234,179,8,.14); --danger-bg:rgba(255,100,92,.12); --ok-bg:rgba(34,197,94,.12);
 }
-:root[data-theme^="oled"] #sheet[data-mode="full"] {
-  --surface-1:#0D0D0F; --surface-2:#141416; --surface-3:#1B1B1F;
-  --rule-soft:#34343B; --rule-strong:#4C4C55;
-  --danger:#FF645C; --danger-bg:rgba(255,100,92,.12);
-}
-:root[data-theme="oled-vermilion"],:root[data-theme="oled-emerald"],:root[data-theme="oled-purple"],:root[data-theme="oled-ochre"] { --on-sig:#000 }
-[data-reduce="on"] *,[data-reduce="on"] *::before,[data-reduce="on"] *::after { animation:none!important; transition:none!important; scroll-behavior:auto!important }
+/* [/POLISH:P0-2] */
+:root[data-theme="oled-vermilion"],:root[data-theme="oled-emerald"],:root[data-theme="oled-purple"],:root[data-theme="oled-ochre"],:root[data-theme="oled-nailong"] { --on-sig:#000 }
 #sheet { --stage-height:749px }
-#sheet[data-mode="full"] .rail,#sheet[data-mode="full"] .stage {height:100%}
-#sheet[data-mode="full"] .dock {display:none}
 .row-choice:hover {box-shadow:inset 0 -3px var(--sig)}
 .subpage,.subpage *,#l3-modal,#panel,.dock,.meta,.run {font-variant-numeric:tabular-nums}
-.subpage {padding:20px 24px 18px 52px;display:flex;flex-direction:column;height:100%;overflow:hidden;font-size:16px;line-height:1.45}
+.subpage {padding:20px 38px 18px 38px;display:flex;flex-direction:column;height:100%;overflow:hidden;font-size:16px;line-height:1.45}
 .cross-l {left:78px;top:41.9px}.cross-r {right:23px;top:41.9px;transform:translateY(-50%)}
-.subpage .cross-l {left:25px;top:41.9px;width:20px;height:20px;opacity:.55}
-.sub-head {height:58px;flex:none;display:flex;align-items:flex-end;gap:20px;padding:0 112px 10px 0;border-bottom:1.5px solid var(--rule-strong)}
+.subpage .cross-l {left:19px;top:41.9px;width:18px;height:18px;opacity:.55}
+.sub-head {position:relative;height:58px;flex:none;display:flex;align-items:flex-end;gap:20px;padding:0 186px 10px 0;border-bottom:1.5px solid var(--rule-strong)}
 .sub-head h1 {font-size:40px;font-weight:750;line-height:1;letter-spacing:-.03em}
 .sub-head button {position:relative;z-index:24;-webkit-app-region:no-drag}
 .sub-head strong {margin-left:auto;font:700 42px/1 "Barlow Condensed",sans-serif;letter-spacing:.03em}
 .micro,.mono,.badge,.telemetry,.technical {font:600 13px/1.45 "IBM Plex Mono",ui-monospace,"SF Mono",Menlo,monospace;letter-spacing:.01em;font-variant-numeric:tabular-nums}
 .micro,.muted,.telemetry {color:var(--ink-muted)}
 .work,.fillcol {flex:1;min-height:0;min-width:0;display:flex;flex-direction:column;overflow:hidden}
+.subpage > .work {margin-left:-10px;padding-left:10px;margin-right:-18px;padding-right:18px}
 .subpage h2,#l3-modal h2 {font-size:28px;letter-spacing:-.035em;line-height:1.2}
 .subpage h3,.section-title {font-size:24px;letter-spacing:-.02em;line-height:1.25}
-.scroll {overflow:auto;min-height:0;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:var(--rule-soft) transparent}
+.scroll {overflow:auto;min-height:0;overscroll-behavior:contain;scrollbar-gutter:stable}
+/* 新构成主义 10px 布局占位滚动条（4px 细墨条居中），在 macOS WKWebView 与 Chromium 下彻底杜绝悬浮遮挡右侧控件 */
+.subpage *::-webkit-scrollbar,
+.pop::-webkit-scrollbar,
+.wizard-panel::-webkit-scrollbar,
+.wizard-disks::-webkit-scrollbar,
+#l3-modal .target::-webkit-scrollbar {
+  width:10px;height:10px;
+}
+.subpage *::-webkit-scrollbar-track,
+.pop::-webkit-scrollbar-track,
+.wizard-panel::-webkit-scrollbar-track,
+.wizard-disks::-webkit-scrollbar-track,
+#l3-modal .target::-webkit-scrollbar-track {
+  background:transparent;
+}
+.subpage *::-webkit-scrollbar-thumb,
+.pop::-webkit-scrollbar-thumb,
+.wizard-panel::-webkit-scrollbar-thumb,
+.wizard-disks::-webkit-scrollbar-thumb,
+#l3-modal .target::-webkit-scrollbar-thumb {
+  background:var(--rule-soft);border:3px solid transparent;border-radius:0;background-clip:content-box;min-height:36px;
+}
+.subpage *::-webkit-scrollbar-thumb:hover,
+.pop::-webkit-scrollbar-thumb:hover,
+.wizard-panel::-webkit-scrollbar-thumb:hover,
+.wizard-disks::-webkit-scrollbar-thumb:hover,
+#l3-modal .target::-webkit-scrollbar-thumb:hover {
+  background:var(--ink-muted);border:2px solid transparent;background-clip:content-box;
+}
+.subpage *::-webkit-scrollbar-thumb:active,
+.pop::-webkit-scrollbar-thumb:active,
+.wizard-panel::-webkit-scrollbar-thumb:active,
+.wizard-disks::-webkit-scrollbar-thumb:active,
+#l3-modal .target::-webkit-scrollbar-thumb:active {
+  background:var(--sig);border:2px solid transparent;background-clip:content-box;
+}
+.subpage *::-webkit-scrollbar-corner,
+.pop::-webkit-scrollbar-corner,
+.wizard-panel::-webkit-scrollbar-corner,
+.wizard-disks::-webkit-scrollbar-corner,
+#l3-modal .target::-webkit-scrollbar-corner {
+  background:transparent;
+}
+@supports not selector(::-webkit-scrollbar) {
+  .scroll,.st-canvas,.d-detail,.sw-menu,.a-model-list,.a-ac-popup,.pop,.wizard-panel,.wizard-disks,.shell-page-body,.virtual-log,#l3-modal .target {
+    scrollbar-width:thin;scrollbar-color:var(--rule-soft) transparent;
+  }
+}
 .row,.bar,.tools,.choices,.main-actions,.notice,.settingrow {display:flex;align-items:center;gap:12px}
 .bar,.settingrow {justify-content:space-between}
 .tools,.main-actions,.choices {flex-wrap:wrap}
@@ -67,7 +114,7 @@
 .num-2,.num-3,.num-4,.tab-num {display:inline-block;font-family:"IBM Plex Mono",ui-monospace,monospace;font-variant-numeric:tabular-nums;line-height:1}
 .num-2,.num-3,.num-4 {text-align:center}
 .tab-num {font-size:13px;font-weight:600;color:var(--ink-muted)}
-.tab.sel .tab-num {color:var(--sig)}
+.tab.sel .tab-num {color:var(--sig-text)}
 .sub-head .telemetry {padding-bottom:2px;white-space:nowrap}
 #quick-count {display:inline-block;min-width:5.6ch;text-align:right}
 #v-ram-label {display:inline-block;width:7ch;text-align:right}
@@ -83,29 +130,38 @@
 .btn.danger {color:var(--danger);border-color:var(--danger)}
 .cta {min-height:46px;background:var(--sig);border:1.5px solid var(--sig);border-radius:10px;color:var(--on-sig);padding:12px 23px;font-weight:750}
 .cta:hover:not(:disabled) {outline:1.5px solid var(--ink);outline-offset:2px}
+/* [POLISH:P1-8] 禁用 CTA 改为虚线中性描边态，消除淡蓝脏块 */
+.cta:disabled {background:transparent;border:1.5px dashed var(--rule-strong);color:var(--ink-muted);opacity:1}
+/* [/POLISH:P1-8] */
+/* [POLISH:P1-3] 零阴影体系按下态微沉 1px 触感 */
+.btn:active:not(:disabled),.cta:active:not(:disabled),.dock-action:active:not(:disabled) {transform:translateY(1px);transition-duration:0s}
+/* [/POLISH:P1-3] */
 .wide {width:100%}
 .tabs {display:flex;gap:26px;align-items:stretch;flex-shrink:0;min-height:57px;border-bottom:1px solid var(--rule-soft)}
 .tab {position:relative;min-height:48px;color:var(--ink-muted);font-size:16px;font-weight:700;display:inline-flex;align-items:center;white-space:nowrap}
 .tab.sel,.tab:hover {color:var(--ink)}
 .tab.sel:after {content:"";position:absolute;left:0;right:0;bottom:-1px;height:3px;background:var(--sig)}
 .split {display:grid;min-height:0;min-width:0;flex:1;overflow:hidden}
+.subpage .split {margin-left:-10px;padding-left:10px}
 .split>* {min-height:0;min-width:0}
 .v-layout {grid-template-columns:248px 1fr}.a-layout {grid-template-columns:256px 1fr}
 .side {display:flex;flex-direction:column;border-right:1.5px solid var(--rule-strong);padding:25px 19px 0 0;gap:15px;min-height:0}
 .editor {position:relative;padding:25px 0 0 28px;display:flex;flex-direction:column;overflow:hidden}
-.catalog-entry {position:relative;display:flex;align-items:center;gap:12px;width:100%;text-align:left;border-bottom:1px solid var(--rule-soft);padding:14px 12px}
-.catalog-entry.sel,.flat.sel {background:var(--surface-2);box-shadow:inset 3px 0 var(--sig)}
+.catalog-entry {position:relative;display:flex;align-items:center;gap:12px;width:100%;text-align:left;border-bottom:1px solid var(--rule-soft);padding:14px 12px;contain:layout style}
+.catalog-entry.sel,.flat.sel {background:var(--surface-2);box-shadow:none}
+.catalog-entry.sel::before,.flat.sel::before {content:"";position:absolute;left:0;top:0;bottom:0;width:3px;background:var(--sig);pointer-events:none}
+.catalog-entry:focus-visible,.flat:focus-visible,.a-sess-row:focus-visible {outline:2px solid var(--sig);outline-offset:-2px}
 .catalog-entry:hover,.flat:hover {background:var(--surface-3)}
 .catalog-entry b,.catalog-entry small {display:block}.catalog-entry small {margin-top:4px}
 .seq {font:700 27px/1 "IBM Plex Sans","Helvetica Neue",sans-serif;letter-spacing:-.04em}
 .dot {display:inline-block;width:7px;height:7px;background:currentColor;margin-right:6px;vertical-align:1px}
 .bad,.error {color:var(--danger)}.good {color:var(--ok)}.amber {color:var(--warn)}
 .badge {display:inline-block;width:max-content;padding:2px 7px;border:1px solid var(--rule-soft);border-radius:2px}
-.toggle {width:58px;height:26px;flex:none;display:inline-grid;grid-template-columns:1fr 1fr;border:1.5px solid var(--rule-strong);border-radius:2px;overflow:hidden;font:600 10px/1 "IBM Plex Mono",ui-monospace,monospace;letter-spacing:0}
+.toggle {width:58px;height:26px;flex:none;display:inline-grid;grid-template-columns:1fr 1fr;border:1.5px solid var(--rule-strong);border-radius:2px;overflow:hidden;background-clip:padding-box;font:600 10px/1 "IBM Plex Mono",ui-monospace,monospace;letter-spacing:0}
 .toggle span {display:grid;place-items:center}
 .toggle[aria-checked="true"] span:first-child {background:var(--sig);color:var(--on-sig)}
 .toggle[aria-checked="false"] span:last-child {background:var(--ink);color:var(--paper)}
-:root[data-theme^="oled"] .subpage .toggle {border:1.5px solid #4C4C55}
+:root[data-theme^="oled"] .subpage .toggle {border:1.5px solid #4C4C55;background:var(--surface-1);background-clip:padding-box}
 :root[data-theme^="oled"] .subpage .toggle span {color:#666670}
 :root[data-theme^="oled"] .subpage .toggle[aria-checked="true"] span:first-child {color:var(--on-sig)}
 :root[data-theme^="oled"] .subpage .toggle[aria-checked="false"] span:last-child {

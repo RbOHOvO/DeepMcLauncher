@@ -6,8 +6,18 @@
 pub mod fabric;
 /// Forge 安装器及启动配置加载器。
 pub mod forge;
+/// Forge / NeoForge 共享安装器 ZIP 与 `version.json` 解析模块。
+pub(super) mod forge_profile;
+/// Forge / NeoForge 安装器本地已验真凭据缓存与离线复核。
+pub mod installer_cache;
+/// Forge / NeoForge `install_profile.json` 客户端处理器执行器。
+pub mod installer_runner;
+/// Forge / NeoForge 官方安装器摘要查询与完整性校验。
+pub mod installer_verify;
 /// NeoForge 启动配置加载器。
 pub mod neoforge;
+/// 已解析的加载器补丁共享池缓存。
+pub mod patch_cache;
 /// Quilt 启动配置加载器。
 pub mod quilt;
 /// 原版启动配置加载器。
@@ -32,6 +42,18 @@ pub use fabric::{FabricLoader, FABRIC_MAVEN_BASE_URL, FABRIC_META_BASE_URL};
 pub use forge::{
     forge_matches_mc_version, parse_forge_promotions_versions, ForgeLoader, FORGE_MAVEN_BASE_URL,
     FORGE_PROMOTIONS_URL,
+};
+pub(crate) use forge_profile::parse_verified_profile;
+/// 本地已验真安装器凭据与离线复核入口。
+pub use installer_cache::{
+    candidate_installer_rel_paths, record_verified_installer_sha256,
+    verify_and_record_installer_archive, verify_and_record_installer_archive_sync,
+    verify_cached_installer_offline,
+};
+/// 官方安装器摘要校验与带已验真安装器路径的加载器解析结果。
+pub use installer_verify::{
+    fetch_official_installer_spec, verify_installer_archive, verify_installer_archive_sync,
+    verify_installer_bytes, ResolvedLoaderPatch, VerifiedInstallerSpec,
 };
 /// NeoForge 加载器、版本匹配接口和官方端点。
 pub use neoforge::{

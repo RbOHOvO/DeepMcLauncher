@@ -467,3 +467,37 @@ async fn cli_events_obeys_its_wait_deadline() {
     assert!(error["error"]["message"].as_str().unwrap().contains("超时"));
     fixture.server.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn cli_events_terminates_on_timeout_even_when_stdout_pipe_is_blocked() {
+    let fixture = Fixture::open(None).await;
+    let mut child = fixture
+        .cli(&["events", "--topic", "mc.log_batch", "--timeout", "1"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Hold `_held_stdout` without ever reading so the OS pipe buffer fills and blocks writes!
+    let _held_stdout = child.stdout.take().unwrap();
+    let mut held_stderr = child.stderr.take().unwrap();
+    wait_for_subscribers(&fixture.core, 1).await;
+    let big_line = "x".repeat(4096);
+    for seq in 0..512 {
+        fixture.core.events().publish(DmcEventEnvelope::new(
+            "mc.log_batch",
+            json!({ "seq": seq, "lines": [&big_line, &big_line] }),
+        ));
+    }
+    let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+        .await
+        .expect("CLI events must not hang when stdout pipe is full")
+        .unwrap();
+    assert_eq!(status.code(), Some(1));
+    let mut err_buf = String::new();
+    tokio::io::AsyncReadExt::read_to_string(&mut held_stderr, &mut err_buf)
+        .await
+        .unwrap();
+    let err_json: Value = serde_json::from_str(err_buf.trim()).unwrap();
+    assert_eq!(err_json["error"]["code"], "CANCELLED");
+    fixture.server.shutdown().await.unwrap();
+}

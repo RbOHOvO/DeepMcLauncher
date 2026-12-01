@@ -2,6 +2,11 @@
 
 use std::{collections::BTreeMap, path::Path};
 
+use super::bisect::{
+    fingerprint, launch_binding, ObservationSource, TrialExitKind, TrialObservation,
+};
+use crate::content::crash::{trial_groups, GroupedDiagnostics};
+use crate::security::Redactor;
 use crate::storage::{validate_id, AppDb, InstanceLockManager};
 use crate::types::RunState;
 use crate::{DmcError, DmcResult};
@@ -30,6 +35,8 @@ pub(crate) fn record_pending_trial(
     if state.meta.source_instance_id != instance_id {
         return Err(DmcError::sandbox_violation("副本不属于指定实例。"));
     }
+    state.pending_binding = launch_binding(&root, &launch_fingerprints)?;
+    state.last_observation = None;
     state.pending_trial_run_id = Some(run_id.to_owned());
     state.launch_fingerprints = Some(launch_fingerprints);
     state.verified_fingerprints = None;
@@ -43,6 +50,26 @@ pub async fn mark_trial_verified(
     clone_id: &str,
     run_id: &str,
     db: &AppDb,
+) -> DmcResult<CloneMeta> {
+    let meta = settle_trial(data_root, clone_id, run_id, db, Redactor::default()).await?;
+    if db
+        .get_run(run_id)?
+        .is_some_and(|r| r.exit_code != Some(0) && !r.stopped_by_user)
+    {
+        return Err(DmcError::invalid_params(
+            "副本试启动非正常退出，无法标记为已验证。",
+        ));
+    }
+    Ok(meta)
+}
+
+/// Capture a tracked exit, including failures, under the same lock as trial verification.
+pub(crate) async fn settle_trial(
+    data_root: &Path,
+    clone_id: &str,
+    run_id: &str,
+    db: &AppDb,
+    redactor: Redactor,
 ) -> DmcResult<CloneMeta> {
     validate_id(run_id)?;
     validate_clone_id(clone_id)?;
@@ -64,15 +91,6 @@ pub async fn mark_trial_verified(
             })
             .ok_or_else(|| DmcError::invalid_params("运行记录不是此副本已结束的试启动。"))?;
         let passed_exit = run.exit_code == Some(0) || run.stopped_by_user;
-        if !passed_exit {
-            if state.pending_trial_run_id.as_deref() == Some(run_id.as_str()) {
-                clear_trial_state(&mut state, Some(run_id));
-                save_state(&root, &state)?;
-            }
-            return Err(DmcError::invalid_params(
-                "副本试启动非正常退出，无法标记为已验证。",
-            ));
-        }
         let current = copy::fingerprints(&root, true)?;
         if state.consumed_trial_run_ids.contains(&run_id)
             || state.meta.last_trial_run_id.as_deref() == Some(run_id.as_str())
@@ -96,6 +114,59 @@ pub async fn mark_trial_verified(
         }
         if latest_run_id.as_deref() != Some(run_id.as_str()) {
             return Err(DmcError::invalid_params("只能核验该副本最近一次试启动。"));
+        }
+        if state.pending_trial_run_id.as_deref() == Some(&run_id) {
+            let launch = state
+                .launch_fingerprints
+                .as_ref()
+                .ok_or_else(|| DmcError::conflict("Missing registered launch fingerprints"))?;
+            let evidence = trial_groups(&root, &run, &redactor).unwrap_or_else(|err| {
+                tracing::warn!(code = %err.code, "Trial log evidence unavailable");
+                GroupedDiagnostics {
+                    partial: true,
+                    ..Default::default()
+                }
+            });
+            let target = super::bisect::target_signature(&root)?;
+            let evidence_signature = evidence
+                .groups
+                .iter()
+                .find(|g| Some(&g.signature) == target.as_ref())
+                .or_else(|| evidence.groups.first())
+                .map(|g| g.signature.clone());
+            let reached_milestone = evidence.reached_milestone.filter(|_| !evidence.partial);
+            let observation_source = if evidence_signature.is_some() || reached_milestone.is_some()
+            {
+                ObservationSource::RunLog
+            } else {
+                ObservationSource::TrackedExit
+            };
+            state.last_observation = Some(TrialObservation {
+                run_id: run_id.clone(),
+                clone_id,
+                trial_id: state.pending_binding.as_ref().map(|b| b.trial_id.clone()),
+                mask_digest: state
+                    .pending_binding
+                    .as_ref()
+                    .map(|b| b.mask_digest.clone()),
+                launch_fingerprint: fingerprint(launch),
+                fingerprints_unchanged: *launch == current,
+                evidence_complete: !evidence.partial,
+                exit_kind: match (run.stopped_by_user, run.exit_code) {
+                    (true, _) => TrialExitKind::ControlledStop,
+                    (false, Some(0)) => TrialExitKind::Clean,
+                    (false, Some(_)) => TrialExitKind::Failed,
+                    (false, None) => TrialExitKind::Unknown,
+                },
+                evidence_signature,
+                reached_milestone,
+                observation_source,
+            });
+            if !passed_exit {
+                clear_trial_state(&mut state, Some(run_id));
+                save_state(&root, &state)?;
+                return Ok(state.meta);
+            }
         }
         record_clone_trial_exit(&root, &mut state, run_id, current)?;
         Ok(state.meta)
@@ -139,6 +210,7 @@ pub(crate) fn cancel_pending_trial(
 }
 
 fn clear_trial_state(state: &mut CloneState, consumed: Option<String>) {
+    state.pending_binding = None;
     state.pending_trial_run_id = None;
     state.launch_fingerprints = None;
     state.verified_fingerprints = None;

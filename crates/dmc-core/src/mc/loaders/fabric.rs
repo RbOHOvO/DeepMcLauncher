@@ -6,7 +6,9 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 
-use super::{default_http_client, fetch_text_cancellable, StandardProfileJson};
+use super::{
+    canonical_maven_url, default_http_client, fetch_text_cancellable, StandardProfileJson,
+};
 use crate::error::DmcResult;
 use crate::mc::manifest::maven_coord_to_rel_path;
 use crate::net::NetClient;
@@ -135,7 +137,11 @@ impl ModLoader for FabricLoader {
             libraries.push(LoaderLibrary {
                 name: lib.name,
                 path: req.pool_dir.join("libraries").join(&rel),
-                url: Some(format!("{maven_base}/{rel}")),
+                url: Some(canonical_maven_url(
+                    &format!("{maven_base}/{rel}"),
+                    FABRIC_MAVEN_BASE_URL,
+                    &rel,
+                )),
                 sha1: lib.sha1,
                 size: lib.size,
             });

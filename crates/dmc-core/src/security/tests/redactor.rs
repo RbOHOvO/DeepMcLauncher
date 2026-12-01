@@ -173,3 +173,120 @@ fn batch_registration_multi_url_json_tree_and_oversized_line_budget() {
         "<REDACTED:oversized_line>\r\nok Bearer <REDACTED:token>\n"
     );
 }
+
+#[test]
+fn oversized_stream_lines_preserve_split_crlf_and_unterminated_eof() {
+    let redactor = Redactor::with_home("");
+    // Put CR at the very end of a read, both at the budget and after discarding has begun.
+    for length_before_lf in [MAX_STREAM_LINE_BYTES, 2 * MAX_STREAM_LINE_BYTES] {
+        let mut input = vec![b'x'; length_before_lf - 1];
+        input.extend_from_slice(b"\r\nnext\n");
+        input.extend(std::iter::repeat_n(b'y', MAX_STREAM_LINE_BYTES + 1));
+        let mut out = Vec::new();
+        redactor.redact_stream(input.as_slice(), &mut out).unwrap();
+        assert_eq!(
+            out,
+            b"<REDACTED:oversized_line>\r\nnext\n<REDACTED:oversized_line>"
+        );
+    }
+}
+
+#[test]
+fn failed_or_poisoned_matcher_build_never_publishes_partial_dictionary_state() {
+    let redactor = Redactor::with_home("");
+    redactor
+        .try_register("token", "initial_secret_111")
+        .unwrap();
+    let rev_before = redactor.revision();
+
+    // 1. Fallible build failure leaves entries, matcher, and revision untouched.
+    let err = redactor
+        .try_register_batch_with(&[("api_key", "uncommitted_secret_222")], |_| {
+            Err("simulated automaton capacity overflow".into())
+        })
+        .unwrap_err();
+    assert_eq!(err.code, crate::ErrorCode::InternalError);
+    assert!(!err.message.contains("uncommitted_secret_222"));
+    assert_eq!(redactor.revision(), rev_before);
+    assert_eq!(
+        redactor.redact_line("keep initial_secret_111"),
+        "keep <REDACTED:token>"
+    );
+
+    // 2. Panic inside matcher build while holding write lock poisons RwLock, yet still leaves no partial entry.
+    let poisoned = redactor.clone();
+    let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _ = poisoned.try_register_batch_with(&[("api_key", "uncommitted_secret_222")], |_| {
+            panic!("simulated panic during matcher build");
+        });
+    }));
+    assert!(unwind.is_err());
+    assert_eq!(redactor.revision(), rev_before);
+
+    // 3. Subsequent retry MUST NOT hit `all_known` early return and must publish & redact properly.
+    redactor
+        .try_register("api_key", "uncommitted_secret_222")
+        .unwrap();
+    assert_eq!(redactor.revision(), rev_before + 1);
+    assert_eq!(
+        redactor.redact_line("both initial_secret_111 and uncommitted_secret_222"),
+        "both <REDACTED:token> and <REDACTED:api_key>"
+    );
+}
+
+#[test]
+fn redact_json_value_disambiguates_colliding_redacted_keys_without_dropping_fields() {
+    let redactor = Redactor::with_home("/Users/alice");
+    redactor.register_batch(&[
+        ("api_key", "secret_key_alpha"),
+        ("api_key", "secret_key_beta"),
+        ("api_key", "secret_key_gamma"),
+    ]);
+
+    let mut payload = serde_json::json!({
+        "<REDACTED:api_key>": "preexisting_masked",
+        "secret_key_alpha": "val_a",
+        "secret_key_beta": "val_b",
+        "secret_key_gamma": "val_c",
+        "normal_key": "ok"
+    });
+    redactor.redact_json_value_for_exit(RedactionExit::ToolResult, &mut payload);
+    let obj = payload.as_object().unwrap();
+    assert_eq!(obj.len(), 5, "colliding redacted keys must not overwrite");
+    assert_eq!(obj["<REDACTED:api_key>"], "preexisting_masked");
+    assert_eq!(obj["<REDACTED:api_key>#2"], "val_a");
+    assert_eq!(obj["<REDACTED:api_key>#3"], "val_b");
+    assert_eq!(obj["<REDACTED:api_key>#4"], "val_c");
+    assert_eq!(obj["normal_key"], "ok");
+    let serialized = serde_json::to_string(&payload).unwrap();
+    assert!(!serialized.contains("secret_key_"));
+}
+
+#[test]
+fn redact_window_atomic_prevents_boundary_leak_after_concurrent_longer_secret_registration() {
+    use crate::security::redactor::WindowSliceSpec;
+
+    let redactor = Redactor::default();
+    // Simulate `decoded_window` taken when `max_pat == 0` (`win_start = 0`, `clipped_before = true`),
+    // followed by concurrent registration of a longer multiline secret before `redact_window_atomic`.
+    let multiline_secret = "HEAD_BEFORE\nTAIL_SECRET_778899";
+    let window_bytes =
+        b"TAIL_SECRET_778899\npadding_after_boundary_zone_0123456789\nsafe_visible_line\n";
+    redactor.try_register("api_key", multiline_secret).unwrap();
+
+    let (scrubbed, keep_last) = redactor
+        .redact_window_atomic(WindowSliceSpec {
+            full: window_bytes,
+            win_start: 0,
+            win_end: window_bytes.len(),
+            clipped_before: true,
+            clipped_after: false,
+            skip_partial_start: false,
+            keep_last_if_unclipped: true,
+        })
+        .expect("safe tail line remains after undecidable boundary omission");
+    assert!(keep_last);
+    let text = String::from_utf8(scrubbed).unwrap();
+    assert!(!text.contains("TAIL_SECRET_778899"));
+    assert_eq!(text, "safe_visible_line\n");
+}

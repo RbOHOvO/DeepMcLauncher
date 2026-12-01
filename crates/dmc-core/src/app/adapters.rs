@@ -69,7 +69,7 @@ impl VaultAuthCredentialStore {
         Ok(())
     }
 
-    fn keys(key: &str) -> [String; 4] {
+    pub(super) fn keys(key: &str) -> [String; 4] {
         ["meta", "access_token", "refresh_token", "client_token"]
             .map(|suffix| Self::subkey(key, suffix))
     }
@@ -128,10 +128,10 @@ impl AuthCredentialStore for VaultAuthCredentialStore {
                 let refresh_token = bundle
                     .remove(&refresh_key)
                     .ok_or_else(|| DmcError::auth_failed("微软登录刷新令牌缺失，请重新登录。"))?;
-                self.redactor.register_batch(&[
+                self.redactor.try_register_batch(&[
                     ("mc_token", access_token.expose_secret()),
                     ("refresh_token", refresh_token.expose_secret()),
-                ]);
+                ])?;
                 Ok(Some(AuthCredentials::Microsoft {
                     profile_id,
                     username,
@@ -153,10 +153,10 @@ impl AuthCredentialStore for VaultAuthCredentialStore {
                 let client_token = bundle
                     .remove(&client_key)
                     .ok_or_else(|| DmcError::auth_failed("外置登录客户端令牌缺失，请重新登录。"))?;
-                self.redactor.register_batch(&[
+                self.redactor.try_register_batch(&[
                     ("mc_token", access_token.expose_secret()),
                     ("client_token", client_token.expose_secret()),
-                ]);
+                ])?;
                 Ok(Some(AuthCredentials::Yggdrasil {
                     api_url: parsed_url,
                     profile_id,
@@ -243,6 +243,7 @@ impl AuthCredentialStore for VaultAuthCredentialStore {
 pub struct DbRunLifecycleHook {
     db: Arc<AppDb>,
     data_root: Option<PathBuf>,
+    redactor: Option<Redactor>,
 }
 
 impl fmt::Debug for DbRunLifecycleHook {
@@ -257,6 +258,7 @@ impl DbRunLifecycleHook {
         Self {
             db,
             data_root: None,
+            redactor: None,
         }
     }
 
@@ -265,7 +267,13 @@ impl DbRunLifecycleHook {
         Self {
             db,
             data_root: Some(data_root),
+            redactor: None,
         }
+    }
+    /// Share the live dictionary when extracting evidence at process exit.
+    pub(super) fn with_redactor(mut self, redactor: Redactor) -> Self {
+        self.redactor = Some(redactor);
+        self
     }
 }
 
@@ -328,25 +336,20 @@ impl RunLifecycleHook for DbRunLifecycleHook {
                 DmcError::internal(format!("DB mark_run_exited task failed: {err}"))
             })??;
 
-        // 仅托管 M3 隔离副本在正常退出（exit_code == 0）或受控停机（mc.stop）时自动触发验真。
         if let (Some(data_root), Some(run)) = (&self.data_root, exited_run) {
-            if run.is_clone
-                && run.pid.is_some()
-                && (run.exit_code == Some(0) || run.stopped_by_user)
+            if let Some(clone_id) = run
+                .clone_id
+                .as_deref()
+                .filter(|_| run.is_clone && run.pid.is_some())
             {
-                if let Some(clone_id) = run.clone_id.as_deref() {
-                    if let Err(err) =
-                        clones::mark_trial_verified(data_root, clone_id, &run.run_id, &self.db)
-                            .await
-                    {
-                        tracing::warn!(
-                            clone_id = %clone_id,
-                            run_id = %run.run_id,
-                            error = %err,
-                            "Auto mark_trial_verified skipped after clone exit"
-                        );
-                    }
-                }
+                clones::settle_trial(
+                    data_root,
+                    clone_id,
+                    &run.run_id,
+                    &self.db,
+                    self.redactor.clone().unwrap_or_default(),
+                )
+                .await?;
             }
         }
         Ok(())

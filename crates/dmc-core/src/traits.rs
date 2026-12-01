@@ -27,6 +27,11 @@ pub trait DownloadMirror: Send + Sync {
         false
     }
 
+    /// 识别直接指向该镜像的 URL，包括关闭该源时收到的整合包候选地址。
+    fn owns_url(&self, _url: &url::Url) -> bool {
+        false
+    }
+
     /// 该镜像允许的最大并发连接数上限。
     fn max_concurrency(&self) -> usize {
         16

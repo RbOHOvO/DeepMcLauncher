@@ -67,7 +67,7 @@ export function LoaderTile({ loader, size = 24 }: { loader: LoaderKind; size?: n
   if (loader === "forge") return <svg className="tile-ico" width={size} height={size} viewBox="0 0 512 512" aria-hidden="true">
     <path fill="var(--forge-ink)" d="M128.688 115.594v147.75h285v-147.75zm-111.844 20.47c17.374 47.14 54.372 80.413 94.906 93.81v-93.81zm414.375 12.31v88.657c21.457-9.083 42.92-25.257 64.374-47.374c-21.52-22.562-42.633-35.173-64.375-41.28zm-226.25 132.47c-12.15 38.536-33.897 71.5-60.595 100.47l257.844-.002c-28.705-29.016-49.952-62.054-61.5-100.468H204.97zM101.843 400v43.78h337.562V400z" />
   </svg>;
-  return <ProjectTile className={`tile-ico ${loader === "quilt" ? "" : "px-ico"}`}
+  return <ProjectTile className="tile-ico"
     size={size} art={loaderArt[loader]} />;
 }
 
@@ -75,12 +75,16 @@ export function CompanionTile({ slug, size = 22 }: { slug: CompanionSlug; size?:
   return <ProjectTile className="tile-ico comp-ico" size={size} art={companionArt[slug]} />;
 }
 
-export function FormatTile({ kind, size = 26 }: { kind: "modrinth" | "curseforge" | "pcl"; size?: number }) {
+export function FormatTile({ kind, size = 26 }: { kind: "modrinth" | "curseforge" | "bbsmc" | "pcl"; size?: number }) {
   if (kind === "modrinth") return <svg className="tile-ico" width={size} height={size} viewBox="0 0 24 24" aria-hidden="true">
     <path fill="#1BD96A" d={MODRINTH_PATH} />
   </svg>;
   if (kind === "curseforge") return <svg className="tile-ico" width={size} height={size} viewBox="0 0 24 24" aria-hidden="true">
     <path fill="#F16436" d={CURSEFORGE_PATH} />
+  </svg>;
+  if (kind === "bbsmc") return <svg className="tile-ico" width={size} height={size} viewBox="0 0 16 16" aria-hidden="true">
+    <rect x="1" y="1" width="14" height="14" fill="#1C7ED6" />
+    <path fill="#F5F3EE" d="M4 3.5h5.2c1.5 0 2.5.8 2.5 2.1 0 .9-.5 1.6-1.3 1.9 1 .3 1.7 1.1 1.7 2.2 0 1.5-1.1 2.5-2.8 2.5H4v-8.7Zm2 1.7v2h2.7c.6 0 1-.4 1-1s-.4-1-1-1H6Zm0 3.6v2.1h3c.7 0 1.1-.4 1.1-1.1 0-.6-.4-1-1.1-1H6Z" />
   </svg>;
   return <svg className="tile-ico" width={size} height={size} viewBox="0 0 16 16" aria-hidden="true">
     <rect x="1" y="2" width="14" height="12" fill="#2959E8" />
@@ -89,9 +93,10 @@ export function FormatTile({ kind, size = 26 }: { kind: "modrinth" | "curseforge
   </svg>;
 }
 
-export function SourceBadge({ source = "Modrinth" }: { source?: "Modrinth" | "CurseForge" }) {
+export function SourceBadge({ source = "Modrinth" }: { source?: "Modrinth" | "CurseForge" | "BBSMC" }) {
+  const kind = source === "Modrinth" ? "modrinth" : source === "BBSMC" ? "bbsmc" : "curseforge";
   return <span className="src-dot">
-    <FormatTile kind={source === "Modrinth" ? "modrinth" : "curseforge"} size={13} />
+    <FormatTile kind={kind} size={13} />
     {source}
   </span>;
 }

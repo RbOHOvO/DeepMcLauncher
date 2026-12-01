@@ -14,18 +14,24 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 axum.workspace = true
+base64.workspace = true
 dmc-ai = { path = "../../../crates/dmc-ai" }
 dmc-core = { path = "../../../crates/dmc-core" }
 futures-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-single-instance = "2"
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+ulid.workspace = true
+url.workspace = true
 
 [dev-dependencies]
 tauri = { version = "2", features = ["test"] }
 tempfile.workspace = true
 tower = { version = "0.5", features = ["util"] }
+zip.workspace = true

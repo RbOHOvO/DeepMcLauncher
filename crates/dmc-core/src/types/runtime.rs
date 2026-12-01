@@ -94,6 +94,8 @@ pub struct LaunchRequest {
     pub account_id_override: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quick_play_server: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quick_play_singleplayer: Option<String>,
     #[serde(default)]
     pub force_multi_launch: bool,
 }

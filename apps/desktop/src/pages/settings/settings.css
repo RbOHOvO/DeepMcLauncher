@@ -1,18 +1,44 @@
 /** 补齐设置表单、运行时路径和锁定稿分区的局部布局。 */
+.st-shell.settings-workspace { width: auto; margin-left: -10px; padding-left: 10px; margin-right: -18px; padding-right: 18px; }
+.st-shell.settings-workspace > .st-canvas { margin-left: -10px; margin-right: -18px; margin-top: -6px; padding: 8px 8px 14px 10px; }
 .settings-workspace .st-tabs { height: 54px; }
 .settings-workspace .st-lead { margin: 24px 0 14px; }
 .settings-workspace .st-canvas > .st-lead:first-child,
 .settings-workspace .st-columns > section > .st-lead:first-child { margin-top: 18px; }
+.settings-workspace .st-ai-compact .st-line { min-height: 52px; padding: 6px 0; }
+.settings-workspace .st-ai-compact .st-lead { margin: 12px 0 8px; }
+.settings-workspace .st-ai-compact .st-columns > section > .st-lead:first-child { margin-top: 12px; }
+.settings-workspace .st-ai-compact .st-provider-stack { gap: 7px; }
+.settings-workspace .st-ai-compact .st-profile { min-height: 64px; padding: 8px 14px; }
+.settings-workspace .st-ai-compact .st-field { margin: 10px 0; gap: 5px; }
+.settings-workspace .st-ai-compact .st-panel-note { margin: 8px 0; }
+.settings-workspace .st-ai-compact .st-bottom { margin-top: 12px; }
+.settings-workspace .st-ai-compact .st-section-gap { margin-top: 14px; padding-top: 2px; }
 .settings-workspace .st-footer { min-height: 38px; }
 .settings-workspace > .st-canvas > .st-shell,
 .settings-workspace > .st-canvas > .st-shell > .st-canvas { display: contents; }
 .settings-workspace > .st-canvas > .st-shell > .st-tabs { display: none; }
-.settings-workspace .st-choice[aria-pressed=true] { box-shadow: none; border-bottom: 3px solid var(--sig); }
+/* [POLISH:P1-5] 非色卡选项选中态统一采用 ::before 实色底条，消除 box-shadow 与 .st-palette 重叠 */
+.settings-workspace .st-choice:not(.st-palette)[aria-pressed=true] { box-shadow: none; }
+/* [/POLISH:P1-5] */
 .settings-workspace .st-pill-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .settings-workspace .st-fields { display: grid; gap: 0 16px; grid-template-columns: repeat(2,minmax(0,1fr)); }
-.settings-workspace .st-fields .st-field { margin: 8px 0; }
-.settings-workspace .st-inline { display: flex; align-items: end; gap: 12px; flex-wrap: wrap; }
+.settings-workspace .st-fields-3 { display: grid; gap: 0 12px; grid-template-columns: repeat(3,minmax(0,1fr)); }
+.settings-workspace .st-fields .st-field,
+.settings-workspace .st-fields-3 .st-field { margin: 8px 0; }
+.settings-workspace .st-section-gap { margin-top: 20px; padding-top: 8px; border-top: 1.5px solid var(--rule-strong); }
+.settings-workspace .st-path-act { display: flex; align-items: center; gap: 8px; min-width: 0; max-width: 62%; }
+.settings-workspace .st-copy-sm { height: 28px !important; min-height: 28px !important; min-width: 0 !important; padding: 0 10px !important; font-size: 13px !important; border-radius: 4px; flex: none; }
+.settings-workspace .st-inline { display: flex; align-items: end; gap: 8px; flex-wrap: wrap; }
 .settings-workspace .st-inline .st-field { flex: 1; min-width: 180px; margin: 0; }
+.settings-workspace .st-inline .cta,
+.settings-workspace .st-bottom .cta,
+.settings-workspace .st-actions .cta {
+  height: 38px; min-height: 38px; padding: 6px 16px; border-radius: 6px;
+}
+.settings-workspace .st-inline .cta:disabled {
+  border-style: solid; border-color: var(--rule-soft); background: var(--surface-2); color: var(--ink-muted); opacity: .72;
+}
 .settings-workspace .st-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
 .settings-workspace .st-check { display: flex; gap: 10px; align-items: center; margin: 12px 0; }
 .settings-workspace .st-check input { width: auto; min-height: auto; accent-color: var(--sig); }
@@ -20,6 +46,42 @@
 .settings-workspace .st-java-row { grid-template-columns: 110px 135px minmax(110px,1fr) minmax(190px,2fr) 92px; }
 .settings-workspace .st-device-code { display: block; font: 700 28px/1.5 ui-monospace, monospace; letter-spacing: .15em; }
 .settings-workspace .st-panel-note { margin: 12px 0; }
+.settings-workspace .st-ms-summary { display: flex; align-items: center; justify-content: space-between; gap: 10px; cursor: pointer; }
+.settings-workspace .st-ms-hint { margin: 10px 0 6px; font-size: 13.5px; line-height: 1.5; }
 .settings-workspace .st-diskbar span { min-width: 0; }
 .settings-workspace .st-provider-stack { display: flex; flex-direction: column; gap: 10px; }
+.settings-workspace .st-model-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.settings-workspace .st-model-hint { font-size: 13px !important; color: var(--ink-muted); }
+.settings-workspace .st-model-sel { flex: 1; min-width: 220px; }
 .settings-workspace .st-status[role=status] { display: block; margin-top: 12px; }
+/* 启动器自更新卡片与离线本地皮肤上传 */
+.settings-workspace .st-update-card { margin-top: 18px; }
+.settings-workspace .st-update-feed { border: 1.5px solid var(--rule-soft); border-radius: 6px; padding: 10px 12px; background: var(--surface-2); }
+.settings-workspace .st-update-box { margin-top: 10px; border-radius: 6px; }
+/* [POLISH:P0-4] 自更新卡片左侧 3px 色条改直角 */
+.settings-workspace .st-update-result {
+  margin-top: 12px; padding: 12px 14px; border: 1.5px solid var(--rule-strong);
+  border-left: 3px solid var(--sig); border-radius: 0 6px 6px 0; background: var(--surface-1);
+  display: flex; flex-direction: column; gap: 10px;
+}
+/* [/POLISH:P0-4] */
+.settings-workspace .st-update-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.settings-workspace .st-update-defer { margin: 0; border-radius: 4px; }
+.settings-workspace .st-update-log {
+  margin: 0; padding: 8px 10px; max-height: 140px; overflow: auto;
+  border: 1px solid var(--rule-soft); border-radius: 4px; background: var(--surface-2);
+  font: 500 12.5px/1.5 "IBM Plex Mono", ui-monospace, "PingFang SC", monospace;
+  white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.settings-workspace .st-update-hash { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.settings-workspace .st-update-cta { min-height: 40px; padding: 8px 18px; border-radius: 10px; }
+.settings-workspace .st-skin-upload {
+  display: flex; align-items: center; gap: 12px; padding: 10px 12px;
+  border: 1.5px solid var(--rule-soft); border-radius: 6px; background: var(--surface-2);
+}
+.settings-workspace .st-skin-preview { width: 44px; height: 44px; flex: none; display: grid; place-items: center; }
+.settings-workspace .st-skin-preview svg { width: 44px; height: 44px; display: block; image-rendering: pixelated; overflow: visible; }
+.settings-workspace .st-skin-meta { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 5px; }
+.settings-workspace .st-skin-btns { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.settings-workspace .st-skin-pick { cursor: pointer; }
+.settings-workspace .st-skin-pick.is-disabled { opacity: .5; cursor: default; pointer-events: none; }

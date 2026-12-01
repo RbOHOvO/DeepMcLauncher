@@ -1,5 +1,5 @@
 /** 图纸式自定义下拉控件，支持键盘导航、焦点回归与点击外部收起。 */
-import { useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { ICONS } from "@/assets/icons";
 
 export interface SwOption<T extends string> {
@@ -24,13 +24,41 @@ export function SwSelect<T extends string>({
   options, value, onChange, label, placeholder, variant, alignRight, active, disabled,
 }: SwSelectProps<T>) {
   const [focusIndex, setFocusIndex] = useState<number | null>(null);
+  const [openUp, setOpenUp] = useState(false);
+  const [truncated, setTruncated] = useState(false);
   const root = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
+  const labelSpan = useRef<HTMLSpanElement>(null);
   const listbox = useRef<HTMLDivElement>(null);
   const id = useId();
   const selected = options.findIndex((item) => item.value === value);
   const current = options[selected] ?? options[0];
   const open = focusIndex !== null && !disabled && options.length > 0;
+  const shownLabel = current?.label ?? placeholder ?? "—";
+
+  useLayoutEffect(() => {
+    const el = labelSpan.current;
+    if (!el) return;
+    const measure = () => setTruncated(el.scrollWidth > el.clientWidth + 1);
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [shownLabel]);
+
+  useLayoutEffect(() => {
+    if (!open) return;
+    const btnRect = trigger.current?.getBoundingClientRect();
+    const host = trigger.current?.closest("#sheet") ?? document.documentElement;
+    const hostRect = host.getBoundingClientRect();
+    if (!btnRect) return;
+    const spaceBelow = hostRect.bottom - btnRect.bottom;
+    const spaceAbove = btnRect.top - hostRect.top;
+    const scaleY = hostRect.height ? hostRect.height / 941 : 1;
+    const estimated = Math.min(268, options.length * 34 + 12) * scaleY;
+    setOpenUp(spaceBelow < estimated && spaceAbove > spaceBelow);
+  }, [open, options.length]);
 
   useEffect(() => {
     if (!open) return;
@@ -44,7 +72,9 @@ export function SwSelect<T extends string>({
   useEffect(() => {
     if (open && focusIndex !== null) {
       const items = listbox.current?.querySelectorAll<HTMLButtonElement>(".sw-opt");
-      items?.[Math.min(focusIndex, options.length - 1)]?.focus();
+      const target = items?.[Math.min(focusIndex, options.length - 1)];
+      target?.focus();
+      target?.scrollIntoView({ block: "nearest" });
     }
   }, [focusIndex, open, options.length]);
 
@@ -63,6 +93,12 @@ export function SwSelect<T extends string>({
       event.preventDefault();
       event.stopPropagation();
       close(true);
+      return;
+    }
+    if (open && (event.key === "Home" || event.key === "End")) {
+      event.preventDefault();
+      setFocusIndex(event.key === "Home" ? 0 : options.length - 1);
+      return;
     }
     if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
     if (disabled || options.length === 0) return;
@@ -81,21 +117,23 @@ export function SwSelect<T extends string>({
       }}>
       <button type="button" ref={trigger} className={`sw-trigger${active ? " active" : ""}`}
         disabled={disabled || !options.length} aria-label={current ? `${label}，${current.label}` : label}
+        title={truncated && !open ? shownLabel : undefined}
         aria-haspopup="listbox" aria-expanded={open} aria-controls={open ? id : undefined}
         onClick={() => open ? close(true) : setFocusIndex(Math.max(0, selected))}>
-        <span className="sw-label">{current?.icon}{current?.label ?? placeholder ?? "—"}</span>
+        <span ref={labelSpan} className="sw-label">{current?.icon}{shownLabel}</span>
         <svg className="sw-chev" viewBox="0 0 10 6" aria-hidden="true"><path fill="currentColor" d="M0 0h10L5 6z" /></svg>
       </button>
+      {truncated && !open && <span className="sw-overflow-tip" role="tooltip">{shownLabel}</span>}
       {open && (
-        <div ref={listbox} id={id} className={`sw-menu${alignRight ? " align-right" : ""}`} role="listbox" aria-label={label}>
+        <div ref={listbox} id={id} className={`sw-menu${alignRight ? " align-right" : ""}${openUp ? " open-up" : ""}`} role="listbox" aria-label={label}>
           {options.map((option) => {
             const chosen = option.value === value;
             return (
               <button type="button" key={option.value} className={`sw-opt${chosen ? " sel" : ""}`}
-                role="option" aria-selected={chosen} tabIndex={-1}
+                role="option" aria-selected={chosen} tabIndex={-1} title={option.label}
                 onClick={(event) => pick(option, event.detail === 0)}>
                 <span className="sw-label">{option.icon}{option.label}</span>
-                {chosen && <span dangerouslySetInnerHTML={{ __html: ICONS.check }} />}
+                {chosen && <span className="sw-check" dangerouslySetInnerHTML={{ __html: ICONS.check }} />}
               </button>
             );
           })}

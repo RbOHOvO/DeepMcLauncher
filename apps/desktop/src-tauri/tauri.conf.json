@@ -23,7 +23,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; img-src 'self' data: blob: asset: https://asset.localhost https://cdn.modrinth.com https://mediafilez.forgecdn.net https://textures.minecraft.net; style-src 'self' 'unsafe-inline'; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost"
+      "csp": "default-src 'self'; img-src 'self' data: blob: asset: https://asset.localhost https://cdn.modrinth.com https://media.forgecdn.net https://mediafilez.forgecdn.net https://edge.forgecdn.net https://textures.minecraft.net; style-src 'self' 'unsafe-inline'; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost"
     }
   },
   "bundle": {

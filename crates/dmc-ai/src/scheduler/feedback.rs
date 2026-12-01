@@ -3,15 +3,18 @@
 use std::time::Duration;
 
 use dmc_core::security::RedactionExit;
+use dmc_core::storage::ARTIFACT_EXTERNALIZE_THRESHOLD_BYTES;
 use dmc_core::{AppCore, DmcError, DmcResult, ErrorCode};
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use ulid::Ulid;
 
+use super::evidence_io::{self, ArtifactFormat};
 use crate::cards::{AiCard, FeedbackChannel, FeedbackReply, FeedbackRequest};
 use crate::diary::{
-    now, redact_value, DiaryEvent, FeedbackDecision, SessionDiary, ToolResultStatus,
+    now, redact_value, redact_value_tracked, DiaryEvent, FeedbackDecision, SessionDiary,
+    ToolResultStatus,
 };
 
 /// 记录并等待经脱敏的反馈请求，再追加实际决议。
@@ -23,8 +26,14 @@ pub(crate) async fn request(
     cancel: &CancellationToken,
 ) -> DmcResult<FeedbackReply> {
     let mut payload = serde_json::to_value(&request.card)?;
-    redact_value(core.redactor(), RedactionExit::ToolResult, &mut payload)?;
-    request.card = serde_json::from_value(payload.clone())?;
+    if redact_value_tracked(core.redactor(), RedactionExit::ToolResult, &mut payload)? {
+        if matches!(request.card, AiCard::TrialObservation(_)) {
+            return Err(DmcError::conflict(
+                "试跑反馈绑定字段需要脱敏，无法向玩家展示可验证的观测请求。",
+            ));
+        }
+        request.card = serde::Deserialize::deserialize(&payload)?;
+    }
     let kind = serde_json::to_value(request.card.kind())?;
     diary.lock().await.append(&DiaryEvent::FeedbackRequested {
         request_id: request.request_id.clone(),
@@ -118,6 +127,9 @@ pub(crate) fn record_batch_stop(
 
 /// 广播保留兼容的日记事件。
 pub(super) fn push_result(core: &AppCore, session_id: &str, event: &DiaryEvent) {
+    if core.events().receiver_count() == 0 {
+        return;
+    }
     push_event(
         core,
         "ai.diary_event",
@@ -134,6 +146,9 @@ pub(super) fn push_stream_event(
 ) {
     use crate::{AiStreamDelta, AiStreamDeltaEvent};
 
+    if core.events().receiver_count() == 0 {
+        return;
+    }
     // 供应商生成的调用标识可以包含任意文本。
     let safe_call_id = |id: &str| {
         core.redactor()
@@ -177,6 +192,9 @@ pub(super) fn push_stream_event(
 
 /// 通知订阅者一个工具任务已结束。
 pub(super) fn push_settled(core: &AppCore, session_id: &str, turn_id: &str, call_index: usize) {
+    if core.events().receiver_count() == 0 {
+        return;
+    }
     push_event(
         core,
         "ai.tool_settled",
@@ -188,7 +206,8 @@ pub(super) fn push_settled(core: &AppCore, session_id: &str, turn_id: &str, call
 
 fn push_event(core: &AppCore, topic: &str, mut payload: Value) {
     if redact_value(core.redactor(), RedactionExit::ToolResult, &mut payload).is_ok() {
-        core.events().publish_typed(topic, &payload);
+        core.events()
+            .publish(dmc_core::DmcEventEnvelope::new(topic, payload));
     }
 }
 
@@ -219,5 +238,82 @@ pub(super) fn error_status(code: ErrorCode) -> ToolResultStatus {
         ErrorCode::ApprovalDenied => ToolResultStatus::ApprovalDenied,
         ErrorCode::ApprovalTimeout => ToolResultStatus::ApprovalTimeout,
         _ => ToolResultStatus::Error,
+    }
+}
+
+/// 记录轮次级模型或运行时错误至会话日记并输出脱敏告警日志，防止刷新或超时后丢失排障依据。
+pub(crate) fn record_turn_error(
+    core: &AppCore,
+    diary: &mut SessionDiary,
+    session_id: &str,
+    turn_id: &str,
+    error: &DmcError,
+) {
+    let redactor = core.redactor();
+    let message = redactor.redact_for_exit(RedactionExit::ToolResult, &error.message);
+    let hint = error
+        .hint
+        .as_deref()
+        .map(|h| redactor.redact_for_exit(RedactionExit::ToolResult, h));
+    tracing::warn!(
+        session_id = %session_id,
+        turn_id = %turn_id,
+        code = error.code.as_str(),
+        message = %message,
+        "AI 对话轮次执行失败"
+    );
+    let event = DiaryEvent::TurnError {
+        turn_id: turn_id.to_owned(),
+        code: error.code.as_str().to_owned(),
+        message,
+        hint,
+        created_at: now(),
+    };
+    if diary.append(&event).is_ok() {
+        push_result(core, session_id, &event);
+    }
+}
+
+/// 超过外置阈值的工具结果落盘至会话产物目录并返回产物 ID（`artifact.read` 自身不二次外置）。
+pub(super) async fn maybe_externalize(
+    core: &AppCore,
+    session_id: &str,
+    name: &str,
+    status: ToolResultStatus,
+    content: &mut Value,
+) -> Option<String> {
+    if name == "artifact.read" {
+        return None;
+    }
+    let inline = match content.as_str() {
+        Some(text) => text.len() <= ARTIFACT_EXTERNALIZE_THRESHOLD_BYTES,
+        None => evidence_io::fits(content, ARTIFACT_EXTERNALIZE_THRESHOLD_BYTES),
+    };
+    if inline {
+        return None;
+    }
+    let err_code = content["error"]["code"].as_str().map(str::to_owned);
+    let value = std::mem::take(content);
+    match evidence_io::write(core, session_id, value, ArtifactFormat::ToolOutput).await {
+        Ok(s) => {
+            let mut out = json!({
+                "artifact_id": s.artifact_id,
+                "total_lines": s.total_lines,
+                "preview_lines": s.preview_lines,
+            });
+            if let Some(code) = err_code {
+                out["error"] = json!({"code": code});
+            }
+            *content = out;
+            Some(s.artifact_id)
+        }
+        Err(_) => {
+            *content = json!({
+                "summary": "工具已结账，产物存储失败",
+                "status": status,
+                "error": err_code.map(|code| json!({"code": code})),
+            });
+            None
+        }
     }
 }

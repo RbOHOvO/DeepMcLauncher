@@ -74,10 +74,13 @@ fn sse_joins_utf8_reasoning_think_tags_and_interleaved_tool_calls() {
 #[test]
 fn sse_handles_multiline_events_optional_vendor_usage_and_cancellation() {
     for (usage, expected) in [
-        (json!({"prompt_cache_hit_tokens":42}), (Some(42), None)),
+        (
+            json!({"prompt_cache_hit_tokens":42,"prompt_cache_miss_tokens":18}),
+            (Some(42), Some(18), None),
+        ),
         (
             json!({"prompt_tokens_details":{"cached_tokens":24}}),
-            (None, Some(24)),
+            (None, None, Some(24)),
         ),
     ] {
         let mut parser = SseParser::new(CancellationToken::new());
@@ -86,7 +89,11 @@ fn sse_handles_multiline_events_optional_vendor_usage_and_cancellation() {
         let (response, _) = parser.finish().unwrap();
         let usage = response.usage.unwrap();
         assert_eq!(
-            (usage.prompt_cache_hit_tokens, usage.cached_tokens),
+            (
+                usage.prompt_cache_hit_tokens,
+                usage.prompt_cache_miss_tokens,
+                usage.cached_tokens
+            ),
             expected
         );
         assert_eq!(response.text, "abc");
@@ -145,7 +152,7 @@ async fn event_bus_releases_safe_lines_and_masks_secrets_across_deltas() {
     stream.finish().await;
     let mut events = Vec::new();
     while let Ok(event) = receiver.try_recv() {
-        events.push(event.payload);
+        events.push(event.payload.clone());
     }
     assert!(events
         .iter()
@@ -236,7 +243,7 @@ async fn mock_step_and_tool_batch_emit_typed_stream_events() {
             continue;
         }
         let kind = event.payload["kind"].as_str().unwrap().to_owned();
-        let decoded: AiStreamDeltaEvent = serde_json::from_value(event.payload).unwrap();
+        let decoded: AiStreamDeltaEvent = serde_json::from_value(event.payload.clone()).unwrap();
         assert_eq!(decoded.session_id, turn.session_id);
         assert_eq!(decoded.turn_id, turn.turn_id);
         match decoded.delta {
@@ -344,4 +351,79 @@ async fn unknown_model_tool_name_never_reaches_stream_subscribers() {
         published,
         ["tool_call".to_owned(), "tool_result".to_owned()].into()
     );
+}
+
+#[tokio::test]
+async fn slow_http_error_body_respects_cancellation_immediately() {
+    use std::convert::Infallible;
+    use std::time::Duration;
+
+    use axum::body::Body;
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use axum::routing::post;
+    use axum::Router;
+    use futures_util::stream;
+
+    use crate::llm::LlmClient;
+    use crate::prompt::{HostSummary, Prompt};
+    use crate::tools::FrozenTools;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                // HTTP 400 (non-retryable) whose error body stalls forever after first byte.
+                let body_stream =
+                    stream::once(async { Ok::<_, Infallible>(b"{\"error\":".as_slice()) })
+                        .chain(stream::pending());
+                (StatusCode::BAD_REQUEST, Body::from_stream(body_stream)).into_response()
+            }),
+        );
+        let _ = axum::serve(listener, app).await;
+    });
+    use futures_util::StreamExt;
+
+    let redactor = Redactor::with_home("");
+    let client = LlmClient::new(redactor.clone(), EventBus::default()).unwrap();
+    let prompt = Prompt::new(
+        FrozenTools::build_default(),
+        &HostSummary {
+            os: "test".into(),
+            chip: "test".into(),
+            memory_mib: 1024,
+        },
+        None,
+        None,
+        &redactor,
+    )
+    .unwrap();
+    let mut profile = super::profile(dmc_core::ReasoningReplayPolicy::Omit);
+    profile.base_url = format!("http://{addr}/v1");
+    profile.model_id = "gpt-4o".into();
+    let events = [super::user("t1", "hello")];
+    let turn = ChatTurn {
+        session_id: "s",
+        turn_id: "t1",
+        diary_events: &events,
+        goal_progress: None,
+    };
+    let cancel = CancellationToken::new();
+    let trigger = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        trigger.cancel();
+    });
+    let err = tokio::time::timeout(
+        Duration::from_secs(2),
+        client.stream_chat(&profile, None, &prompt, &turn, &cancel),
+    )
+    .await
+    .expect("stalled HTTP error body read must cancel promptly")
+    .unwrap_err();
+    assert_eq!(err.code, ErrorCode::Cancelled);
+
+    server.abort();
 }

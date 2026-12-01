@@ -6,12 +6,11 @@
 use std::path::PathBuf;
 
 use serde_json::{json, Value};
-use sysinfo::System;
 
 use crate::commands::handlers_install::{load_or_download_version_json, resolve_loader_patch};
 use crate::commands::schema_gui::{ExportScriptParams, MatchJavaParams, ScriptTarget};
 use crate::commands::{cancelled, check_cancel, DispatchChannel, Invocation};
-use crate::java::platform::detect_rosetta_status_async;
+use crate::java::platform::{cached_total_memory_mb, detect_rosetta_status_async};
 use crate::java::{parse_mc_version_tuple, HostOs, HostPlatform, RosettaStatus};
 use crate::mc::launcher::script::{write_launch_script_bound, BoundScriptTarget};
 use crate::mc::{
@@ -34,10 +33,11 @@ pub(in crate::commands) async fn mc_export_script(
     p: ExportScriptParams,
 ) -> DmcResult<Value> {
     check_cancel(&ctx.cancel)?;
-    let instance = ctx.core().load_instance(&p.instance_id)?;
+    let instance = ctx.core().load_instance_async(&p.instance_id).await?;
     let game_dir = ctx
         .core()
-        .resolve_instance_subdir(&p.instance_id, InstanceSubdirKind::Root)?;
+        .resolve_instance_subdir_async(&p.instance_id, InstanceSubdirKind::Root)
+        .await?;
     let (platform, output) = resolve_script_target(p.platform, p.output_path)?;
     let mut bound = None;
     if let Some(path) = output {
@@ -46,7 +46,9 @@ pub(in crate::commands) async fn mc_export_script(
             ctx.authorize(RiskLevel::Critical, &path.display().to_string(), summary)
                 .await?;
         }
-        let target = BoundScriptTarget::bind(&path)?;
+        let target = tokio::task::spawn_blocking(move || BoundScriptTarget::bind(&path))
+            .await
+            .map_err(|err| DmcError::internal(format!("绑定导出脚本路径任务异常: {err}")))??;
         ctx.authorize(
             RiskLevel::Critical,
             &target.path().display().to_string(),
@@ -60,7 +62,12 @@ pub(in crate::commands) async fn mc_export_script(
     let pool = SharedPool::from_data_root(&ctx.core().paths()?.data_root);
     let version = load_or_download_version_json(&ctx, &pool, &instance.game.mc_version).await?;
     let (_, _, patch) = resolve_loader_patch(&ctx, &instance, &pool).await?;
-    let auth = resolve_script_auth(&ctx, &instance).await?;
+    // 仅预览（`output_path` 为空）使用纯只读占位认证，避免静默刷新微软令牌并写回凭据库（INV-04）。
+    let auth = if bound.is_some() {
+        resolve_script_auth(&ctx, &instance).await?
+    } else {
+        resolve_preview_auth(&ctx, &instance).await
+    };
 
     let target_os = match platform {
         ScriptPlatform::WindowsBat => HostOs::Windows,
@@ -72,8 +79,7 @@ pub(in crate::commands) async fn mc_export_script(
     let java_path = resolve_script_java(&ctx, &instance, &version)
         .await
         .unwrap_or_else(|| PathBuf::from(target_os.java_executable_name()));
-    let mut sys = System::new();
-    sys.refresh_memory();
+    let global_mem = ctx.core().with_config(|c| c.default_memory_mb).await;
     let mut spec = build_launch_command(&LaunchBuildInput {
         instance: &instance,
         game_dir: &game_dir,
@@ -84,8 +90,10 @@ pub(in crate::commands) async fn mc_export_script(
         loader_patch: patch.as_ref(),
         auth: &auth,
         host: HostPlatform::new(target_os, HostPlatform::current().arch),
-        system_total_memory_mb: Some(sys.total_memory() / (1024 * 1024)),
+        system_total_memory_mb: cached_total_memory_mb(),
+        global_memory_mb: (global_mem >= 512).then_some(global_mem),
         quick_play_override: None,
+        quick_play_singleplayer: None,
     })?;
     spec.working_dir = game_dir;
 
@@ -188,12 +196,40 @@ fn resolve_script_target(
     Ok((inferred, Some(path)))
 }
 
+async fn resolve_preview_auth(ctx: &Invocation<'_>, instance: &InstanceConfig) -> LaunchAuthTokens {
+    ctx.core()
+        .with_config(|cfg| {
+            let override_id = instance.account.override_account_id.trim();
+            let acct = if !override_id.is_empty() {
+                cfg.accounts.iter().find(|a| a.id == override_id)
+            } else {
+                cfg.default_account_id
+                    .as_deref()
+                    .and_then(|id| cfg.accounts.iter().find(|a| a.id == id))
+                    .or_else(|| cfg.accounts.first())
+            };
+            LaunchAuthTokens {
+                username: acct.map_or_else(|| "Player".to_owned(), |a| a.username.clone()),
+                uuid: acct.map_or_else(
+                    || "00000000000000000000000000000000".to_owned(),
+                    |a| a.uuid.clone(),
+                ),
+                access_token: "0".to_owned(),
+                user_type: "legacy".to_owned(),
+                xuid: None,
+                client_id: None,
+                extra_jvm_args: Vec::new(),
+            }
+        })
+        .await
+}
+
 async fn resolve_script_auth(
     ctx: &Invocation<'_>,
     instance: &InstanceConfig,
 ) -> DmcResult<LaunchAuthTokens> {
     let has_account = !instance.account.override_account_id.trim().is_empty()
-        || !ctx.core().config_snapshot().await.accounts.is_empty();
+        || ctx.core().with_config(|c| !c.accounts.is_empty()).await;
     if has_account {
         ctx.core()
             .prepare_launch_auth(&instance.id, None, ctx.cancel.child_token())
@@ -204,6 +240,8 @@ async fn resolve_script_auth(
             uuid: "00000000000000000000000000000000".to_owned(),
             access_token: "0".to_owned(),
             user_type: "legacy".to_owned(),
+            xuid: None,
+            client_id: None,
             extra_jvm_args: Vec::new(),
         })
     }

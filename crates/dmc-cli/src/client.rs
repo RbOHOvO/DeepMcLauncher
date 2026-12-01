@@ -1,22 +1,21 @@
-//! 发现桌面回环端点，在线转发调用或离线持锁直调核心，并接收 SSE。
+//! 发现桌面回环端点，严格区分离线条件与在线故障，支持转发调用与有界取消 SSE。
 
 use std::path::PathBuf;
-use std::time::Duration;
 
 use futures_util::StreamExt;
-use reqwest::Client;
-use serde::Deserialize;
 use serde_json::{json, Value};
-use tokio::sync::OnceCell;
+use tokio::sync::{mpsc, OnceCell};
 use tokio_util::sync::CancellationToken;
 
-use dmc_core::storage::{read_api_endpoint, ApiEndpointInfo, ConfigStore, FsPaths};
-use dmc_core::{
-    AppCore, CallRequest, CallResponse, CommandDispatcher, DispatchChannel, DmcError, DmcResult,
-};
+use dmc_core::storage::{read_api_endpoint_record, ConfigStore, FsPaths};
+use dmc_core::{AppCore, CallRequest, CommandDispatcher, DispatchChannel, DmcError, DmcResult};
 
-const HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
-const MAX_EVENT_BYTES: usize = 16 * 1024 * 1024;
+mod online;
+use online::Online;
+
+#[path = "sse_frame.rs"]
+mod sse_frame;
+use sse_frame::SseFrame;
 
 /// 按命令行、环境变量和核心默认配置的顺序解析双根目录。
 pub fn resolve_paths(app_dir: Option<PathBuf>, data_root: Option<PathBuf>) -> DmcResult<FsPaths> {
@@ -44,36 +43,30 @@ pub struct DmcClient {
     offline: OnceCell<CommandDispatcher>,
 }
 
-struct Online {
-    http: Client,
-    endpoint: ApiEndpointInfo,
-}
-
-#[derive(Deserialize)]
-struct Health {
-    ok: bool,
-    pid: u32,
-    version: String,
-}
-
 impl DmcClient {
-    /// 探测应用目录发布的回环端点，连接失败时准备离线模式。
+    /// 探测应用目录发布的回环端点：仅缺端点或连接被拒绝进入离线模式，鉴权/超时/协议错误原样返回（P1-17）。
     pub async fn connect(paths: FsPaths, cancel: &CancellationToken) -> DmcResult<Self> {
-        let online = match read_api_endpoint(&paths.app_dir)? {
-            Some(endpoint) if endpoint.port != 0 => {
-                let http = Client::builder()
-                    .no_proxy()
-                    .redirect(reqwest::redirect::Policy::none())
-                    .connect_timeout(HEALTH_TIMEOUT)
-                    .build()
-                    .map_err(|_| DmcError::internal("无法构造本机 HTTP 客户端。"))?;
-                let online = Online { http, endpoint };
-                let ready = tokio::select! {
+        Self::connect_for_root(paths, true, cancel).await
+    }
+
+    /// A CLI without a root override follows the running desktop until its next restart.
+    pub async fn connect_for_root(
+        paths: FsPaths,
+        verify_root: bool,
+        cancel: &CancellationToken,
+    ) -> DmcResult<Self> {
+        let app_dir = paths.app_dir.clone();
+        let endpoint = tokio::task::spawn_blocking(move || read_api_endpoint_record(&app_dir))
+            .await
+            .map_err(|_| DmcError::internal("读取本机端点任务异常结束。"))??;
+        let online = match endpoint {
+            Some(endpoint) if endpoint.info.port != 0 && endpoint.owner_is_live()? => {
+                let online = Online::new(endpoint)?;
+                tokio::select! {
                     biased;
                     () = cancel.cancelled() => return Err(cancelled()),
-                    ready = online.healthy() => ready,
-                };
-                ready.then_some(online)
+                    probe = online.probe_health(verify_root.then_some(paths.data_root.as_path())) => probe?,
+                }
             }
             _ => None,
         };
@@ -109,9 +102,11 @@ impl DmcClient {
             .online
             .as_ref()
             .map_or(env!("CARGO_PKG_VERSION"), |session| {
-                session.endpoint.version.as_str()
+                session.endpoint.info.version.as_str()
             });
-        Ok(json!({"version": version, "mode": self.mode(), "capabilities": caps}))
+        let mut status = json!({"version": version, "mode": self.mode()});
+        status["capabilities"] = caps;
+        Ok(status)
     }
 
     /// 在已选定的执行端处理指令，连接在发出调用后断开时保留失败结果。
@@ -138,21 +133,65 @@ impl DmcClient {
         Ok(CommandDispatcher::new(core, DispatchChannel::OfflineCli))
     }
 
-    /// 在线接收指定频道的 SSE JSON 帧，每帧交给调用方一次。
+    /// 在线接收指定频道的 SSE JSON 帧，通过回调处理。
     pub async fn events(
         &self,
         topics: Option<&str>,
         cancel: &CancellationToken,
-        emit: impl FnMut(Value) -> DmcResult<()>,
+        mut emit: impl FnMut(Value) -> DmcResult<()>,
+    ) -> DmcResult<()> {
+        self.read_events(topics, cancel, async |event| emit(event))
+            .await
+    }
+
+    /// 在线接收指定频道的 SSE JSON 帧并异步推入有界通道，慢消费者阻塞时仍立即响应取消（P1-18）。
+    pub async fn stream_events(
+        &self,
+        topics: Option<&str>,
+        cancel: &CancellationToken,
+        tx: mpsc::Sender<Vec<u8>>,
+    ) -> DmcResult<()> {
+        self.read_events(topics, cancel, async |event| {
+            let mut line = serde_json::to_vec(&event)?;
+            line.push(b'\n');
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => Err(cancelled()),
+                sent = tx.send(line) => sent.map_err(|_| DmcError::internal("标准输出写入通道提前关闭。")),
+            }
+        }).await
+    }
+
+    async fn read_events(
+        &self,
+        topics: Option<&str>,
+        cancel: &CancellationToken,
+        mut emit: impl AsyncFnMut(Value) -> DmcResult<()>,
     ) -> DmcResult<()> {
         let online = self
             .online
             .as_ref()
             .ok_or_else(|| DmcError::gui_not_connected("请先打开桌面端以订阅事件。"))?;
-        tokio::select! {
+        let response = tokio::select! {
             biased;
-            () = cancel.cancelled() => Err(cancelled()),
-            result = online.events(topics, emit) => result,
+            () = cancel.cancelled() => return Err(cancelled()),
+            res = online.open_sse(topics) => res,
+        }?;
+        let mut stream = response.bytes_stream();
+        let mut frame = SseFrame::default();
+        loop {
+            let next = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(cancelled()),
+                chunk = stream.next() => chunk,
+            };
+            let Some(chunk) = next else { return Ok(()) };
+            let chunk = chunk.map_err(|_| DmcError::network("桌面事件流连接中断。"))?;
+            for segment in chunk.split_inclusive(|&byte| byte == b'\n') {
+                if let Some(event) = frame.push(segment)? {
+                    emit(event).await?;
+                }
+            }
         }
     }
 }
@@ -160,124 +199,6 @@ impl DmcClient {
 #[cfg(test)]
 #[path = "client_tests.rs"]
 mod tests;
-
-impl Online {
-    fn url(&self, path: &str) -> String {
-        format!("http://127.0.0.1:{}{path}", self.endpoint.port)
-    }
-
-    async fn healthy(&self) -> bool {
-        let response = self
-            .http
-            .get(self.url("/v1/health"))
-            .bearer_auth(&self.endpoint.token)
-            .timeout(HEALTH_TIMEOUT)
-            .send()
-            .await;
-        let Ok(response) = response.and_then(reqwest::Response::error_for_status) else {
-            return false;
-        };
-        response.json::<Health>().await.is_ok_and(|health| {
-            health.ok && health.pid == self.endpoint.pid && health.version == self.endpoint.version
-        })
-    }
-
-    async fn call(&self, request: CallRequest) -> DmcResult<Value> {
-        let response = self
-            .http
-            .post(self.url("/v1/call"))
-            .bearer_auth(&self.endpoint.token)
-            .json(&request)
-            .send()
-            .await
-            .map_err(|_| DmcError::network("本机调用连接中断，请检查桌面端运行状态。"))?;
-        let body: CallResponse = response
-            .json()
-            .await
-            .map_err(|_| DmcError::network("本机 API 返回了无效的调用响应。"))?;
-        if body.ok {
-            Ok(body.result.unwrap_or(Value::Null))
-        } else {
-            Err(body
-                .error
-                .unwrap_or_else(|| DmcError::network("本机 API 未提供错误详情。")))
-        }
-    }
-
-    async fn events(
-        &self,
-        topics: Option<&str>,
-        mut emit: impl FnMut(Value) -> DmcResult<()>,
-    ) -> DmcResult<()> {
-        let mut request = self
-            .http
-            .get(self.url("/v1/events"))
-            .bearer_auth(&self.endpoint.token);
-        if let Some(topics) = topics {
-            request = request.query(&[("topics", topics)]);
-        }
-        let response = request
-            .send()
-            .await
-            .and_then(reqwest::Response::error_for_status)
-            .map_err(|_| DmcError::network("无法打开桌面事件流。"))?;
-        if !response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|media| media.split(';').next() == Some("text/event-stream"))
-        {
-            return Err(DmcError::network("本机 API 未返回 SSE 事件流。"));
-        }
-        let mut stream = response.bytes_stream();
-        let mut frame = SseFrame::default();
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|_| DmcError::network("桌面事件流连接中断。"))?;
-            for segment in chunk.split_inclusive(|&byte| byte == b'\n') {
-                if let Some(event) = frame.push(segment)? {
-                    emit(event)?;
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
-#[derive(Default)]
-struct SseFrame {
-    line: Vec<u8>,
-    data: Vec<u8>,
-}
-
-impl SseFrame {
-    fn push(&mut self, segment: &[u8]) -> DmcResult<Option<Value>> {
-        if self.line.len() + self.data.len() + segment.len() > MAX_EVENT_BYTES {
-            return Err(DmcError::network("SSE 事件帧超过客户端大小限制。"));
-        }
-        self.line.extend_from_slice(segment);
-        if !segment.ends_with(b"\n") {
-            return Ok(None);
-        }
-        let line = &self.line[..self.line.len() - 1];
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
-        let event = if line.is_empty() && !self.data.is_empty() {
-            let frame = std::mem::take(&mut self.data);
-            Some(
-                serde_json::from_slice(&frame)
-                    .map_err(|_| DmcError::network("SSE 数据不是有效 JSON。"))?,
-            )
-        } else {
-            if let Some(data) = line.strip_prefix(b"data:") {
-                self.data
-                    .extend_from_slice(data.strip_prefix(b" ").unwrap_or(data));
-                self.data.push(b'\n');
-            }
-            None
-        };
-        self.line.clear();
-        Ok(event)
-    }
-}
 
 fn cancelled() -> DmcError {
     DmcError::cancelled("已取消命令行等待。")

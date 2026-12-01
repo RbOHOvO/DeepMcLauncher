@@ -151,3 +151,95 @@ fn rejects_zip_slip_and_protected_dmc_paths() {
         assert_eq!(err.code, ErrorCode::SandboxViolation, "path: {bad}");
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn extract_overrides_rejects_symlink_ancestor_before_creating_external_subdirs() {
+    use std::os::unix::fs::symlink;
+
+    let dir = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+    let pack = dir.path().join("symlink_ancestor.mrpack");
+    let index = serde_json::json!({
+        "formatVersion": 1,
+        "game": "minecraft",
+        "versionId": "1.0.0",
+        "name": "Test",
+        "dependencies": { "minecraft": "1.21.1" },
+        "files": []
+    });
+    write_zip(
+        &pack,
+        &[
+            ("modrinth.index.json", index.to_string().as_bytes()),
+            ("overrides/config/nested/sub/evil.toml", b"payload"),
+        ],
+    );
+
+    let inst = dir.path().join("inst");
+    std::fs::create_dir_all(&inst).unwrap();
+    symlink(outside.path(), inst.join("config")).unwrap();
+
+    let err = extract_modpack_overrides(&pack, &["overrides/".to_owned()], &inst).unwrap_err();
+    assert_eq!(err.code, ErrorCode::SandboxViolation);
+    // Regression P0-4: must NOT create `nested/sub` inside `outside` before rejecting the symlink!
+    assert!(!outside.path().join("nested").exists());
+    assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn same_layer_case_alias_cannot_replace_an_earlier_member() {
+    let tmp = TempDir::new().unwrap();
+    let pack = tmp.path().join("duplicates.zip");
+    write_zip(
+        &pack,
+        &[
+            ("overrides/Config/A.txt", b"first"),
+            ("overrides/config/a.TXT", b"second"),
+        ],
+    );
+    let inst = tmp.path().join("inst");
+    std::fs::create_dir(&inst).unwrap();
+    let err = extract_modpack_overrides(&pack, &["overrides/".into()], &inst).unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidParams);
+    assert_eq!(std::fs::read(inst.join("Config/A.txt")).unwrap(), b"first");
+}
+
+#[test]
+fn modrinth_remote_entries_require_a_supported_digest_and_preserve_url_order() {
+    use serde_json::json;
+    let dir = TempDir::new().unwrap();
+    let pack = dir.path().join("digest.mrpack");
+    let bmcl = "https://bmclapi2.bangbang93.com/mod.jar";
+    let official = "https://cdn.modrinth.com/data/p/mod.jar";
+    let mut index = json!({"dependencies": {"minecraft": "1.21.1"}, "files": [{
+        "path":"mods/mod.jar", "downloads":[bmcl, "http://ignored.example/mod.jar", official]
+    }]});
+    for hashes in [
+        None,
+        Some(json!({})),
+        Some(json!({"sha256":"a".repeat(64)})),
+        Some(json!({"sha512":"x".repeat(128), "sha1":"abc"})),
+    ] {
+        if let Some(hashes) = hashes {
+            index["files"][0]["hashes"] = hashes;
+        }
+        write_zip(
+            &pack,
+            &[("modrinth.index.json", index.to_string().as_bytes())],
+        );
+        assert_eq!(
+            parse_modpack_archive(&pack).unwrap_err().code,
+            ErrorCode::InvalidParams
+        );
+    }
+    for (key, len) in [("sha512", 128), ("sha1", 40)] {
+        index["files"][0]["hashes"] = json!({key:"a".repeat(len)});
+        write_zip(
+            &pack,
+            &[("modrinth.index.json", index.to_string().as_bytes())],
+        );
+        let file = parse_modpack_archive(&pack).unwrap().remote_files.remove(0);
+        assert_eq!(file.urls, [bmcl, official]);
+    }
+}

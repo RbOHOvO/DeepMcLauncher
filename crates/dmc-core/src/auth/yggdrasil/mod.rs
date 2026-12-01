@@ -325,6 +325,8 @@ fn launch_tokens(
         uuid: uuid.simple().to_string(),
         access_token: access_token.expose_secret().to_owned(),
         user_type: "mojang".to_owned(),
+        xuid: None,
+        client_id: None,
         extra_jvm_args,
     }
 }

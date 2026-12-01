@@ -1,16 +1,23 @@
-//! SQLite 回收区登记与中文 Mod 词典查询（含 FTS5 三元组搜索）。
+//! 回收区与中文词典记录类型，以及中文词典读取。市场搜索先查 FTS5，再用稳定的平台标识批量取回双语显示字段。
 
 use std::collections::HashMap;
 
-use rusqlite::{params, OptionalExtension, Row, TransactionBehavior};
+use rusqlite::{params, OptionalExtension, Row};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::AppDb;
 use crate::error::DmcResult;
 
-const TRASH_FIELDS: &str = "id, blob_filename, sha256, original_instance_id, original_rel_path,                             size_bytes, has_remote_source, created_at";
-const ZH_FIELDS: &str = "z.modrinth_slug, z.curseforge_id, z.mcmod_id, z.en_name, z.zh_name,                          z.aliases, z.updated_at";
+macro_rules! select_zh {
+    ($tail:literal) => {
+        concat!(
+            "SELECT z.modrinth_slug, z.curseforge_id, z.mcmod_id, z.en_name, ",
+            "z.zh_name, z.aliases, z.updated_at",
+            $tail
+        )
+    };
+}
 
 /// 回收区文件的持久化记录。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -74,162 +81,20 @@ pub struct ZhModSearchHit {
 }
 
 impl AppDb {
-    /// 登记一份已写入回收区的文件。
-    pub fn insert_trash_entry(&self, record: &TrashEntryRecord) -> DmcResult<()> {
-        self.conn()?.execute(
-            &format!("INSERT INTO trash_entries ({TRASH_FIELDS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)"),
-            params![
-                record.id,
-                record.blob_filename,
-                record.sha256,
-                record.original_instance_id,
-                record.original_rel_path,
-                record.size_bytes,
-                record.has_remote_source,
-                record.created_at,
-            ],
-        )?;
-        Ok(())
-    }
-
-    /// 查询具有指定指纹的最新回收记录。
-    pub fn find_trash_by_sha256(&self, sha256: &str) -> DmcResult<Option<TrashEntryRecord>> {
-        Ok(self.trash_by_sha256(sha256, 1)?.into_iter().next())
-    }
-
-    /// 按时间从新到旧列出回收记录。
-    pub fn list_trash_entries(&self) -> DmcResult<Vec<TrashEntryRecord>> {
-        self.query_trash("ORDER BY created_at DESC, id DESC", [])
-    }
-
-    /// 返回已登记回收文件的总大小。
-    pub fn total_trash_bytes(&self) -> DmcResult<u64> {
-        Ok(self.conn()?.query_row(
-            "SELECT COALESCE(SUM(size_bytes), 0) FROM trash_entries",
-            [],
-            |row| row.get(0),
-        )?)
-    }
-
-    /// 依次列出有远端来源、无远端来源的候选项，各组从最旧记录开始。
-    pub fn list_eviction_candidates(&self) -> DmcResult<Vec<TrashEntryRecord>> {
-        self.query_trash("ORDER BY has_remote_source DESC, created_at ASC", [])
-    }
-
-    /// 删除指定 ID 的回收记录，并返回该记录是否存在。
-    pub fn delete_trash_entry(&self, id: &str) -> DmcResult<bool> {
-        Ok(self
-            .conn()?
-            .execute("DELETE FROM trash_entries WHERE id = ?1", [id])?
-            != 0)
-    }
-
-    /// 列出同一指纹的回收副本，以便在最新副本缺损时检查其余记录。
-    pub(in crate::storage) fn trash_by_sha256(
-        &self,
-        sha256: &str,
-        limit: i64,
-    ) -> DmcResult<Vec<TrashEntryRecord>> {
-        self.query_trash(
-            "WHERE sha256 = ?1 ORDER BY created_at DESC, id DESC LIMIT ?2",
-            params![sha256, limit],
-        )
-    }
-
-    fn query_trash(
-        &self,
-        suffix: &str,
-        params: impl rusqlite::Params,
-    ) -> DmcResult<Vec<TrashEntryRecord>> {
-        let conn = self.conn()?;
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {TRASH_FIELDS} FROM trash_entries {suffix}"
-        ))?;
-        let rows = stmt.query_map(params, |r| {
-            Ok(TrashEntryRecord {
-                id: r.get(0)?,
-                blob_filename: r.get(1)?,
-                sha256: r.get(2)?,
-                original_instance_id: r.get(3)?,
-                original_rel_path: r.get(4)?,
-                size_bytes: r.get(5)?,
-                has_remote_source: r.get(6)?,
-                created_at: r.get(7)?,
-            })
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    }
-
-    /// 每 500 条提交一次，按 Modrinth slug 或 CurseForge ID 合并同一项目。
-    pub fn upsert_zh_mod_batch(&self, records: &[ZhModRecord]) -> DmcResult<usize> {
-        for chunk in records.chunks(500) {
-            let mut conn = self.conn()?;
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            {
-                let mut find = tx.prepare_cached(
-                    "SELECT rowid FROM zh_mod_index
-                     WHERE modrinth_slug = ?1 OR curseforge_id = ?2
-                     ORDER BY rowid LIMIT 1",
-                )?;
-                let mut update = tx.prepare_cached(
-                    "UPDATE zh_mod_index SET modrinth_slug = COALESCE(?1, modrinth_slug),
-                     curseforge_id = COALESCE(?2, curseforge_id), mcmod_id = COALESCE(?3, mcmod_id),
-                     en_name = ?4, zh_name = ?5, aliases = ?6, updated_at = ?7 WHERE rowid = ?8",
-                )?;
-                let mut insert = tx.prepare_cached(
-                    "INSERT INTO zh_mod_index
-                     (modrinth_slug, curseforge_id, mcmod_id, en_name, zh_name, aliases, updated_at)
-                     VALUES (?1,?2,?3,?4,?5,?6,?7)",
-                )?;
-                let mut remove_duplicates = tx.prepare_cached(
-                    "DELETE FROM zh_mod_index WHERE rowid != ?3
-                     AND (modrinth_slug = ?1 OR curseforge_id = ?2)",
-                )?;
-                for record in chunk {
-                    let id: Option<i64> = find
-                        .query_row(params![record.modrinth_slug, record.curseforge_id], |r| {
-                            r.get(0)
-                        })
-                        .optional()?;
-                    let fields = [
-                        &record.modrinth_slug as &dyn rusqlite::ToSql,
-                        &record.curseforge_id,
-                        &record.mcmod_id,
-                        &record.en_name,
-                        &record.zh_name,
-                        &record.aliases,
-                        &record.updated_at,
-                    ];
-                    if let Some(id) = id {
-                        let [a, b, c, d, e, f, g] = fields;
-                        update.execute([a, b, c, d, e, f, g, &id])?;
-                        remove_duplicates.execute(params![
-                            record.modrinth_slug,
-                            record.curseforge_id,
-                            id
-                        ])?;
-                    } else {
-                        insert.execute(fields)?;
-                    }
-                }
-            }
-            tx.commit()?;
-        }
-        Ok(records.len())
-    }
-
     /// 搜索中文词典，三个及以上字符走 FTS5，一至两个字符走字面子串查询。
     pub fn search_zh_mods(&self, query: &str, limit: usize) -> DmcResult<Vec<ZhModSearchHit>> {
         let trimmed = query.trim();
         if trimmed.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
-        let (pattern, clause) = if trimmed.chars().count() >= 3 {
+        let (pattern, sql) = if trimmed.chars().nth(2).is_some() {
             (
                 format!("\"{}\"", trimmed.replace('"', "\"\"")),
-                ", bm25(zh_mod_fts, 10.0, 5.0, 2.0) AS score
+                select_zh!(
+                    ", bm25(zh_mod_fts, 10.0, 5.0, 2.0) AS score
                  FROM zh_mod_fts JOIN zh_mod_index z ON z.rowid = zh_mod_fts.rowid
-                 WHERE zh_mod_fts MATCH ?1 ORDER BY score, z.rowid",
+                 WHERE zh_mod_fts MATCH ?1 ORDER BY score, z.rowid LIMIT ?2"
+                ),
             )
         } else {
             let mut pattern = String::from("%");
@@ -242,12 +107,12 @@ impl AppDb {
             pattern.push('%');
             (
                 pattern,
-                ", 0.0 FROM zh_mod_index z WHERE z.zh_name LIKE ?1 ESCAPE '\\'
-                 OR z.aliases LIKE ?1 ESCAPE '\\' OR z.en_name LIKE ?1 ESCAPE '\\' ORDER BY z.rowid",
+                select_zh!(", 0.0 FROM zh_mod_index z WHERE z.zh_name LIKE ?1 ESCAPE '\\'
+                 OR z.aliases LIKE ?1 ESCAPE '\\' OR z.en_name LIKE ?1 ESCAPE '\\' ORDER BY z.rowid LIMIT ?2"),
             )
         };
         let conn = self.conn()?;
-        let mut stmt = conn.prepare_cached(&format!("SELECT {ZH_FIELDS}{clause} LIMIT ?2"))?;
+        let mut stmt = conn.prepare_cached(sql)?;
         let rows = stmt.query_map(
             params![pattern, i64::try_from(limit).unwrap_or(i64::MAX)],
             |r| {
@@ -271,17 +136,60 @@ impl AppDb {
     pub fn zh_mod_count(&self) -> DmcResult<usize> {
         Ok(self
             .conn()?
-            .query_row("SELECT COUNT(*) FROM zh_mod_index", [], |r| r.get(0))?)
+            .prepare_cached("SELECT COUNT(*) FROM zh_mod_index")?
+            .query_row([], |r| r.get(0))?)
+    }
+
+    /// 返回词典中已关联 CurseForge 编号的词条数。
+    pub fn zh_mod_curseforge_count(&self) -> DmcResult<usize> {
+        Ok(self
+            .conn()?
+            .prepare_cached("SELECT COUNT(*) FROM zh_mod_index WHERE curseforge_id IS NOT NULL")?
+            .query_row([], |r| r.get(0))?)
+    }
+
+    /// 在单次 SQLite 查询中按前缀和标识取出一批未过期的缓存值。
+    pub(crate) fn cache_values_by_id(
+        &self,
+        prefix: &str,
+        ids: &[&str],
+    ) -> DmcResult<HashMap<String, String>> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT ids.value, kv.value FROM json_each(?1) ids
+            JOIN cache_kv kv ON kv.key = (?2 || ids.value)
+            WHERE kv.expires_at IS NULL OR kv.expires_at > unixepoch()",
+        )?;
+        let rows = stmt.query_map(params![serde_json::to_string(ids)?, prefix], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// 用 Modrinth slug 精确查找词条。
     pub fn lookup_zh_mod_by_slug(&self, slug: &str) -> DmcResult<Option<ZhModRecord>> {
         let conn = self.conn()?;
-        let mut statement = conn.prepare_cached(&format!(
-            "SELECT {ZH_FIELDS} FROM zh_mod_index z
+        let mut statement = conn.prepare_cached(select_zh!(
+            " FROM zh_mod_index z
              WHERE z.modrinth_slug = ?1 ORDER BY z.rowid LIMIT 1"
         ))?;
         Ok(statement.query_row([slug], read_zh).optional()?)
+    }
+
+    /// 用 CurseForge 项目编号精确查找词条。
+    pub fn lookup_zh_mod_by_curseforge_id(
+        &self,
+        curseforge_id: i64,
+    ) -> DmcResult<Option<ZhModRecord>> {
+        let conn = self.conn()?;
+        let mut statement = conn.prepare_cached(select_zh!(
+            " FROM zh_mod_index z
+             WHERE z.curseforge_id = ?1 ORDER BY z.rowid LIMIT 1"
+        ))?;
+        Ok(statement.query_row([curseforge_id], read_zh).optional()?)
     }
 
     /// 一次批查页面内的所有 slug，重复词条选择最小 rowid，保持与单查一致。
@@ -294,14 +202,35 @@ impl AppDb {
         }
         let conn = self.conn()?;
         // 以一个 JSON 数组绑定整个页，SQL 文本固定，可复用语句且不受参数个数限制。
-        let mut statement = conn.prepare_cached(&format!(
-            "SELECT {ZH_FIELDS} FROM zh_mod_index z WHERE z.rowid IN (
+        let mut statement = conn.prepare_cached(select_zh!(
+            " FROM zh_mod_index z WHERE z.rowid IN (
                 SELECT MIN(rowid) FROM zh_mod_index
                 WHERE modrinth_slug IN (SELECT value FROM json_each(?1))
                 GROUP BY modrinth_slug)"
         ))?;
         let rows = statement.query_map([serde_json::to_string(slugs)?], |row| {
             Ok((row.get(0)?, read_zh(row)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// 一次批查页面内的所有 CurseForge 项目编号，重复词条选择最小 rowid。
+    pub(crate) fn lookup_zh_mods_by_curseforge_id(
+        &self,
+        ids: &[i64],
+    ) -> DmcResult<HashMap<i64, ZhModRecord>> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let conn = self.conn()?;
+        let mut statement = conn.prepare_cached(select_zh!(
+            " FROM zh_mod_index z WHERE z.rowid IN (
+                SELECT MIN(rowid) FROM zh_mod_index
+                WHERE curseforge_id IN (SELECT value FROM json_each(?1))
+                GROUP BY curseforge_id)"
+        ))?;
+        let rows = statement.query_map([serde_json::to_string(ids)?], |row| {
+            Ok((row.get(1)?, read_zh(row)?))
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }

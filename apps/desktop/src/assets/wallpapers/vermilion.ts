@@ -7,6 +7,7 @@ export default `
     <path d="M35 34H520 M172 7V53 M172 252V647 M770 643H896 M801 631V657" fill="none" stroke="var(--sculpt-draft)" stroke-width="1.2"/>
     <path d="M68 261H156V442L68 530Z" fill="url(#hero-hatch-vermilion)"/>
   </g>
+  <g transform="translate(23.4 43.7) scale(0.935)">
   <g class="sc-layer" data-axis="y" data-depth="2" data-plate="constructivist-wedges">
     <path d="M266 586 494 6H714Z" fill="var(--sig)"/>
     <path d="M266 586 714 6H790Z" fill="var(--wp-dark)" class="wp-rim"/>
@@ -116,5 +117,6 @@ export default `
       <path d="M-20 11.55 0 23.1V46.2L-20 34.65Z" fill="var(--sig)" class="nether-fragment"/>
       <path d="M0 23.1 20 11.55V34.65L0 46.2Z" fill="var(--wp-light)" class="nether-fragment"/>
     </g></g>
+  </g>
   </g>
 `;

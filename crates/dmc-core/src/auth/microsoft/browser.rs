@@ -16,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 use url::{form_urlencoded, Url};
 use zeroize::Zeroizing;
 
-use super::token_chain::OAuthError;
+use super::token_errors::OAuthError;
 use super::{MicrosoftAuthProvider, MicrosoftLoginOutcome, SCOPE};
 use crate::auth::cancellable;
 use crate::error::{DmcError, DmcResult};
@@ -68,6 +68,7 @@ impl MicrosoftAuthProvider {
             ("code_challenge_method", "S256"),
             ("code_challenge", &challenge),
             ("state", state.expose_secret()),
+            ("prompt", "select_account"),
         ]);
 
         Ok(MicrosoftBrowserLogin {
@@ -239,9 +240,30 @@ fn invalid_callback() -> DmcError {
 }
 
 async fn reply(stream: &mut TcpStream, status: &str, message: &str) {
+    let ok = status.starts_with("200");
+    let accent = if ok { "#2E5BFF" } else { "#C53030" };
+    let title = if ok {
+        "微软授权已收到"
+    } else {
+        "微软授权未完成"
+    };
+    let sub = if ok {
+        "可以关闭此标签页，返回 DeepMinecraft 查看账号状态。"
+    } else {
+        message
+    };
+    let html = format!(
+        "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><title>{title} · DeepMinecraft</title>\
+         <style>body{{margin:0;min-height:100vh;display:grid;place-items:center;background:#F4F0E8;color:#151413;\
+         font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Segoe UI',sans-serif}}\
+         main{{max-width:420px;padding:28px 30px;background:#FAF7F1;border:1.5px solid #151413;border-top:4px solid {accent};border-radius:6px}}\
+         .k{{font:700 11px/1 ui-monospace,monospace;letter-spacing:.12em;color:{accent};margin-bottom:10px}}\
+         h1{{margin:0 0 8px;font-size:21px;font-weight:800}}p{{margin:0;font-size:14px;line-height:1.6;color:#58544E}}</style></head>\
+         <body><main><div class=\"k\">DEEPMINECRAFT · MICROSOFT AUTH</div><h1>{title}</h1><p>{sub}</p></main></body></html>"
+    );
     let response = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{message}",
-        message.len(),
+        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+        html.len(),
     );
     let _ = timeout(CONNECTION_TIMEOUT, stream.write_all(response.as_bytes())).await;
 }

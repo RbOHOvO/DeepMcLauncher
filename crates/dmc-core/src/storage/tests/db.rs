@@ -29,10 +29,23 @@ fn migration_creates_all_tables_pragmas_and_search_triggers() -> DmcResult<()> {
     );
     let settings = conn.query_row(
         "SELECT (SELECT * FROM pragma_journal_mode), (SELECT * FROM pragma_synchronous),
-         (SELECT * FROM pragma_foreign_keys), (SELECT * FROM pragma_busy_timeout), (SELECT * FROM pragma_user_version)",
-         [], |r| Ok((r.get::<_,String>(0)?,r.get::<_,i32>(1)?,r.get::<_,bool>(2)?,r.get::<_,i32>(3)?,r.get::<_,i32>(4)?)),
+         (SELECT * FROM pragma_foreign_keys), (SELECT * FROM pragma_busy_timeout),
+         (SELECT * FROM pragma_user_version), (SELECT * FROM pragma_temp_store),
+         (SELECT * FROM pragma_cache_size)",
+        [],
+        |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i32>(1)?,
+                r.get::<_, bool>(2)?,
+                r.get::<_, i32>(3)?,
+                r.get::<_, i32>(4)?,
+                r.get::<_, i32>(5)?,
+                r.get::<_, i32>(6)?,
+            ))
+        },
     )?;
-    assert_eq!(settings, ("wal".into(), 2, true, 5000, 2));
+    assert_eq!(settings, ("wal".into(), 2, true, 5000, 3, 2, -16384));
     let search = |term| {
         conn.query_row(
             "SELECT count(*) FROM zh_mod_fts WHERE zh_mod_fts MATCH ?1",
@@ -50,7 +63,7 @@ fn migration_creates_all_tables_pragmas_and_search_triggers() -> DmcResult<()> {
     drop(conn);
     drop(db);
     let newer = Connection::open(&path)?;
-    newer.pragma_update(None, "user_version", 3)?;
+    newer.pragma_update(None, "user_version", 4)?;
     drop(newer);
     assert!(AppDb::open(&path).is_err());
     Ok(())
@@ -75,6 +88,7 @@ fn migration_v1_to_v2_adds_exit_outcome_columns_and_persists_them() -> DmcResult
                  started_at INTEGER NOT NULL,
                  updated_at INTEGER NOT NULL
              );
+             CREATE TABLE trash_entries(id TEXT PRIMARY KEY, sha256 TEXT, blob_filename TEXT);
              CREATE TABLE cache_kv (key TEXT PRIMARY KEY, value TEXT NOT NULL, expires_at INTEGER);
              INSERT INTO active_runs (run_id, instance_id, is_clone, clone_id, state, pid, started_at, updated_at)
              VALUES ('legacy_run', 'inst_1', 1, 'clone_a', 'EXITED', 99, 100, 100);
@@ -225,12 +239,32 @@ fn unverified_starting_pid_stays_busy_until_exited_and_get_run_queries_by_id() -
     assert_eq!(row.pid, Some(4242));
     assert_eq!(row.proc_start_time_ns, None);
 
-    // Reconcile MUST keep unverified STARTING (proc_start_time_ns = None) busy (A3).
-    db.reconcile_active_runs()?;
+    db.reconcile_observations(db.list_non_exited_runs()?, |_| ProcessIdentity::Unknown)?;
+    db.reconcile_observations(db.list_non_exited_runs()?, |_| {
+        ProcessIdentity::Started(123)
+    })?;
     let still_starting = db.get_run("run_unknown_birth")?.expect("run exists");
     assert_eq!(still_starting.state, RunState::Starting);
 
-    db.mark_run_exited("run_unknown_birth")?;
+    // A later PID attachment must survive a stale Gone observation.
+    let previous = db.list_non_exited_runs()?;
+    db.record_run_starting_pid("run_unknown_birth", 4243)?;
+    db.reconcile_observations(previous, |_| ProcessIdentity::Gone)?;
+    assert_eq!(db.list_non_exited_runs()?.len(), 1);
+    db.reconcile_observations(db.list_non_exited_runs()?, |_| ProcessIdentity::Gone)?;
+    db.insert_run_starting("legacy_running", "inst_1", None)?;
+    db.record_run_starting_pid("legacy_running", 4244)?;
+    db.conn()?.execute(
+        "UPDATE active_runs SET state='RUNNING' WHERE run_id='legacy_running'",
+        [],
+    )?;
+    db.reconcile_observations(db.list_non_exited_runs()?, |_| ProcessIdentity::Unknown)?;
+    assert_eq!(
+        db.get_run("legacy_running")?.unwrap().state,
+        RunState::Running
+    );
+    db.reconcile_observations(db.list_non_exited_runs()?, |_| ProcessIdentity::Gone)?;
+    assert!(db.list_active_for_instance("inst_1")?.is_empty());
     let finished = db.get_run("run_unknown_birth")?.expect("run exists");
     assert_eq!(finished.state, RunState::Exited);
     assert!(db.get_run("missing_run")?.is_none());
@@ -267,7 +301,7 @@ fn detached_stop_rejects_subsecond_mismatch_without_signaling() {
 
 #[cfg(unix)]
 #[test]
-fn detached_stop_signals_exact_native_process_identity() {
+fn detached_stop_requires_an_identity_bound_signal_handle() {
     use crate::mc::launcher::process_identity::query_proc_start_time_ns;
     use std::process::Command;
     use std::time::Duration;
@@ -289,11 +323,21 @@ fn detached_stop_signals_exact_native_process_identity() {
     db.mark_run_running("detached-stop", child.id(), start)
         .unwrap();
     let result = db.stop_detached_run("detached-stop", Duration::from_secs(1));
-    if result.is_err() {
+    #[cfg(not(target_os = "linux"))]
+    assert!(result.is_err());
+    if let Err(error) = result {
+        let alive = child.try_wait().unwrap().is_none();
         let _ = child.kill();
+        child.wait().unwrap();
+        assert!(alive);
+        assert_eq!(error.code, crate::ErrorCode::Conflict);
+        assert_eq!(
+            db.get_run("detached-stop").unwrap().unwrap().state,
+            RunState::Running
+        );
+        return;
     }
     child.wait().unwrap();
-    result.unwrap();
     let run = db.get_run("detached-stop").unwrap().unwrap();
     assert_eq!(run.state, RunState::Exited);
     assert!(run.stopped_by_user);
@@ -333,4 +377,54 @@ fn open_run_query_uses_partial_index_after_existing_db_upgrade() -> DmcResult<()
         assert_eq!(db.list_non_exited_runs()?[0].run_id, "live");
     }
     Ok(())
+}
+
+#[test]
+fn lease_recovery_removes_only_owners_uncommitted_or_exited_runs_in_original_root() -> DmcResult<()>
+{
+    use crate::storage::FsPaths;
+    let temp = tempdir()?;
+    let paths = FsPaths::from_roots(temp.path().join("app"), temp.path().join("data"));
+    paths.ensure_app_dirs()?;
+    let owner = AppDb::open_for_paths(&paths)?;
+    for run in ["uncommitted", "exited", "unknown"] {
+        owner.insert_run_starting(run, "inst", None)?;
+    }
+    // Model both sides of the filesystem/SQLite crash boundary.
+    owner
+        .conn()?
+        .execute("DELETE FROM active_runs WHERE run_id = 'uncommitted'", [])?;
+    owner.conn()?.execute(
+        "UPDATE active_runs SET state = 'EXITED' WHERE run_id = 'exited'",
+        [],
+    )?;
+    drop(owner);
+
+    let directory = paths.data_root.join(".dmc-locks/runs/inst");
+    let foreign = FsPaths::from_roots(temp.path().join("foreign"), &paths.data_root);
+    foreign.ensure_app_dirs()?;
+    let other_app = AppDb::open_for_paths(&foreign)?;
+    assert!(directory.join("uncommitted.lease").is_file());
+    assert!(directory.join("exited.lease").is_file());
+
+    let elsewhere = FsPaths::from_roots(&paths.app_dir, temp.path().join("other-data"));
+    drop(AppDb::open_for_paths(&elsewhere)?);
+    assert!(!elsewhere
+        .data_root
+        .join(".dmc-locks/runs/inst/unknown.lease")
+        .exists());
+    assert!(directory.join("unknown.lease").is_file());
+    let owner = AppDb::open_for_paths(&paths)?;
+    assert!(!directory.join("uncommitted.lease").exists());
+    assert!(!directory.join("exited.lease").exists());
+    assert!(directory.join("unknown.lease").is_file());
+    assert_eq!(
+        other_app
+            .require_shared_idle("inst", false)
+            .unwrap_err()
+            .code,
+        crate::ErrorCode::InstanceBusy
+    );
+    owner.mark_run_exited("unknown")?;
+    other_app.require_shared_idle("inst", false)
 }

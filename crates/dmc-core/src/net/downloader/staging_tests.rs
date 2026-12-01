@@ -112,6 +112,17 @@ async fn downloader_rejects_symlink_parents_and_checkpoints() {
     ));
     assert!(!outside.path().join("subdir").exists());
 
+    // Red-team `#140`: even if `outside/cache` (or `pool` / `.dmc`) exists as a real directory,
+    // an intermediate symlink `link -> outside` MUST still be rejected with `SandboxViolation`!
+    fs::create_dir_all(outside.path().join("cache"))
+        .await
+        .unwrap();
+    assert!(matches!(
+        bind_destination(&dir.path().join("link/cache/file.jar")).await,
+        Err(error) if error.code == ErrorCode::SandboxViolation
+    ));
+    assert!(!outside.path().join("cache/file.jar").exists());
+
     let secret = outside.path().join("secret");
     fs::write(&secret, b"unchanged").await.unwrap();
     let target = bind_destination(&dir.path().join("file.jar"))
@@ -247,5 +258,88 @@ async fn publishing_refuses_substituted_stage_inode() {
             .unwrap()
             .count(),
         2
+    );
+}
+
+#[tokio::test]
+async fn explicit_pack_mirror_token_is_cancelled_and_selection_advances_in_manifest_order() {
+    use super::DownloadPlan;
+    use std::collections::HashSet;
+
+    let registry = MirrorRegistry::default();
+    let first = "https://bmclapi2.bangbang93.com/mod.jar";
+    let second = "https://cdn.modrinth.com/data/p/mod.jar";
+    let third = "https://cdn2.example.org/mod.jar";
+    let mut base = item("mod.jar".into(), b"unused");
+    base.url = first.into();
+    let plan = DownloadPlan {
+        item: base,
+        fallback_urls: vec![second.into(), third.into()],
+        sha512: None,
+    };
+    let mut attempted = HashSet::new();
+    let (mirror, url) = plan
+        .next_candidate(&registry, &registry.active_snapshots(), &attempted)
+        .unwrap();
+    assert_eq!((mirror.mirror.id(), url.as_str()), ("bmclapi", first));
+    registry.set_mirror_enabled("bmclapi", false);
+    assert!(mirror.cancel_token.is_cancelled());
+    let (mirror, url) = plan
+        .next_candidate(&registry, &registry.active_snapshots(), &attempted)
+        .unwrap();
+    assert_eq!((mirror.mirror.id(), url.as_str()), ("mojang", second));
+    attempted.insert((mirror.mirror.id(), url));
+    assert_eq!(
+        plan.next_candidate(&registry, &registry.active_snapshots(), &attempted)
+            .unwrap()
+            .1,
+        third
+    );
+}
+
+#[tokio::test]
+async fn pack_sha512_is_verified_before_reusing_or_publishing_a_staged_file() {
+    use super::DownloadPlan;
+    use sha2::Sha512;
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("pack.jar");
+    let mut base = item(dest.clone(), b"good");
+    base.hash = None;
+    let mut plan = DownloadPlan {
+        item: base,
+        fallback_urls: vec![],
+        sha512: Some(hex::encode(Sha512::digest(b"good"))),
+    };
+    let mut staged =
+        fs::File::from_std(std::fs::File::create_new(dir.path().join("stage")).unwrap());
+    staged.write_all(b"evil").await.unwrap();
+    staged.flush().await.unwrap();
+    let staged = fs::File::open(dir.path().join("stage")).await.unwrap();
+    assert!(!super::verify::verify_staged_file(&plan, &staged, 4, None)
+        .await
+        .unwrap());
+    assert!(!dest.exists());
+    fs::write(&dest, b"evil").await.unwrap();
+    let target = bind_destination(&dest).await.unwrap();
+    assert_eq!(
+        super::verify::matching_destination_size(target.clone(), &plan)
+            .await
+            .unwrap(),
+        None
+    );
+    fs::write(&dest, b"good").await.unwrap();
+    assert_eq!(
+        super::verify::matching_destination_size(target, &plan)
+            .await
+            .unwrap(),
+        Some(4)
+    );
+    plan.sha512 = None;
+    let expected = hex::encode(sha1::Sha1::digest(b"good"));
+    plan.item.hash = Some(HashSpec::Sha1(expected.clone()));
+    assert!(
+        !super::verify::verify_staged_file(&plan, &staged, 4, Some(&expected))
+            .await
+            .unwrap()
     );
 }

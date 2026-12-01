@@ -1,5 +1,6 @@
 //! 真实文件系统上的存档扫描、备份、还原回滚与安全边界测试。
 
+use std::fs::File;
 use std::io::Write;
 use zip::{write::SimpleFileOptions, ZipWriter};
 
@@ -102,8 +103,11 @@ fn backs_up_restores_and_preserves_overwritten_world() {
         backup_save(root, "Original", Some(&custom))
             .unwrap()
             .backup_path
-            .parent(),
-        Some(custom.canonicalize().unwrap().as_path())
+            .parent()
+            .unwrap()
+            .canonicalize()
+            .unwrap(),
+        custom.canonicalize().unwrap()
     );
     assert_no_staging(root);
 }
@@ -212,54 +216,6 @@ fn rejects_archive_escape_and_links_without_touching_existing_save() {
 }
 
 #[test]
-fn list_saves_recovers_displaced_world_with_or_without_staging() {
-    for staged_present in [true, false] {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path();
-        let id = Ulid::new();
-        let staged = format!(".restore-staging-{id}");
-        let displaced = format!(".restore-previous-{id}");
-        world(root, &displaced, b"original");
-        if staged_present {
-            world(root, &staged, b"restored");
-        }
-        let journal = root.join(".dmc/pending_save_restore.json");
-        fs::create_dir(journal.parent().unwrap()).unwrap();
-        fs::write(
-            &journal,
-            serde_json::to_vec(&serde_json::json!({
-                "world_name": "World",
-                "displaced_name": displaced,
-                "staged_name": staged,
-                "phase": "Displacing",
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-
-        let saves = list_saves(root).unwrap();
-        assert_eq!(
-            saves
-                .iter()
-                .map(|world| world.name.as_str())
-                .collect::<Vec<_>>(),
-            ["World"]
-        );
-        let expected: &[u8] = if staged_present {
-            b"restored"
-        } else {
-            b"original"
-        };
-        assert_eq!(
-            fs::read(root.join("saves/World/level.dat")).unwrap(),
-            expected
-        );
-        assert_no_staging(root);
-        assert!(!journal.exists());
-    }
-}
-
-#[test]
 fn rejects_oversized_zip_entry_and_cleans_failed_backup() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
@@ -330,80 +286,46 @@ fn rejects_duplicate_central_directory_names_before_extraction() {
 }
 
 #[test]
-fn staging_restore_recovery_cleans_partial_tree_and_preserves_world() {
+fn parallel_save_scan_sorts_worlds_and_ignores_nested_marker_files() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
-    let original = world(root, "Original", b"original");
-    let journal = recovery::SaveRestoreJournal::new("Original", Ulid::new());
-    journal.begin(root).unwrap();
-    let staging = root
-        .join("saves")
-        .join(journal.staged_name)
-        .join("region/nested");
-    fs::create_dir_all(&staging).unwrap();
-    fs::write(staging.join("unfinished.mca"), b"partial").unwrap();
-    let saves = list_saves(root).unwrap();
-    assert_eq!(saves.len(), 1);
-    assert_eq!(saves[0].name, "Original");
-    assert_eq!(fs::read(original.join("level.dat")).unwrap(), b"original");
-    assert_no_staging(root);
-    assert!(!root.join(".dmc/pending_save_restore.json").exists());
-}
 
-#[cfg(unix)]
-#[test]
-fn staging_restore_recovery_rejects_link_children() {
-    use std::os::unix::fs::symlink;
-
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
-    let original = world(root, "Original", b"original");
-    let journal = recovery::SaveRestoreJournal::new("Original", Ulid::new());
-    journal.begin(root).unwrap();
-    let stage = root.join("saves").join(journal.staged_name);
-    fs::create_dir(&stage).unwrap();
-    symlink(&original, stage.join("link")).unwrap();
-    assert!(list_saves(root).is_err());
-    assert_eq!(fs::read(original.join("level.dat")).unwrap(), b"original");
-}
-
-#[cfg(unix)]
-#[test]
-fn save_recovery_and_publish_reject_linked_saves_and_instance_root() {
-    use std::os::unix::fs::symlink;
-
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().join("instance");
-    let outside = temp.path().join("outside");
-    fs::create_dir(&root).unwrap();
-    fs::create_dir(&outside).unwrap();
-    let restore = recovery::SaveRestoreJournal::new("World", Ulid::new());
-    let journal = restore.begin(&root).unwrap();
-    let staged = outside.join(&restore.staged_name);
-    fs::create_dir(&staged).unwrap();
-    let marker = staged.join("level.dat");
-    fs::write(&marker, b"outside").unwrap();
-    let saves = root.join("saves");
-    symlink(&outside, &saves).unwrap();
-    let alias = temp.path().join("alias");
-    symlink(&root, &alias).unwrap();
-
-    for via in [&root, &alias] {
-        assert_eq!(
-            recover_pending_save_restore(via).unwrap_err().code,
-            ErrorCode::SandboxViolation
-        );
+    for (name, bytes) in [
+        ("zeta", b"123456".as_slice()),
+        ("alpha", b"1".as_slice()),
+        ("delta", b"1234".as_slice()),
+        ("beta", b"12".as_slice()),
+        ("gamma", b"123".as_slice()),
+    ] {
+        let dir = world(root, name, bytes);
+        fs::create_dir_all(dir.join("region")).unwrap();
+        fs::write(dir.join("region/r.0.0.mca"), b"chunk").unwrap();
+        if name == "beta" {
+            fs::write(dir.join("session.lock"), b"lock").unwrap();
+        }
     }
-    let mut extracting = true;
+    // 创建一个仅在深层子目录有 level.dat / session.lock / icon.png 的目录，验证不会误判为顶层标志文件。
+    let nested_only = root.join("saves/epsilon");
+    fs::create_dir_all(nested_only.join("region")).unwrap();
+    fs::write(nested_only.join("region/level.dat"), b"nested").unwrap();
+    fs::write(nested_only.join("region/session.lock"), b"nested").unwrap();
+    fs::write(nested_only.join("region/icon.png"), b"nested").unwrap();
+
+    let saves = list_saves(root).unwrap();
+    let names: Vec<&str> = saves.iter().map(|s| s.name.as_str()).collect();
     assert_eq!(
-        restore
-            .publish(&saves, &journal, false, &mut extracting)
-            .unwrap_err()
-            .code,
-        ErrorCode::SandboxViolation
+        names,
+        ["alpha", "beta", "delta", "epsilon", "gamma", "zeta"]
     );
-    assert!(extracting);
-    assert!(root.join(".dmc/pending_save_restore.json").is_file());
-    assert_eq!(fs::read(marker).unwrap(), b"outside");
-    assert!(!outside.join("World").exists());
+    let beta = saves.iter().find(|s| s.name == "beta").unwrap();
+    assert!(beta.has_level_dat && beta.has_session_lock);
+    assert_eq!(beta.size_bytes, 2 + 5 + 4);
+    let epsilon = saves.iter().find(|s| s.name == "epsilon").unwrap();
+    assert!(!epsilon.has_level_dat);
+    assert!(!epsilon.has_session_lock);
+    assert!(epsilon.icon_data_url.is_none());
+    assert_eq!(epsilon.size_bytes, 18);
 }
+
+#[path = "saves_recovery_tests.rs"]
+mod recovery_tests;

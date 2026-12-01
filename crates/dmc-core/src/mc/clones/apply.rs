@@ -102,7 +102,8 @@ pub async fn apply_clone(
     let clone_guard = InstanceLockManager
         .acquire_for_clone(&req.clone_id, &db)
         .await?;
-    let (_, state) = load_state(data_root, &req.clone_id)?;
+    let (root, state) = load_state(data_root, &req.clone_id)?;
+    super::bisect::require_inactive(&root)?;
     let id = state.meta.source_instance_id;
     let instance_guard = InstanceLockManager.acquire_for_write(&id, &db).await?;
     let data_root = data_root.to_owned();

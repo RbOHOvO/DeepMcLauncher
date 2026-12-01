@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use crate::error::{DmcError, DmcResult};
+use crate::storage::paths::is_symlink_or_reparse;
 use crate::storage::validate_id;
 use crate::types::{ActiveRunRecord, RunState};
 
@@ -50,7 +51,7 @@ pub(super) fn instance_metadata(
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
-        if is_link(&meta) {
+        if is_symlink_or_reparse(&meta) {
             return Ok(None);
         }
         if parts.peek().is_none() {
@@ -99,7 +100,10 @@ pub(super) fn open_instance_file(root: &Path, relative: &Path) -> io::Result<Opt
             return Ok(None);
         }
     }
-    if !after.is_file() || is_link(&after) || instance_metadata(root, relative, false)?.is_none() {
+    if !after.is_file()
+        || is_symlink_or_reparse(&after)
+        || instance_metadata(root, relative, false)?.is_none()
+    {
         return Ok(None);
     }
     match path.canonicalize() {
@@ -110,7 +114,7 @@ pub(super) fn open_instance_file(root: &Path, relative: &Path) -> io::Result<Opt
     }
 }
 
-fn recent_files(
+pub(super) fn recent_files(
     root: &Path,
     dirs: &[&str],
     limit: usize,
@@ -297,21 +301,10 @@ pub(super) fn sources(
 /// 校验根目录并生成规范路径。
 pub(super) fn instance_root(path: &Path) -> DmcResult<PathBuf> {
     let metadata = fs::symlink_metadata(path)?;
-    if !metadata.is_dir() || is_link(&metadata) {
+    if !metadata.is_dir() || is_symlink_or_reparse(&metadata) {
         return Err(DmcError::sandbox_violation("Invalid crash evidence root"));
     }
     Ok(path.canonicalize()?)
-}
-
-/// 识别软链和 Windows 重解析点。
-fn is_link(metadata: &Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        metadata.file_attributes() & 0x400 != 0
-    }
-    #[cfg(not(windows))]
-    metadata.file_type().is_symlink()
 }
 
 /// 设置 macOS 的不跟随软链和非阻塞标记。

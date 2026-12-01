@@ -142,7 +142,6 @@ async fn populate_mojang_staging(
             if let Some(parent) = target_path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            let _ = std::fs::remove_file(&target_path);
             std::os::unix::fs::symlink(&link_target, &target_path)?;
         }
         #[cfg(not(unix))]

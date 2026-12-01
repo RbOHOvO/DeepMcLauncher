@@ -1,5 +1,6 @@
 //! 分析和导出正式实例的崩溃证据，核对运行记录归属。
 
+use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use super::AppCore;
@@ -8,6 +9,7 @@ use crate::content::crash::{
     CrashBundleExportResult, CrashBundleRequest, ModPackageMapping,
 };
 use crate::content::inspector::{inspect_instance, InspectionReport};
+use crate::security::{RedactionExit, Redactor};
 use crate::storage::{validate_id, AppDb};
 use crate::types::ActiveRunRecord;
 use crate::{DmcError, DmcResult};
@@ -110,4 +112,31 @@ fn crash_input(
             })
             .collect(),
     }
+}
+
+pub(super) fn read_redacted_tail(
+    file: File,
+    lines: usize,
+    redactor: &Redactor,
+) -> DmcResult<Vec<String>> {
+    const MAX_BYTES: u64 = 2 * 1024 * 1024;
+    let mut text = Vec::new();
+    crate::content::crash::log_text::write_redacted_lines(
+        file,
+        &mut text,
+        MAX_BYTES,
+        true,
+        redactor,
+        RedactionExit::GameLog,
+    )?;
+    let text =
+        String::from_utf8(text).map_err(|_| DmcError::internal("Decoded game log is not UTF-8"))?;
+    let mut tail = text
+        .lines()
+        .rev()
+        .take(lines.min(5000))
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    tail.reverse();
+    Ok(tail)
 }

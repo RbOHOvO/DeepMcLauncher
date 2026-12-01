@@ -1,6 +1,11 @@
 //! 离线联合诊断、堆栈反查与崩溃导出共用的有界证据采集。
 
 mod bundle;
+mod launcher_log;
+mod log_groups;
+pub(crate) use launcher_log::export_with_launcher_log;
+pub(crate) use log_groups::trial_groups;
+pub use log_groups::{diagnostic_groups, GroupedDiagnostics, LogDiagnosticGroup};
 /// 日志安全解码与脱敏。
 pub(crate) mod log_text;
 mod rules;
@@ -118,7 +123,8 @@ pub(crate) fn analyze_crash_for_run(
             ToolResult,
         )?;
         texts.push(Evidence {
-            text: String::from_utf8(text).expect("redacted UTF-8"),
+            text: String::from_utf8(text)
+                .unwrap_or_else(|e| String::from_utf8_lossy(&e.into_bytes()).into_owned()),
             native_report: source.native,
         });
     }
@@ -133,7 +139,8 @@ pub(crate) fn analyze_crash_for_run(
         let mut text = Vec::new();
         redact_lines(tail, &mut text, true, redactor, ToolResult)?;
         texts.push(Evidence {
-            text: String::from_utf8(text).expect("redacted UTF-8"),
+            text: String::from_utf8(text)
+                .unwrap_or_else(|e| String::from_utf8_lossy(&e.into_bytes()).into_owned()),
             native_report: false,
         });
     }
@@ -190,6 +197,9 @@ fn suspects(
                 })
                 .or_insert(Some(owner));
         }
+    }
+    if owners.is_empty() {
+        return Vec::new();
     }
     let mut hits: BTreeMap<Owner<'_>, BTreeSet<&str>> = BTreeMap::new();
     for line in texts.iter().flat_map(|source| source.text.lines()) {

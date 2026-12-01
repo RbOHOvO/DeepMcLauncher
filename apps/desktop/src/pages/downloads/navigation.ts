@@ -1,10 +1,9 @@
-/** 保存跨页跳转时要打开的下载分区，支持从任意页面（含下载页内）实时直达导入整合包等子页签。 */
-import type { DownloadTab } from "./dlMeta";
+//! 保存跨页跳转时要打开的下载分区，支持从任意页面（含下载页内）实时直达导入整合包等子页签。
 
 export type Category = "mod" | "shader" | "resourcepack" | "datapack" | "modpack";
 
-let pendingDestination: DownloadTab | null = null;
-let prefillInstance = false;
+type Destination = { tab: Category; prefillTarget: boolean; query: string } | { tab: "import" };
+let pendingDestination: Destination | null = null;
 const listeners = new Set<() => void>();
 
 function notify() {
@@ -16,32 +15,18 @@ export function subscribeDownloadDestination(listener: () => void): () => void {
   return () => { listeners.delete(listener); };
 }
 
-export function openContentMarket(category: Category = "mod", prefillTarget = false): void {
-  pendingDestination = category;
-  prefillInstance = prefillTarget;
-  notify();
-}
-
-export function openTaskQueue(): void {
-  pendingDestination = "import";
-  prefillInstance = false;
+export function openContentMarket(category: Category = "mod", prefillTarget = false, query = ""): void {
+  pendingDestination = { tab: category, prefillTarget, query: query.trim() };
   notify();
 }
 
 export function openImportPack(): void {
-  pendingDestination = "import";
-  prefillInstance = false;
+  pendingDestination = { tab: "import" };
   notify();
 }
 
-export function consumeRequestedDestination(): DownloadTab | null {
+export function consumeRequestedDestination(): Destination | null {
   const next = pendingDestination;
   pendingDestination = null;
-  return next;
-}
-
-export function consumePrefillTarget(): boolean {
-  const next = prefillInstance;
-  prefillInstance = false;
   return next;
 }

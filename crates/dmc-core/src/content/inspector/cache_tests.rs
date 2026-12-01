@@ -80,3 +80,37 @@ fn destroyed_clone_directories_stay_bounded_and_hot_report_reuses_tree() {
     }
     assert_eq!(cache.roots.lock().unwrap().entries.len(), MAX_CACHE_ENTRIES);
 }
+
+#[test]
+fn cache_recovers_from_poisoned_mutex_without_panicking() {
+    let dir = tempfile::tempdir().unwrap();
+    let jar_path = dir.path().join("empty.jar");
+    let bytes = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()))
+        .finish()
+        .unwrap()
+        .into_inner();
+    fs::write(&jar_path, &bytes).unwrap();
+
+    let cache = Arc::new(InspectorCache::default());
+    let poisoner = Arc::clone(&cache);
+    let _ = std::thread::spawn(move || {
+        let _guard = poisoner.roots.lock().unwrap();
+        panic!("intentional cache poison");
+    })
+    .join();
+
+    let scanned = cache.scan_cached(
+        LoaderKind::Fabric,
+        JarScanBudgetConfig::default(),
+        "empty.jar",
+        &jar_path,
+    );
+    assert_eq!(scanned.classification, JarClassification::UnknownJar);
+    let second = cache.scan_cached(
+        LoaderKind::Fabric,
+        JarScanBudgetConfig::default(),
+        "empty.jar",
+        &jar_path,
+    );
+    assert_eq!(second.classification, JarClassification::UnknownJar);
+}

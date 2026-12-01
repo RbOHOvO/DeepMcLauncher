@@ -1,26 +1,34 @@
 //! 实例快捷目录定位与存档扫描、ZIP 备份、暂存还原和 L3 删除。
 
-use std::fs::{self, File, Metadata};
+use std::fs::{self, Metadata};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use ulid::Ulid;
 
 use crate::error::{DmcError, DmcResult};
-use crate::net::downloader::verify::compute_file_sha256_sync;
 use crate::security::{evaluate_risk, resolve_in_sandbox, RiskTarget};
+use crate::storage::dir_handle::BoundDir;
+use crate::storage::metadata_dir::open_regular_nofollow;
+use crate::storage::paths::is_symlink_or_reparse;
 use crate::types::{RiskLevel, SandboxAccessMode::CoreInternal};
 #[path = "saves_archive.rs"]
 mod archive;
+#[path = "saves_nbt.rs"]
+mod nbt;
 #[path = "saves_recovery.rs"]
 mod recovery;
+#[path = "saves_scan.rs"]
+mod scan;
 
 use archive::{extract_backup, open_backup_zip, write_backup};
 /// 恢复中断的存档覆盖事务。
 pub(crate) use recovery::{recover_pending_save_restore, recover_save_restore_if_idle};
+/// 只读扫描真实存档，供已检查恢复状态的应用入口调用。
+pub(crate) use scan::scan_saves;
 /// 在实例元数据目录内登记存档恢复事务的文件名。
 pub(crate) const SAVE_RESTORE_JOURNAL: &str = "pending_save_restore.json";
 const RESTORE_PREFIX: &str = ".restore-";
@@ -40,6 +48,27 @@ pub struct SaveSummary {
     pub has_level_dat: bool,
     /// 是否存在游戏会话锁文件。
     pub has_session_lock: bool,
+    /// `level.dat` 中的世界展示名称。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level_name: Option<String>,
+    /// 游戏模式（0 生存 / 1 创造 / 2 冒险 / 3 旁观）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game_type: Option<u8>,
+    /// 是否为极限模式世界。
+    #[serde(default)]
+    pub hardcore: bool,
+    /// 是否允许作弊指令。
+    #[serde(default)]
+    pub allow_commands: bool,
+    /// 世界种子十进制字符串（优先 `WorldGenSettings.seed`，回退 `RandomSeed`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<String>,
+    /// 存档记录的游戏版本名（`Version.Name`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_name: Option<String>,
+    /// 存档缩略图 `icon.png` 的 PNG Data URL。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_data_url: Option<String>,
 }
 
 /// 已完成的存档备份及其完整性信息。
@@ -127,17 +156,9 @@ fn metadata(path: &Path) -> DmcResult<Option<Metadata>> {
     }
 }
 
-fn is_link(metadata: &Metadata) -> bool {
-    #[cfg(windows)]
-    if std::os::windows::fs::MetadataExt::file_attributes(metadata) & 0x400 != 0 {
-        return true;
-    }
-    metadata.is_symlink()
-}
-
 fn is_directory(path: &Path) -> DmcResult<bool> {
     match metadata(path)? {
-        Some(meta) if is_link(&meta) || !meta.is_dir() => {
+        Some(meta) if is_symlink_or_reparse(&meta) || !meta.is_dir() => {
             Err(DmcError::sandbox_violation("Expected a real directory"))
         }
         Some(_) => Ok(true),
@@ -173,11 +194,12 @@ fn walk(root: &Path, mut visit: impl FnMut(&Path, &Metadata) -> DmcResult<()>) -
     let mut dirs = vec![root.to_path_buf()];
     while let Some(dir) = dirs.pop() {
         for entry in fs::read_dir(dir)? {
-            let path = entry?.path();
-            let meta = fs::symlink_metadata(&path)?;
-            if is_link(&meta) || !(meta.is_dir() || meta.is_file()) {
+            let entry = entry?;
+            let meta = entry.metadata()?;
+            if is_symlink_or_reparse(&meta) || !(meta.is_dir() || meta.is_file()) {
                 continue;
             }
+            let path = entry.path();
             visit(&path, &meta)?;
             if meta.is_dir() {
                 dirs.push(path);
@@ -193,50 +215,6 @@ pub fn list_saves(instance_root: &Path) -> DmcResult<Vec<SaveSummary>> {
     scan_saves(instance_root)
 }
 
-/// 只读扫描真实存档，供已检查恢复状态的应用入口调用。
-pub(crate) fn scan_saves(instance_root: &Path) -> DmcResult<Vec<SaveSummary>> {
-    let saves = managed_dir(instance_root, Path::new("saves"))?;
-    if !is_directory(&saves)? {
-        return Ok(Vec::new());
-    }
-    let mut summaries = Vec::new();
-    for entry in fs::read_dir(saves)? {
-        let entry = entry?;
-        let meta = fs::symlink_metadata(entry.path())?;
-        if !meta.is_dir() || is_link(&meta) {
-            continue;
-        }
-        let Ok(name) = entry.file_name().into_string() else {
-            continue;
-        };
-        let Ok(rel_path) = save_relative(&name) else {
-            continue;
-        };
-        let mut size_bytes = 0_u64;
-        walk(&entry.path(), |_, meta| {
-            if meta.is_file() {
-                size_bytes = size_bytes.saturating_add(meta.len());
-            }
-            Ok(())
-        })?;
-        let has_file = |name| {
-            metadata(&entry.path().join(name))
-                .map(|meta| meta.is_some_and(|meta| !is_link(&meta) && meta.is_file()))
-        };
-        let modified = meta.modified().ok().map(DateTime::<Utc>::from);
-        summaries.push(SaveSummary {
-            name,
-            rel_path,
-            size_bytes,
-            modified_at: modified.map(|time| time.timestamp()),
-            has_level_dat: has_file("level.dat")?,
-            has_session_lock: has_file("session.lock")?,
-        });
-    }
-    summaries.sort_unstable_by(|left, right| left.name.cmp(&right.name));
-    Ok(summaries)
-}
-
 /// 备份存档中的普通文件与目录到原子发布的 ZIP，正式存档由调用方持实例锁。
 pub fn backup_save(
     instance_root: &Path,
@@ -244,29 +222,33 @@ pub fn backup_save(
     backup_dir_override: Option<&Path>,
 ) -> DmcResult<SaveBackupRecord> {
     let source = managed_dir(instance_root, &save_relative(save_name)?)?;
-    fs::metadata(&source)?;
+    let bound_source = BoundDir::open(&source)?;
     let dir = match backup_dir_override {
         Some(path) => std::path::absolute(path)?,
-        None => managed_dir(instance_root, Path::new(".dmc/save_backups"))?,
+        None => instance_root.canonicalize()?.join(".dmc/save_backups"),
     };
     // 先检查离目标最近的真实祖先，避免在源存档中创建备份目录或打包临时文件。
     let ancestor = dir.ancestors().find_map(|path| path.canonicalize().ok());
-    if ancestor.is_some_and(|path| path.starts_with(&source)) {
+    if ancestor.is_some_and(|path| path.starts_with(bound_source.path())) {
         return Err(DmcError::invalid_params("Backup path overlaps save"));
     }
-    fs::create_dir_all(&dir)?;
-    let (dir, created_at) = (dir.canonicalize()?, Utc::now().timestamp());
+    let bound_dir = BoundDir::open_or_create(&dir)?;
+    let created_at = Utc::now().timestamp();
     let file_name = format!("{save_name}_{created_at}_{}.zip", Ulid::new());
-    let backup_path = dir.join(&file_name);
-    let temp = backup_path.with_extension("zip.tmp");
-    let file = File::create_new(&temp)?;
+    let temp_name = format!(".{file_name}.tmp");
+    let temp_target = bound_dir.try_clone()?.file(Path::new(&temp_name))?;
+    let final_target = bound_dir.file(Path::new(&file_name))?;
+    let backup_path = final_target.path();
+    let file = temp_target.create_new()?;
     (|| {
-        let file = write_backup(file, &source)?;
+        let file = write_backup(file, &bound_source)?;
         file.sync_all()?;
         let size_bytes = file.metadata()?.len();
+        temp_target.rename_verified(&final_target, &file)?;
         drop(file);
-        let sha256 = compute_file_sha256_sync(&temp)?;
-        crate::storage::paths::atomic_replace_file(&temp, &backup_path)?;
+        let sha256 = final_target
+            .sha()?
+            .ok_or_else(|| DmcError::not_found("Published save backup disappeared"))?;
         Ok(SaveBackupRecord {
             save_name: save_name.to_owned(),
             backup_path,
@@ -277,7 +259,7 @@ pub fn backup_save(
         })
     })()
     .inspect_err(|_| {
-        let _ = fs::remove_file(temp);
+        let _ = temp_target.unlink();
     })
 }
 
@@ -289,22 +271,30 @@ pub fn restore_save(
 ) -> DmcResult<SaveRestoreOutcome> {
     recover_pending_save_restore(instance_root)?;
     let target = managed_dir(instance_root, &save_relative(target_save_name)?)?;
-    let saves = target.parent().expect("save has a parent");
-    let mut archive = open_backup_zip(File::open(backup_zip_path)?)?;
-    fs::create_dir_all(saves)?;
+    let saves = target
+        .parent()
+        .ok_or_else(|| DmcError::sandbox_violation("Save path missing parent directory"))?;
+    let (zip_file, _) = open_regular_nofollow(backup_zip_path)?;
+    let mut archive = open_backup_zip(zip_file)?;
+    let bound_saves = BoundDir::open_or_create(saves)?;
     let id = Ulid::new();
     let restore = recovery::SaveRestoreJournal::new(target_save_name, id);
-    let staging = saves.join(&restore.staged_name);
     let journal = restore.begin(instance_root)?;
     let mut extracting = true;
     (|| {
-        fs::create_dir(&staging)?;
-        extract_backup(&mut archive, &staging)?;
+        let bound_staging = bound_saves.child(&restore.staged_name, true)?;
+        extract_backup(&mut archive, &bound_staging)?;
         let previous_backup = is_directory(&target)?
             .then(|| backup_save(instance_root, target_save_name, None))
             .transpose()?;
-        recovery::sync_staged(saves, &staging)?;
-        restore.publish(saves, &journal, previous_backup.is_some(), &mut extracting)?;
+        recovery::sync_staged(bound_saves.path(), bound_staging.path())?;
+        drop(bound_staging);
+        restore.publish(
+            bound_saves.path(),
+            &journal,
+            previous_backup.is_some(),
+            &mut extracting,
+        )?;
         Ok(SaveRestoreOutcome {
             save_name: target_save_name.to_owned(),
             save_path: target.clone(),

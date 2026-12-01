@@ -1,12 +1,13 @@
-//! 存档 ZIP 的大小约束、目录校验与安全解压。
+//! 存档 ZIP 的大小约束、绑定目录句柄遍历打包与防软链安全解压。
 
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use zip::{write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
 
-use super::{portable_component, resolve_in_sandbox, walk, CoreInternal};
+use super::{portable_component, resolve_in_sandbox, CoreInternal};
+use crate::storage::dir_handle::{BoundChildKind, BoundDir};
 use crate::{DmcError, DmcResult};
 
 /// 存档 ZIP 的最大解压总大小。
@@ -30,37 +31,61 @@ fn copy_bounded(input: impl Read, output: &mut impl Write, remaining: &mut u64) 
     Ok(())
 }
 
-/// 打包安全存档树。
-pub(super) fn write_backup(file: File, source: &Path) -> DmcResult<File> {
+/// 通过已绑定的 `BoundDir` 直接读取已核验目录与文件句柄写入备份 ZIP（零按路径重开竞态）。
+pub(super) fn write_backup(file: File, bound_source: &BoundDir) -> DmcResult<File> {
     let mut zip = ZipWriter::new(file);
     let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
-    let (mut remaining, mut count) = (MAX_ZIP_BYTES, 0);
-    walk(source, |path, meta| {
-        count += 1;
-        if count > MAX_ZIP_ENTRIES || (meta.is_file() && meta.len() > remaining) {
-            return Err(archive_limit());
-        }
-        let relative = path.strip_prefix(source).expect("walked save directory");
-        let name = relative
-            .to_str()
-            .ok_or_else(|| DmcError::invalid_params("Invalid save ZIP name"))?;
-        if !relative
-            .iter()
-            .all(|part| part.to_str().is_some_and(portable_component))
-        {
+    let (mut remaining, mut count) = (MAX_ZIP_BYTES, 0usize);
+    write_backup_dir_bound(
+        bound_source,
+        "",
+        &mut zip,
+        options,
+        &mut remaining,
+        &mut count,
+    )?;
+    zip.finish().map_err(archive_error)
+}
+
+fn write_backup_dir_bound(
+    dir: &BoundDir,
+    rel_prefix: &str,
+    zip: &mut ZipWriter<File>,
+    options: SimpleFileOptions,
+    remaining: &mut u64,
+    count: &mut usize,
+) -> DmcResult<()> {
+    for name in dir.sorted_entry_names()? {
+        if !portable_component(&name) {
             return Err(DmcError::invalid_params("Invalid save ZIP name"));
         }
-        resolve_in_sandbox(source, relative, CoreInternal)?;
-        let name = name.replace(std::path::MAIN_SEPARATOR, "/");
-        if meta.is_dir() {
-            zip.add_directory(name, options).map_err(archive_error)?;
+        let zip_name = if rel_prefix.is_empty() {
+            name.clone()
         } else {
-            zip.start_file(name, options).map_err(archive_error)?;
-            copy_bounded(File::open(path)?, &mut zip, &mut remaining)?;
+            format!("{rel_prefix}/{name}")
+        };
+        match dir.open_child_entry(&name)? {
+            BoundChildKind::Dir(child_dir) => {
+                *count += 1;
+                if *count > MAX_ZIP_ENTRIES {
+                    return Err(archive_limit());
+                }
+                zip.add_directory(&zip_name, options)
+                    .map_err(archive_error)?;
+                write_backup_dir_bound(&child_dir, &zip_name, zip, options, remaining, count)?;
+            }
+            BoundChildKind::File(src_file, len) => {
+                *count += 1;
+                if *count > MAX_ZIP_ENTRIES || len > *remaining {
+                    return Err(archive_limit());
+                }
+                zip.start_file(&zip_name, options).map_err(archive_error)?;
+                copy_bounded(src_file, zip, remaining)?;
+            }
+            _ => continue,
         }
-        Ok(())
-    })?;
-    zip.finish().map_err(archive_error)
+    }
+    Ok(())
 }
 
 /// 打开并检查 ZIP 中央目录。
@@ -86,27 +111,30 @@ pub(super) fn open_backup_zip(file: File) -> DmcResult<ZipArchive<File>> {
     Ok(archive)
 }
 
-/// 验证、解压并刷盘每个暂存文件。
-pub(super) fn extract_backup(archive: &mut ZipArchive<File>, staging: &Path) -> DmcResult<()> {
+/// 通过已绑定的暂存目录 `BoundDir` 逐级验证、创建目录并独占写出每个暂存文件（拒绝跟随任何软链或重解析点）。
+pub(super) fn extract_backup(
+    archive: &mut ZipArchive<File>,
+    bound_staging: &BoundDir,
+) -> DmcResult<()> {
     let mut remaining = MAX_ZIP_BYTES;
     for idx in 0..archive.len() {
         let entry = archive.by_index(idx).map_err(archive_error)?;
         let invalid = || DmcError::sandbox_violation("Unsafe save ZIP entry");
         let name = std::str::from_utf8(entry.name_raw()).map_err(|_| invalid())?;
         let path = name.strip_suffix('/').unwrap_or(name);
-        if entry.is_symlink() || !path.split('/').all(portable_component) {
+        if entry.is_symlink() || path.is_empty() || !path.split('/').all(portable_component) {
             return Err(invalid());
         }
-        let path = resolve_in_sandbox(staging, path, CoreInternal)?;
+        resolve_in_sandbox(bound_staging.path(), path, CoreInternal)?;
         let (is_dir, size) = (entry.is_dir(), entry.size());
         if size > remaining || (is_dir && size != 0) {
             return Err(archive_limit());
         }
         if is_dir {
-            fs::create_dir_all(path)?;
+            bound_staging.ensure_subdir(Path::new(path))?;
         } else {
-            fs::create_dir_all(path.parent().expect("ZIP parent"))?;
-            let mut file = File::create_new(path)?;
+            let target = bound_staging.target(Path::new(path), true)?;
+            let mut file = target.create_new()?;
             copy_bounded(entry, &mut file, &mut remaining)?;
             file.sync_all()?;
         }

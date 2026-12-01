@@ -5,7 +5,7 @@
 
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
+use serde::{de::DeserializeOwned, Deserialize};
 
 use crate::error::{DmcError, DmcResult, ErrorCode};
 use crate::types::AppConfig;
@@ -18,6 +18,26 @@ pub const MAX_CONFIG_TOML_BYTES: u64 = 4 * 1024 * 1024;
 #[derive(Deserialize)]
 struct SchemaVersionProbe {
     schema_version: Option<u32>,
+}
+
+/// Parse the current schema once. Probe just the version on a type error so that
+/// files written by newer launchers still get the specific version diagnostic.
+pub(super) fn decode_toml<T: DeserializeOwned>(
+    text: &str,
+    name: &str,
+    supported: u32,
+) -> DmcResult<T> {
+    toml::from_str(text).map_err(|_| {
+        match toml::from_str::<SchemaVersionProbe>(text)
+            .ok()
+            .and_then(|probe| probe.schema_version)
+        {
+            Some(ver) if ver == 0 || ver > supported => DmcError::invalid_params(format!(
+                "Unsupported {name} schema_version {ver} (supported: 1..={supported})"
+            )),
+            _ => DmcError::invalid_params(format!("Invalid {name}")),
+        }
+    })
 }
 
 /// 负责加载与原子保存 `<AppDir>/config.toml` 的持久化存储组件。
@@ -45,19 +65,8 @@ impl ConfigStore {
         };
         let text = std::str::from_utf8(&bytes)
             .map_err(|_| DmcError::invalid_params("Non-UTF8 config.toml"))?;
-        // 先单独探测 schema_version，保证未来版本即使修改了字段类型也能明确报版本不支持错误。
-        if let Some(ver) = toml::from_str::<SchemaVersionProbe>(text)
-            .ok()
-            .and_then(|probe| probe.schema_version)
-            .filter(|&ver| ver == 0 || ver > AppConfig::CURRENT_SCHEMA_VERSION)
-        {
-            return Err(DmcError::invalid_params(format!(
-                "Unsupported config.toml schema_version {ver} (supported: 1..={})",
-                AppConfig::CURRENT_SCHEMA_VERSION,
-            )));
-        }
         let config: AppConfig =
-            toml::from_str(text).map_err(|_| DmcError::invalid_params("Invalid config.toml"))?;
+            decode_toml(text, "config.toml", AppConfig::CURRENT_SCHEMA_VERSION)?;
         config.validate()?;
         Ok(config)
     }

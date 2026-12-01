@@ -79,11 +79,8 @@ fn under_saves(path: &Path) -> bool {
         .is_some_and(|s| s.eq_ignore_ascii_case("saves"))
 }
 
-pub(super) fn resolve_target(
-    root: &Path,
-    relative: &Path,
-    mode: SandboxAccessMode,
-) -> DmcResult<ResolvedTarget> {
+/// Normalize a relative sandbox path and enforce the player-content allowlist before handle traversal.
+pub(crate) fn sandbox_relative(relative: &Path, mode: SandboxAccessMode) -> DmcResult<PathBuf> {
     let relative = relative.to_str().ok_or_else(violation)?;
     if relative.is_empty() || relative.starts_with(['/', '\\']) {
         return Err(violation());
@@ -108,6 +105,15 @@ pub(super) fn resolve_target(
         return Err(violation());
     }
 
+    Ok(clean)
+}
+
+pub(super) fn resolve_target(
+    root: &Path,
+    relative: &Path,
+    mode: SandboxAccessMode,
+) -> DmcResult<ResolvedTarget> {
+    let clean = sandbox_relative(relative, mode)?;
     let root = root.canonicalize()?;
     if !root.is_dir() {
         return Err(violation());

@@ -2,26 +2,30 @@
 .downloads-top {display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid var(--rule-soft)}
 .downloads-top .tabs {border:0;min-height:52px;gap:16px}.downloads-top .tab {min-height:50px;gap:6px}.downloads-top select {min-height:32px;font-size:14px}
 .tab-ico {width:16px;height:16px;flex:none;display:block;opacity:.82}
-.tab.sel .tab-ico {color:var(--sig);opacity:1}
+.tab.sel .tab-ico {color:var(--sig-text);opacity:1}
 .core-layout,.resource-layout {grid-template-columns:63% 37%}
 .d-index {border-right:1.5px solid var(--rule-strong);padding:12px 22px 0 0;display:flex;flex-direction:column;height:100%;min-height:0}
 #downloads {padding-bottom:0}
 #downloads .d-index,#downloads .d-detail {padding-bottom:14px}
-.d-detail {padding:12px 0 0 22px;display:flex;flex-direction:column;gap:10px;min-height:0;overflow-y:auto}
+.d-detail {padding:12px 12px 0 22px;display:flex;flex-direction:column;gap:10px;min-height:0;overflow-y:auto;overflow-x:hidden;scrollbar-gutter:stable}
 .dl-kicker {font:700 12px/1 "IBM Plex Mono",monospace;letter-spacing:.08em;color:var(--ink-muted);text-transform:uppercase;margin:0}
 .recs {display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin:0 0 12px;flex:none}
-.rec {position:relative;display:flex;align-items:center;gap:12px;text-align:left;padding:12px 14px;background:var(--surface-2);border:1.5px solid var(--rule-soft);border-radius:6px;transition:border-color .12s,background .12s}
+.rec {position:relative;display:flex;align-items:center;gap:12px;text-align:left;padding:12px 14px;background:var(--surface-2);border:1.5px solid var(--rule-soft);border-radius:6px;transition:border-color var(--dur-micro) var(--ease-out),background var(--dur-micro) var(--ease-out)}
 .rec:hover {border-color:var(--ink);background:var(--surface-3)}
-.rec.sel {border-color:var(--sig);box-shadow:inset 0 -3px var(--sig);background:var(--surface-1)}
+/* [POLISH:P1-5] 推荐卡选中态统一为卡片语法：信号色框 + 右上 6×6 信号方块 */
+.rec.sel {border-color:var(--sig);box-shadow:none;background:var(--surface-1)}
+.rec.sel::after {content:"";position:absolute;top:6px;right:6px;width:6px;height:6px;background:var(--sig);pointer-events:none}
+.rec.sel .rec-badge {right:18px}
+/* [/POLISH:P1-5] */
 .rec strong {font:700 22px/1.1 "IBM Plex Sans","Helvetica Neue",sans-serif;letter-spacing:-.03em;display:block}
 .rec small {display:block;font-size:12.5px;color:var(--ink-muted);margin-top:3px}
-.rec-badge {position:absolute;top:7px;right:8px;font:700 10.5px/1 "IBM Plex Mono",monospace;color:var(--sig);letter-spacing:.02em}
+.rec-badge {position:absolute;top:7px;right:8px;font:700 10.5px/1 "IBM Plex Mono",monospace;color:var(--sig-text);letter-spacing:.02em}
 .core-bar {display:flex;align-items:center;justify-content:space-between;gap:12px;border-bottom:1px solid var(--rule-soft);flex:none}
 .core-bar .tabs {border:0;min-height:44px;gap:18px}
 .core-bar .tab {min-height:44px;font-size:14.5px;gap:6px}
 .core-search {width:210px;min-height:32px!important;height:32px!important;padding:4px 10px!important;font-size:13.5px!important}
 .core-list {margin-top:6px}
-.core-row {display:grid;grid-template-columns:30px 96px 1fr auto;align-items:center;gap:12px;min-height:50px!important;padding:9px 12px!important}
+.core-row {display:grid;grid-template-columns:30px 96px 1fr auto;align-items:center;gap:12px;min-height:50px!important;padding:9px 12px!important;contain:layout style}
 .core-row b {font:700 16px/1.2 "IBM Plex Sans",sans-serif;font-variant-numeric:tabular-nums}
 .core-note {font-size:13.5px;color:var(--ink-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .core-java {font:600 12px/1 "IBM Plex Mono",monospace;color:var(--ink-muted);padding:4px 7px;border:1px solid var(--rule-soft);border-radius:3px;white-space:nowrap}
@@ -37,7 +41,7 @@
 .dl-search-clear:hover {background:var(--surface-3);color:var(--ink)}
 .dl-compat-btn {height:36px;padding:0 12px;border:1.5px solid var(--rule-strong);border-radius:6px;font-size:13px;font-weight:700;color:var(--ink-muted);display:inline-flex;align-items:center;gap:6px;white-space:nowrap;flex:none}
 .dl-compat-btn:hover {border-color:var(--ink);color:var(--ink);background:var(--surface-3)}
-.dl-compat-btn.sel {border-color:var(--sig);color:var(--sig);background:var(--surface-2)}
+.dl-compat-btn.sel {border-color:var(--sig);color:var(--sig-text);background:var(--surface-2)}
 .dl-filter-row {display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin-top:8px;flex:none}
 .dl-filter-row.cols-3 {grid-template-columns:repeat(3,minmax(0,1fr))}
 .dl-filter-row select {min-height:34px!important;height:34px!important;padding:4px 28px 4px 10px!important;font-size:13px!important;min-width:0;width:100%}

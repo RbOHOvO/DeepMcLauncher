@@ -1,5 +1,8 @@
 //! 工作台交互卡片、勾选即时评估与进程内反馈协议。
 
+mod trial_observation;
+pub use trial_observation::TrialObservationCard;
+
 use async_trait::async_trait;
 use dmc_core::mc::clones::{evaluate_partial_selection, CloneDiffReport, SelectionEvaluation};
 use dmc_core::DmcResult;
@@ -20,6 +23,8 @@ pub enum AiCardKind {
     CloneDiff,
     /// 轮数熔断或无进展早停。
     CircuitBreaker,
+    /// 玩家核实二分试跑的复现结果。
+    TrialObservation,
 }
 
 /// L2 操作的确认内容。
@@ -89,6 +94,8 @@ pub enum AiCard {
     CloneDiff(CloneDiffCard),
     /// 任务暂停卡。
     CircuitBreaker(CircuitBreakerCard),
+    /// 玩家核实二分试跑的复现结果。
+    TrialObservation(TrialObservationCard),
 }
 
 impl AiCard {
@@ -99,6 +106,7 @@ impl AiCard {
             Self::Blueprint(_) => AiCardKind::Blueprint,
             Self::CloneDiff(_) => AiCardKind::CloneDiff,
             Self::CircuitBreaker(_) => AiCardKind::CircuitBreaker,
+            Self::TrialObservation(_) => AiCardKind::TrialObservation,
         }
     }
 }
@@ -138,6 +146,11 @@ impl FeedbackReply {
 /// 桌面宿主提供的异步人机反馈通道。
 #[async_trait]
 pub trait FeedbackChannel: Send + Sync {
+    /// Whether a player is available to answer a trial observation request.
+    fn supports_trial_observations(&self) -> bool {
+        false
+    }
+
     /// 展示卡片并等待本次反馈，取消令牌用于关闭等待中的卡片。
     async fn request_feedback(
         &self,

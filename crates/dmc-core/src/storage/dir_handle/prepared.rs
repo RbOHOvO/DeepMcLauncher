@@ -6,8 +6,9 @@ use std::path::Path;
 
 use ulid::Ulid;
 
-use super::{file_identity, BoundDir, BoundTarget};
+use super::{BoundDir, BoundTarget};
 use crate::storage::api_endpoint::digest_stream;
+use crate::storage::metadata_dir::file_identity;
 use crate::{DmcError, DmcResult};
 
 /// 已刷盘的替换文件或待删除的目标。

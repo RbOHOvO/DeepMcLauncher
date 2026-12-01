@@ -131,6 +131,10 @@ impl StagedDownload {
         Ok(staged)
     }
 
+    pub(super) fn invalidate_checkpoint(&self) -> DmcResult<()> {
+        remove_if_present(&self.checkpoint)
+    }
+
     /// 持有已校验的句柄直到发布成品、保存续传进度或清理暂存文件。
     pub(super) async fn finish(
         self,

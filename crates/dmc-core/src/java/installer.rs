@@ -95,12 +95,26 @@ async fn stream_url_to_file_sha256(
     expected_sha256: Option<&str>,
     cancel: &CancellationToken,
 ) -> DmcResult<()> {
-    let send_fut = client.get(url).timeout(DEFAULT_REQUEST_TIMEOUT).send();
-    let resp = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => return Err(DmcError::cancelled("Java runtime download cancelled")),
-        res = send_fut => res.map_err(|err| sanitize_reqwest_error("Java runtime download failed", &err))?,
-    };
+    receive_archive(
+        client.get(url).send(),
+        url,
+        dest_file,
+        expected_sha256,
+        cancel,
+        DEFAULT_REQUEST_TIMEOUT,
+    )
+    .await
+}
+
+async fn receive_archive(
+    request: impl std::future::Future<Output = Result<reqwest::Response, reqwest::Error>>,
+    url: &str,
+    dest_file: &Path,
+    expected_sha256: Option<&str>,
+    cancel: &CancellationToken,
+    header_timeout: std::time::Duration,
+) -> DmcResult<()> {
+    let resp = receive_headers(request, cancel, header_timeout).await?;
 
     if !resp.status().is_success() {
         return Err(DmcError::network(format!(
@@ -159,17 +173,27 @@ async fn stream_url_to_file_sha256(
     Ok(())
 }
 
+async fn receive_headers(
+    request: impl std::future::Future<Output = Result<reqwest::Response, reqwest::Error>>,
+    cancel: &CancellationToken,
+    header_timeout: std::time::Duration,
+) -> DmcResult<reqwest::Response> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(DmcError::cancelled("Java runtime download cancelled")),
+        result = tokio::time::timeout(header_timeout, request) => result
+            .map_err(|_| DmcError::network("Java runtime server response headers timed out"))?
+            .map_err(|err| sanitize_reqwest_error("Java runtime download failed", &err)),
+    }
+}
+
 async fn download_single_mojang_file(
     client: &reqwest::Client,
     job: MojangFileJob,
     cancel: &CancellationToken,
 ) -> DmcResult<()> {
-    let send_fut = client.get(&job.url).timeout(DEFAULT_REQUEST_TIMEOUT).send();
-    let resp = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => return Err(DmcError::cancelled("Mojang Java runtime install cancelled")),
-        res = send_fut => res.map_err(|err| sanitize_reqwest_error(&format!("Failed fetching runtime file {}", job.rel_path), &err))?,
-    };
+    let resp =
+        receive_headers(client.get(&job.url).send(), cancel, DEFAULT_REQUEST_TIMEOUT).await?;
 
     if !resp.status().is_success() {
         return Err(DmcError::network(format!(
@@ -180,7 +204,11 @@ async fn download_single_mojang_file(
         )));
     }
 
-    let file = File::create(&job.target_path).await?;
+    let file = File::options()
+        .write(true)
+        .create_new(true)
+        .open(&job.target_path)
+        .await?;
     let mut writer = BufWriter::with_capacity(64 * 1024, file);
     let mut hasher = Sha1::new();
     let mut stream = resp.bytes_stream();
@@ -230,3 +258,7 @@ async fn download_single_mojang_file(
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "installer_tests.rs"]
+mod tests;

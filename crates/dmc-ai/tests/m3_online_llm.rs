@@ -253,9 +253,12 @@ async fn run_model(base: &str, model: &str) {
         session_id: "online".into(),
         scope: scope.clone(),
         text: text.into(),
+        images: Vec::new(),
         attached_run_id: None,
         profile_id: None,
         host_summary: None,
+        mode: dmc_ai::HarnessMode::Default,
+        effort: dmc_ai::ReasoningEffort::Auto,
     };
     let wb = AiWorkbench::new(Arc::clone(&f.core));
     let first = wb
@@ -279,6 +282,7 @@ async fn run_model(base: &str, model: &str) {
     session
         .diary
         .append(&DiaryEvent::AssistantText {
+            finish_reason: None,
             turn_id: turn_id.clone(),
             text: String::new(),
             usage: None,

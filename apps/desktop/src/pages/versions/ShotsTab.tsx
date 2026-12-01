@@ -1,12 +1,15 @@
 /** 游戏截图画廊与灯箱大图预览（对标 v26 截图页，仅读取当前版本 screenshots/ 目录）。 */
-import { useEffect, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   dmcCall, listScreenshots, openInstanceSubdir, readScreenshotDataUrl,
   type ScreenshotEntry,
 } from "@/api/dmc";
 import type { InstanceRecord } from "@/api/types";
-import { useAppStore } from "@/state/store";
+import {
+  invalidatePrefix, peekCached, shotDataUrlKey, shotsListKey, STATIC_TTL_MS, useCachedQuery,
+} from "@/state/dataCache";
+import { useAppActions } from "@/state/store";
 import { FileStatus, formatSize } from "./FileStatus";
 import { useOperation, useQuery } from "./operations";
 
@@ -21,43 +24,53 @@ function formatShotTime(ts: number | null): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
-const shotUrlCache = new Map<string, string>();
-
-function ShotPreview({ instanceId, fileName, fit = "cover" }: {
+const ShotPreview = memo(function ShotPreview({ instanceId, fileName, fit = "cover" }: {
   instanceId: string; fileName: string; fit?: "cover" | "contain";
 }) {
-  const cacheKey = `${instanceId}/${fileName}`;
-  const [src, setSrc] = useState<string | undefined>(() => shotUrlCache.get(cacheKey));
-  const [failed, setFailed] = useState(false);
+  const cacheKey = shotDataUrlKey(instanceId, fileName);
+  const lazy = fit === "cover";
+  const placeholderRef = useRef<HTMLSpanElement>(null);
+  const [observedKey, setObservedKey] = useState<string | null>(null);
+  const isVisible = !lazy || observedKey === cacheKey || peekCached<string>(cacheKey) !== undefined;
 
   useEffect(() => {
-    const hit = shotUrlCache.get(cacheKey);
-    if (hit) { setSrc(hit); setFailed(false); return; }
-    let alive = true;
-    setSrc(undefined);
-    setFailed(false);
-    void readScreenshotDataUrl(instanceId, fileName).then(
-      (url) => {
-        if (shotUrlCache.size >= 40) {
-          const first = shotUrlCache.keys().next().value;
-          if (first !== undefined) shotUrlCache.delete(first);
+    if (isVisible) return;
+    const node = placeholderRef.current;
+    if (!node || typeof IntersectionObserver === "undefined") {
+      setObservedKey(cacheKey);
+      return;
+    }
+    const target = node.closest(".shot-card") ?? node;
+    const root = node.closest(".scroll");
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setObservedKey(cacheKey);
+          observer.disconnect();
         }
-        shotUrlCache.set(cacheKey, url);
-        if (alive) setSrc(url);
       },
-      () => { if (alive) setFailed(true); },
+      { root, rootMargin: "240px" },
     );
-    return () => { alive = false; };
-  }, [cacheKey, instanceId, fileName]);
+    observer.observe(target);
+    return () => observer.disconnect();
+  }, [isVisible, cacheKey]);
 
-  if (failed) return <span className="shot-placeholder micro">预览加载失败</span>;
-  if (!src) return <span className="shot-placeholder" aria-hidden="true" />;
-  return <img src={src} alt={fileName} style={{ objectFit: fit }} />;
-}
+  const loadUrl = useCallback(
+    () => readScreenshotDataUrl(instanceId, fileName),
+    [instanceId, fileName],
+  );
+  const query = useCachedQuery<string>(isVisible ? cacheKey : null, loadUrl, {
+    ttlMs: STATIC_TTL_MS,
+  });
+
+  if (query.error) return <span className="shot-placeholder micro">预览加载失败</span>;
+  if (!query.data) return <span ref={placeholderRef} className="shot-placeholder" aria-hidden="true" />;
+  return <img src={query.data} alt={fileName} loading="lazy" decoding="async" style={{ objectFit: fit }} />;
+});
 
 export default function ShotsTab({ instance }: { instance: InstanceRecord }) {
-  const { pushToast } = useAppStore();
-  const shots = useQuery(() => listScreenshots(instance.id), [instance.id], `shots.list:${instance.id}`);
+  const { pushToast } = useAppActions();
+  const shots = useQuery(() => listScreenshots(instance.id), shotsListKey(instance.id));
   const { busy, error, run } = useOperation();
   const [activeIndex, setActiveIndex] = useState<number | null>(null);
   const [confirmFile, setConfirmFile] = useState<string | null>(null);
@@ -96,6 +109,7 @@ export default function ShotsTab({ instance }: { instance: InstanceRecord }) {
     setConfirmFile(null);
     void run("正在删除截图…", async () => {
       await dmcCall("workspace.delete", { instance_id: instance.id, rel_path: shot.rel_path });
+      invalidatePrefix(shotDataUrlKey(instance.id, shot.file_name), false);
       setActiveIndex(null);
       shots.reload();
       pushToast({ tone: "info", message: `已删除截图 ${shot.file_name}` });

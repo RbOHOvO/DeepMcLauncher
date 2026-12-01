@@ -96,11 +96,13 @@ pub struct AssetIndexRef {
     pub url: String,
 }
 
-/// 单版本核心主程序下载项集合（客户端 `client` 与服务端 `server` JAR）。
+/// 单版本核心主程序下载项集合（客户端 `client`、混淆映射 `client_mappings` 与服务端 `server` JAR）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VersionDownloads {
     #[serde(default)]
     pub client: Option<ArtifactDownload>,
+    #[serde(default)]
+    pub client_mappings: Option<ArtifactDownload>,
     #[serde(default)]
     pub server: Option<ArtifactDownload>,
 }

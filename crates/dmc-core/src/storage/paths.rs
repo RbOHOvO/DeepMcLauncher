@@ -133,18 +133,19 @@ pub(super) fn ensure_tree(root: &Path, children: &[&str]) -> DmcResult<()> {
     Ok(())
 }
 
-/// 判断是否为 Unix 软链或 Windows 重解析点。
-pub(super) fn is_link(meta: &fs::Metadata) -> bool {
+/// 判断是否为 Unix 软链或 Windows 重解析点（含目录联接点 Junction）。
+pub(crate) fn is_symlink_or_reparse(metadata: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        meta.file_attributes() & 0x400 != 0 // FILE_ATTRIBUTE_REPARSE_POINT (includes junctions)
+        if metadata.file_attributes() & 0x400 != 0 {
+            return true; // FILE_ATTRIBUTE_REPARSE_POINT (includes junctions)
+        }
     }
-    #[cfg(unix)]
-    {
-        meta.is_symlink()
-    }
+    metadata.is_symlink()
 }
+
+pub(super) use is_symlink_or_reparse as is_link;
 
 #[cfg(unix)]
 fn volume_id(path: &Path) -> io::Result<u64> {
@@ -204,19 +205,6 @@ fn probe_rename(from: &Path, to: &Path) -> io::Result<()> {
         return Err(err);
     }
     fs::remove_file(dest)
-}
-
-/// 原子发布同目录且已刷盘的文件，并持久化目录名称变更。
-pub(crate) fn atomic_replace_file(from: &Path, to: &Path) -> DmcResult<()> {
-    let parent = to
-        .parent()
-        .filter(|parent| from.parent() == Some(*parent))
-        .ok_or_else(|| DmcError::invalid_params("Atomic replacement needs the same directory"))?;
-    #[cfg(unix)]
-    fs::rename(from, to)?;
-    #[cfg(windows)]
-    super::metadata_dir::move_file_write_through(from, to, true)?;
-    sync_dir(parent)
 }
 
 /// 同步 Unix 目录的名称变更，Windows 由写穿改名保证持久性。

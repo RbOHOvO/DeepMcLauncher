@@ -3,6 +3,7 @@
 use serde_json::json;
 
 use super::*;
+use crate::error::ErrorCode;
 
 #[test]
 fn builtin_index_seeds_once_and_supports_short_and_long_queries() {
@@ -289,4 +290,371 @@ fn pcl_default_mod_recommendation_excludes_libraries_and_supports_category_and_d
             ["project_type:datapack"]
         ])
     );
+}
+
+#[tokio::test]
+async fn dual_source_pagination_never_duplicates_or_skips_on_empty_cf_or_odd_page_size() {
+    use super::curseforge::CurseForgeClient;
+    use crate::types::RedactedSecret;
+    use axum::extract::Query;
+    use axum::routing::get;
+    use axum::{Json, Router};
+    use std::collections::{BTreeSet, HashMap};
+
+    let app = Router::new()
+        .route(
+            "/mr/search",
+            get(|Query(q): Query<HashMap<String, String>>| async move {
+                let offset: usize = q.get("offset").and_then(|v| v.parse().ok()).unwrap_or(0);
+                let limit: usize = q.get("limit").and_then(|v| v.parse().ok()).unwrap_or(20);
+                let total = 50usize;
+                let hits: Vec<_> = (offset..total.min(offset + limit))
+                    .map(|i| {
+                        json!({
+                            "project_id": format!("mr_{i:02}"),
+                            "slug": format!("mr-mod-{i:02}"),
+                            "title": format!("MR Mod {i:02}"),
+                            "downloads": (1000 - i) as u64
+                        })
+                    })
+                    .collect();
+                Json(json!({ "hits": hits, "total_hits": total }))
+            }),
+        )
+        .route(
+            "/cf/v1/mods/search",
+            get(|Query(q): Query<HashMap<String, String>>| async move {
+                let query = q.get("searchFilter").cloned().unwrap_or_default();
+                let index: usize = q.get("index").and_then(|v| v.parse().ok()).unwrap_or(0);
+                let page_size: usize = q.get("pageSize").and_then(|v| v.parse().ok()).unwrap_or(20);
+                let total = if query == "empty_cf" {
+                    0usize
+                } else if query == "short_cf" {
+                    3usize
+                } else {
+                    40usize
+                };
+                let data: Vec<_> = (index..total.min(index + page_size))
+                    .map(|i| {
+                        json!({
+                            "id": 10000 + i,
+                            "classId": 6,
+                            "name": format!("CF Mod {i:02}"),
+                            "slug": format!("cf-mod-{i:02}"),
+                            "summary": "desc",
+                            "downloadCount": (900 - i) as u64,
+                            "dateModified": "2026-01-01T00:00:00Z",
+                            "authors": [],
+                            "categories": [],
+                            "latestFilesIndexes": []
+                        })
+                    })
+                    .collect();
+                Json(json!({
+                    "data": data,
+                    "pagination": {
+                        "index": index,
+                        "pageSize": page_size,
+                        "resultCount": data.len(),
+                        "totalCount": total
+                    }
+                }))
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let temp = tempfile::tempdir().unwrap();
+    let db = AppDb::open(temp.path().join("app.db")).unwrap();
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let mr = ModrinthClient::with_base_url(http.clone(), format!("http://{addr}/mr"));
+    let cf = CurseForgeClient::with_base_url(
+        http,
+        format!("http://{addr}/cf/v1"),
+        RedactedSecret::new("cf_dummy_test_key"),
+    );
+
+    // 1. Page size 20, CurseForge empty: Page 1 + Page 2 must yield mr_00..mr_39 with 0 overlap!
+    let p1 = search_content_aggregated(
+        &db,
+        &mr,
+        Some(&cf),
+        &ContentSearchRequest {
+            query: "empty_cf".into(),
+            offset: 0,
+            limit: 20,
+            ..Default::default()
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let p2 = search_content_aggregated(
+        &db,
+        &mr,
+        Some(&cf),
+        &ContentSearchRequest {
+            query: "empty_cf".into(),
+            offset: 20,
+            limit: 20,
+            ..Default::default()
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(p1.hits.len(), 20);
+    assert_eq!(p2.hits.len(), 20);
+    let ids_empty_cf: Vec<_> = p1
+        .hits
+        .iter()
+        .chain(&p2.hits)
+        .map(|h| h.project_id.clone())
+        .collect();
+    let expected_mr: Vec<_> = (0..40).map(|i| format!("mr_{i:02}")).collect();
+    assert_eq!(ids_empty_cf, expected_mr);
+
+    // 2. Page size 20, CurseForge only has 3 items: Page 1 + Page 2 must have 40 unique items!
+    let s1 = search_content_aggregated(
+        &db,
+        &mr,
+        Some(&cf),
+        &ContentSearchRequest {
+            query: "short_cf".into(),
+            offset: 0,
+            limit: 20,
+            ..Default::default()
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let s2 = search_content_aggregated(
+        &db,
+        &mr,
+        Some(&cf),
+        &ContentSearchRequest {
+            query: "short_cf".into(),
+            offset: 20,
+            limit: 20,
+            ..Default::default()
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let short_union: BTreeSet<_> = s1
+        .hits
+        .iter()
+        .chain(&s2.hits)
+        .map(|h| h.project_id.clone())
+        .collect();
+    assert_eq!(short_union.len(), 40);
+
+    // 3. Odd page size (limit = 5) across 3 pages: 15 unique items in exact interleaved sequence!
+    let mut odd_all = Vec::new();
+    for off in [0, 5, 10] {
+        let page = search_content_aggregated(
+            &db,
+            &mr,
+            Some(&cf),
+            &ContentSearchRequest {
+                query: "both_full".into(),
+                offset: off,
+                limit: 5,
+                ..Default::default()
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(page.hits.len(), 5);
+        odd_all.extend(page.hits.into_iter().map(|h| h.project_id));
+    }
+    let odd_unique: BTreeSet<_> = odd_all.iter().cloned().collect();
+    assert_eq!(odd_all.len(), 15);
+    assert_eq!(odd_unique.len(), 15);
+    assert_eq!(
+        &odd_all[..6],
+        &["mr_00", "cf:10000", "mr_01", "cf:10001", "mr_02", "cf:10002"]
+    );
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn deep_downloads_pagination_beyond_200_never_jumps_backward_and_zero_limit_returns_total() {
+    use super::curseforge::CurseForgeClient;
+    use crate::types::RedactedSecret;
+    use axum::extract::Query;
+    use axum::routing::get;
+    use axum::{Json, Router};
+    use std::collections::HashMap;
+
+    let app = Router::new()
+        .route(
+            "/mr/search",
+            get(|Query(q): Query<HashMap<String, String>>| async move {
+                let offset: usize = q.get("offset").and_then(|v| v.parse().ok()).unwrap_or(0);
+                let limit: usize = q.get("limit").and_then(|v| v.parse().ok()).unwrap_or(20);
+                let total = 3_000usize;
+                let hits: Vec<_> = (offset..total.min(offset + limit))
+                    .map(|i| {
+                        json!({
+                            "project_id": format!("mr_{i:03}"),
+                            "slug": format!("mr-mod-{i:03}"),
+                            "title": format!("MR Mod {i:03}"),
+                            "downloads": (10_000 - i) as u64
+                        })
+                    })
+                    .collect();
+                Json(json!({ "hits": hits, "total_hits": total }))
+            }),
+        )
+        .route(
+            "/cf/v1/mods/search",
+            get(|Query(q): Query<HashMap<String, String>>| async move {
+                let index: usize = q.get("index").and_then(|v| v.parse().ok()).unwrap_or(0);
+                let page_size: usize = q.get("pageSize").and_then(|v| v.parse().ok()).unwrap_or(20);
+                let total = 200usize;
+                let data: Vec<_> = (index..total.min(index + page_size))
+                    .map(|i| {
+                        json!({
+                            "id": 20_000 + i,
+                            "classId": 6,
+                            "name": format!("CF Mod {i:03}"),
+                            "slug": format!("cf-mod-{i:03}"),
+                            "summary": "desc",
+                            "downloadCount": (5_000 - i) as u64,
+                            "dateModified": "2026-01-01T00:00:00Z",
+                            "authors": [],
+                            "categories": [],
+                            "latestFilesIndexes": []
+                        })
+                    })
+                    .collect();
+                Json(json!({
+                    "data": data,
+                    "pagination": {
+                        "index": index,
+                        "pageSize": page_size,
+                        "resultCount": data.len(),
+                        "totalCount": total
+                    }
+                }))
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let temp = tempfile::tempdir().unwrap();
+    let db = AppDb::open(temp.path().join("app.db")).unwrap();
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let mr = ModrinthClient::with_base_url(http.clone(), format!("http://{addr}/mr"));
+    let cf = CurseForgeClient::with_base_url(
+        http,
+        format!("http://{addr}/cf/v1"),
+        RedactedSecret::new("cf_dummy_test_key"),
+    );
+
+    let p10 = search_content_aggregated(
+        &db,
+        &mr,
+        Some(&cf),
+        &ContentSearchRequest {
+            sort: Some("downloads".into()),
+            offset: 180,
+            limit: 20,
+            ..Default::default()
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let p11 = search_content_aggregated(
+        &db,
+        &mr,
+        Some(&cf),
+        &ContentSearchRequest {
+            sort: Some("downloads".into()),
+            offset: 200,
+            limit: 20,
+            ..Default::default()
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let ids10: Vec<_> = p10.hits.iter().map(|h| h.project_id.clone()).collect();
+    let ids11: Vec<_> = p11.hits.iter().map(|h| h.project_id.clone()).collect();
+    let exp10: Vec<_> = (180..200).map(|i| format!("mr_{i:03}")).collect();
+    let exp11: Vec<_> = (200..220).map(|i| format!("mr_{i:03}")).collect();
+    assert_eq!(ids10, exp10);
+    assert_eq!(
+        ids11, exp11,
+        "page 11 must continue at mr_200 without backward jump"
+    );
+
+    let zero_lim = search_content_aggregated(
+        &db,
+        &mr,
+        Some(&cf),
+        &ContentSearchRequest {
+            sort: Some("downloads".into()),
+            offset: 250,
+            limit: 0,
+            ..Default::default()
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert!(zero_lim.hits.is_empty());
+    assert_eq!(zero_lim.total_hits, 3_200);
+    assert_eq!(zero_lim.reachable_total, Some(2_000));
+
+    let single = search_content_aggregated(
+        &db,
+        &mr,
+        None,
+        &ContentSearchRequest::default(),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(single.total_hits, 3_000);
+    assert_eq!(single.reachable_total, Some(3_000));
+
+    for (source, total) in [("modrinth", 3_000), ("bbsmc", 3_000), ("curseforge", 200)] {
+        let req = ContentSearchRequest {
+            source: Some(source.into()),
+            offset: 42_000,
+            limit: 0,
+            ..Default::default()
+        };
+        let meta = search_content_aggregated_with_bbsmc(
+            &db,
+            &mr,
+            Some(&cf),
+            Some(&mr),
+            &req,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!((meta.limit, meta.offset), (0, 42_000));
+        assert!(meta.hits.is_empty());
+        assert_eq!(meta.total_hits, total, "{source}");
+        assert_eq!(meta.reachable_total, Some(total), "{source}");
+    }
+
+    srv.abort();
 }

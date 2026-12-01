@@ -148,6 +148,17 @@ impl DownloadMirror for BmclapiMirror {
         self.max_concurrency
     }
 
+    fn owns_url(&self, url: &url::Url) -> bool {
+        url::Url::parse(&self.base_url).is_ok_and(|base| {
+            url.origin() == base.origin()
+                && (url.path() == base.path()
+                    || url
+                        .path()
+                        .strip_prefix(base.path().trim_end_matches('/'))
+                        .is_some_and(|tail| tail.starts_with('/')))
+        })
+    }
+
     fn rewrite_url(&self, original_url: &str, _kind: AssetKind) -> Option<String> {
         for (from_prefix, to_prefix) in &self.custom_prefix_rewrites {
             if let Some(suffix) = original_url.strip_prefix(from_prefix.as_str()) {
@@ -191,4 +202,18 @@ impl DownloadMirror for BmclapiMirror {
             _ => None,
         }
     }
+}
+
+/// Recognize public BMCLAPI hosts even when the registry has no BMCLAPI entry.
+pub(super) fn is_bmclapi_host(url: &url::Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host = host.trim_end_matches('.');
+    if let Some(label) = host.strip_suffix(".bangbang93.com") {
+        return label
+            .strip_prefix("bmclapi")
+            .is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()));
+    }
+    host == "bmclapi.net" || host.ends_with(".bmclapi.net")
 }

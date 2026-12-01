@@ -8,14 +8,14 @@ use serde::de::DeserializeOwned;
 use sha1::{Digest, Sha1};
 use tokio::sync::OwnedMutexGuard;
 
-use super::{fetch_manifest_with_mirrors, Invocation};
+use super::{fetch_manifest_with_mirrors, mirror_select::repair_missing, Invocation};
 use crate::mc::{AssetIndexJson, SharedPool, VersionJson};
 use crate::net::downloader::staging::{bind_destination, blocking, lock_destination};
 use crate::storage::dir_handle::{BoundDir, BoundTarget};
 use crate::{AssetKind, DmcError, DmcResult, DownloadItem, ErrorCode, HashSpec};
 
 /// 读取缓存版本清单并要求其 ID 和各文件路径有效。
-pub(in crate::commands) async fn read_cached_version(
+async fn read_cached_version(
     ctx: &Invocation<'_>,
     pool: &SharedPool,
     mc_version: &str,
@@ -41,28 +41,82 @@ pub(in crate::commands) async fn load_or_download_version_json(
     pool: &SharedPool,
     mc_version: &str,
 ) -> DmcResult<VersionJson> {
-    if let Some(version) = read_cached_version(ctx, pool, mc_version).await? {
+    load_version(ctx, pool, mc_version, false).await
+}
+
+/// 优先复用已安装版本；客户端也缺失时，清单必须提供共享池扫描器可用的下载信息。
+pub(in crate::commands) async fn load_launch_version(
+    ctx: &Invocation<'_>,
+    pool: &SharedPool,
+    mc_version: &str,
+) -> DmcResult<VersionJson> {
+    let client = pool.client_jar_path(mc_version)?;
+    let needs_client = match tokio::fs::metadata(client).await {
+        Ok(meta) => meta.len() == 0,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+        Err(err) => return Err(err.into()),
+    };
+    load_version(ctx, pool, mc_version, needs_client).await
+}
+
+async fn load_version(
+    ctx: &Invocation<'_>,
+    pool: &SharedPool,
+    mc_version: &str,
+    needs_client: bool,
+) -> DmcResult<VersionJson> {
+    let usable = move |version: &VersionJson| {
+        !needs_client
+            || version
+                .downloads
+                .as_ref()
+                .and_then(|d| d.client.as_ref())
+                .is_some_and(|c| c.size > 0 && !c.url.is_empty())
+    };
+    if let Some(version) = read_cached_version(ctx, pool, mc_version)
+        .await?
+        .filter(usable)
+    {
         return Ok(version);
     }
     let (destination, _guard) = lock_metadata(ctx, &pool.version_json_path(mc_version)?).await?;
-    if let Some(version) = read_cached_version(ctx, pool, mc_version).await? {
+    if let Some(version) = read_cached_version(ctx, pool, mc_version)
+        .await?
+        .filter(usable)
+    {
         return Ok(version);
     }
 
-    let manifest = fetch_manifest_with_mirrors(ctx).await?;
-    let entry = manifest.find_version(mc_version).ok_or_else(|| {
-        DmcError::not_found(format!("未在版本清单中找到 Minecraft {mc_version}。"))
-    })?;
-    let (pool, mc_version) = (pool.clone(), mc_version.to_owned());
-    download_metadata(
-        ctx,
-        "version_json",
-        destination,
-        entry.url.clone(),
-        entry.sha1.clone(),
-        None,
-        move |version| validate_version(&pool, &mc_version, version),
-    )
+    let component = if needs_client {
+        format!("版本清单 {mc_version}.json 及客户端 {mc_version}.jar 的下载信息")
+    } else {
+        format!("版本清单 {mc_version}.json")
+    };
+    repair_missing(ctx.core().mirrors(), &component, async {
+        let manifest = fetch_manifest_with_mirrors(ctx).await?;
+        let entry = manifest.find_version(mc_version).ok_or_else(|| {
+            DmcError::not_found(format!("未在版本清单中找到 Minecraft {mc_version}。"))
+        })?;
+        let (pool, mc_version) = (pool.clone(), mc_version.to_owned());
+        download_metadata(
+            ctx,
+            "version_json",
+            destination,
+            entry.url.clone(),
+            entry.sha1.clone(),
+            None,
+            move |version| {
+                validate_version(&pool, &mc_version, version)?;
+                if !usable(version) {
+                    return Err(DmcError::not_found(format!(
+                        "清单缺少客户端 {mc_version}.jar 的下载信息。"
+                    )));
+                }
+                Ok(())
+            },
+        )
+        .await
+    })
     .await
 }
 
@@ -75,7 +129,7 @@ fn validate_version(pool: &SharedPool, mc_version: &str, version: &VersionJson) 
 }
 
 /// 校验缓存资源索引；缓存缺失或摘要不符时下载并校验新索引。
-pub(super) async fn load_asset_index(
+pub(in crate::commands) async fn load_asset_index(
     ctx: &Invocation<'_>,
     pool: &SharedPool,
     version: &VersionJson,
@@ -94,14 +148,19 @@ pub(super) async fn load_asset_index(
     }
 
     let pool = pool.clone();
-    download_metadata(
-        ctx,
-        "asset_index",
-        destination,
-        index.url.clone(),
-        Some(index.sha1.clone()),
-        Some(index.size),
-        move |asset_index| pool.validate_asset_index(asset_index),
+    let component = format!("资源索引 assets/indexes/{}.json", index.id);
+    repair_missing(
+        ctx.core().mirrors(),
+        &component,
+        download_metadata(
+            ctx,
+            "asset_index",
+            destination,
+            index.url.clone(),
+            Some(index.sha1.clone()),
+            Some(index.size),
+            move |asset_index| pool.validate_asset_index(asset_index),
+        ),
     )
     .await
     .map(Some)
@@ -185,8 +244,9 @@ async fn download_metadata<T: DeserializeOwned + Send + 'static>(
     let staging = destination.sibling(Path::new(&name))?;
     ctx.core()
         .downloader()
-        .download_one(
+        .download_one_with_call_id(
             label,
+            ctx.call_id_owned(),
             DownloadItem {
                 url,
                 asset_kind: AssetKind::Manifest,

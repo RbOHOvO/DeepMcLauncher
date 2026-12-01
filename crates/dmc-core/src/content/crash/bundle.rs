@@ -18,8 +18,8 @@ use super::sources::{instance_metadata, instance_root, open_instance_file, sourc
 use super::CrashAnalysisReport;
 use crate::types::ActiveRunRecord;
 
-const EXPORT_LIMIT: u64 = 4 * 1024 * 1024;
-const ZIP_EXIT: RedactionExit = RedactionExit::CrashExport;
+pub(super) const EXPORT_LIMIT: u64 = 4 * 1024 * 1024;
+pub(super) const ZIP_EXIT: RedactionExit = RedactionExit::CrashExport;
 
 /// 导出离线崩溃报告的输入。
 #[derive(Debug, Clone)]
@@ -129,12 +129,12 @@ fn write_bundle(
     Ok(file_count)
 }
 
-fn entry(zip: &mut ZipWriter<File>, name: &str) -> DmcResult<()> {
+pub(super) fn entry(zip: &mut ZipWriter<File>, name: &str) -> DmcResult<()> {
     let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
     zip.start_file(name, options).map_err(zip_error)
 }
 
-fn zip_error(error: ZipError) -> DmcError {
+pub(super) fn zip_error(error: ZipError) -> DmcError {
     match error {
         ZipError::Io(error) => error.into(),
         _ => DmcError::internal("Failed to construct crash ZIP"),

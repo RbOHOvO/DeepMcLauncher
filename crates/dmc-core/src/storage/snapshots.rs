@@ -8,19 +8,23 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use super::api_endpoint::{copy_verified, digest_stream};
-/// 快照清单及事务恢复日志。
-pub use super::snapshots_io::{
+/// 实例写事务的恢复日志与恢复结果。
+pub use super::pending_op::{
     clear_pending_op, write_pending_op, PendingOpItem, PendingOpJournal, PendingOpRecoveryOutcome,
-    SnapshotConfigEntry, SnapshotManifest, SnapshotModEntry,
 };
+use super::pending_op::{recover, require_idle};
 use super::snapshots_io::{
-    fingerprint, instance_config, metadata, read_configs, read_manifest, recover, require_idle,
-    snapshot_dir, validate_configs, ARCHIVE, MAX_CONFIG_BYTES,
+    fingerprint, instance_config, metadata, read_configs, read_manifest, snapshot_dir,
+    validate_configs, ARCHIVE, MAX_CONFIG_BYTES, METADATA_ONLY_SCHEMA,
 };
+/// 快照清单及各类文件条目。
+pub use super::snapshots_io::{SnapshotConfigEntry, SnapshotManifest, SnapshotModEntry};
 /// 回滚所需文件的来源预检结果。
 pub use super::trash::RollbackPreflight;
 use super::trash::{lookup_mod_source, public_download_url, DownloadStage};
 
+#[path = "snapshots_commit.rs"]
+mod snapshots_commit;
 #[path = "snapshots_create.rs"]
 mod snapshots_create;
 #[path = "snapshots_guard.rs"]
@@ -130,11 +134,8 @@ impl SnapshotManager {
         trash: &TrashStore,
         skip_missing: bool,
     ) -> DmcResult<()> {
-        self.rollback_snapshot_guarded(root, instance_id, snapshot_id, trash, skip_missing, |_| {
-            Ok(true)
-        })
-        .await
-        .map(|_| ())
+        self.rollback_snapshot_checked(root, instance_id, snapshot_id, trash, skip_missing, None)
+            .await
     }
 
     /// 在同一实例写锁内预检并恢复未完成的操作。
@@ -155,138 +156,6 @@ impl SnapshotManager {
         })
         .await
         .map_err(|err| DmcError::internal(format!("Recovery task failed: {err}")))?
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn commit_rollback(
-        &self,
-        root: &Path,
-        instance_id: &str,
-        desired: &SnapshotManifest,
-        mut configs: Configs,
-        plan: &RollbackPreflight,
-        trash: &TrashStore,
-        staged: Option<&DownloadStage>,
-    ) -> DmcResult<()> {
-        for entry in desired.mods.iter().chain(&desired.packs) {
-            if plan.downloadable_from_remote.contains(&entry.rel_path) {
-                DownloadStage::open_required(staged, &entry.sha256)?;
-            }
-        }
-        let current = target(root, INSTANCE, false)?.read(MAX_CONFIG_BYTES)?;
-        let (base, _) = instance_config(&current, instance_id)?;
-        let (_, mut metadata) = instance_config(&configs[INSTANCE], instance_id)?;
-        let revision = i64::try_from(base)
-            .ok()
-            .and_then(|rev| rev.checked_add(1))
-            .ok_or_else(|| DmcError::invalid_params("Instance revision overflow"))?;
-        metadata.insert("mutation_rev".to_owned(), toml::Value::Integer(revision));
-        configs.insert(
-            INSTANCE.to_owned(),
-            toml::to_string_pretty(&metadata)?.into_bytes(),
-        );
-        let before = self.create_snapshot(root, base, "rollback_snapshot", &BTreeMap::new())?;
-        if before
-            .configs
-            .iter()
-            .find(|e| e.rel_path == INSTANCE)
-            .map(|e| &e.sha256)
-            != Some(&fingerprint(&current))
-        {
-            return Err(DmcError::instance_busy(
-                "Instance metadata changed during rollback",
-            ));
-        }
-        let mut items = Vec::new();
-        let old_mods: BTreeMap<_, _> = before
-            .mods
-            .iter()
-            .chain(&before.packs)
-            .map(|e| (e.rel_path.as_str(), e))
-            .collect();
-        let mut old: BTreeMap<_, _> = before
-            .configs
-            .iter()
-            .map(|e| (e.rel_path.as_str(), &e.sha256))
-            .collect();
-        old.extend(
-            before
-                .mods
-                .iter()
-                .chain(&before.packs)
-                .map(|e| (e.rel_path.as_str(), &e.sha256)),
-        );
-        let mut new: BTreeMap<_, _> = configs
-            .iter()
-            .map(|(path, data)| (path.as_str(), fingerprint(data)))
-            .collect();
-        new.extend(
-            desired
-                .mods
-                .iter()
-                .chain(&desired.packs)
-                .map(|e| (e.rel_path.as_str(), e.sha256.clone())),
-        );
-        let paths: BTreeSet<_> = old.keys().chain(new.keys()).copied().collect();
-        for rel in paths
-            .into_iter()
-            .filter(|p| *p != INSTANCE)
-            .chain([INSTANCE])
-        {
-            if (!tracks_absence(desired.schema_version, rel) && !new.contains_key(rel))
-                || plan.missing_local_files.iter().any(|p| p == rel)
-            {
-                continue;
-            }
-            let old_sha256 = old.get(rel).map(|sha| (*sha).clone());
-            let expected_new_sha256 = new.get(rel).cloned();
-            if old_sha256 == expected_new_sha256 {
-                continue;
-            }
-            let backup = if let Some(entry) = old_mods.get(rel) {
-                let (mut file, _) = open_target(root, rel)?.ok_or_else(|| {
-                    DmcError::instance_busy("Mod changed during rollback preparation")
-                })?;
-                Some(trash.backup(instance_id, entry, &mut file)?)
-            } else {
-                old_sha256.as_ref().map(|_| format!("{ARCHIVE}::{rel}"))
-            };
-            items.push(PendingOpItem {
-                rel_path: rel.to_owned(),
-                existed_before: old_sha256.is_some(),
-                old_backup_ref: backup,
-                old_sha256,
-                expected_new_sha256,
-            });
-        }
-        let journal = PendingOpJournal {
-            pre_snapshot_id: before.snapshot_id,
-            created_at: before.created_at,
-            op_kind: before.op_kind,
-            items,
-        };
-        write_pending_op(root, &journal)?;
-        for item in &journal.items {
-            let rel = &item.rel_path;
-            if current_sha(root, rel)? != item.old_sha256 {
-                return Err(DmcError::instance_busy(
-                    "Instance file changed during rollback",
-                ));
-            }
-            let target = target(root, rel, item.expected_new_sha256.is_some())?;
-            if let Some(data) = configs.get(rel) {
-                target.replace(data)?;
-            } else if let Some(sha) = &item.expected_new_sha256 {
-                let mut source = match trash.verified_blob(sha)? {
-                    Some((_, file)) => file,
-                    None => DownloadStage::open_required(staged, sha)?,
-                };
-                copy_verified(&target, &mut source, sha)?;
-            } else {
-                target.unlink()?;
-            }
-        }
-        clear_pending_op(root)
     }
 }
 
@@ -336,8 +205,23 @@ fn inspect_sources(
     for entry in &m.configs {
         safe_path(root, &entry.rel_path)?;
     }
+    let mut local = BTreeSet::new();
+    if !m.mods.is_empty() || !m.packs.is_empty() {
+        for rel in scan_files(
+            root,
+            &["mods", "datapacks", "resourcepacks", "shaderpacks"],
+            &[],
+        )? {
+            if mod_path(&rel) || pack_path(&rel) {
+                if let Some(sha) = current_sha(root, &rel)? {
+                    local.insert(sha);
+                }
+            }
+        }
+    }
     for entry in m.mods.iter().chain(&m.packs) {
-        if current_sha(root, &entry.rel_path)?.as_deref() == Some(&entry.sha256) {
+        safe_path(root, &entry.rel_path)?;
+        if local.contains(&entry.sha256) {
             continue;
         }
         let has_remote = entry.remote_url.as_deref().is_some_and(public_download_url)

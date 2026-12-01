@@ -9,14 +9,15 @@ use std::sync::Arc;
 
 use reqwest::header::{HeaderMap, CONTENT_RANGE};
 use sha1::Sha1;
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha512};
 use tokio::fs;
 
+use super::DownloadPlan;
 use crate::error::DmcResult;
 use crate::net::downloader::staging::blocking;
 use crate::storage::dir_handle::BoundTarget;
 use crate::storage::{sha1_file_sync, sha256_file_sync};
-use crate::types::{DownloadItem, HashSpec};
+use crate::types::HashSpec;
 
 /// 可逐块更新的下载内容哈希状态。
 pub(crate) enum StreamingHasher {
@@ -161,10 +162,11 @@ pub async fn verify_file_hash(path: &Path, expected: &HashSpec) -> DmcResult<boo
 /// 校验在锁内打开的成品，返回已匹配的实际大小。
 pub(super) async fn matching_destination_size(
     target: Arc<BoundTarget>,
-    item: &DownloadItem,
+    plan: &DownloadPlan,
 ) -> DmcResult<Option<u64>> {
-    let expected_size = item.expected_size;
-    let hash = item.hash.clone();
+    let expected_size = plan.item.expected_size;
+    let hash = plan.item.hash.clone();
+    let sha512 = plan.sha512.clone();
     blocking(move || {
         let Some((file, len)) = target.open()? else {
             return Ok(None);
@@ -172,49 +174,88 @@ pub(super) async fn matching_destination_size(
         if expected_size.is_some_and(|size| len != size) {
             return Ok(None);
         }
-        let matches = match &hash {
-            Some(spec) => verify_open_file(file, spec).unwrap_or(false),
-            None => expected_size.is_some(),
+        let matches = if hash.is_some() || sha512.is_some() {
+            verify_open_file(file, hash.as_ref(), sha512.as_deref())?
+        } else {
+            expected_size.is_some()
         };
         Ok(matches.then_some(len))
     })
     .await
 }
 
+/// 复用上一次请求留下的字节时，只有清单摘要能把它们与当前资源绑定。
+/// Maven 回退条目可能只有 URL，即使大小恰好一致也可能是旧版内容。
+pub(super) async fn checkpoint_matches_digest(
+    plan: &DownloadPlan,
+    staged: &fs::File,
+    checkpoint_len: u64,
+) -> bool {
+    (plan.item.hash.is_some() || plan.sha512.is_some())
+        && verify_staged_file(plan, staged, checkpoint_len, None)
+            .await
+            .unwrap_or(false)
+}
+
 /// 直接校验当前暂存句柄，续传时在阻塞线程池上核对完整文件摘要。
 pub(super) async fn verify_staged_file(
-    item: &DownloadItem,
+    plan: &DownloadPlan,
     staged: &fs::File,
     actual_len: u64,
     precomputed_hex: Option<&str>,
 ) -> DmcResult<bool> {
-    if item.expected_size.is_some_and(|size| actual_len != size) {
+    if plan
+        .item
+        .expected_size
+        .is_some_and(|size| actual_len != size)
+    {
         return Ok(false);
     }
-    let Some(spec) = &item.hash else {
+    let mut hash = plan.item.hash.as_ref();
+    // Explicit manifest downloads authenticate the staged file itself, also for SHA-1-only packs.
+    let streamed = precomputed_hex.filter(|_| plan.item.allow_mirrors);
+    if let (Some(actual), Some(spec)) = (streamed, hash) {
+        if !actual.eq_ignore_ascii_case(expected_hex(spec)) {
+            return Ok(false);
+        }
+        hash = None;
+    }
+    if hash.is_none() && plan.sha512.is_none() {
         return Ok(true);
-    };
-    if let Some(actual) = precomputed_hex {
-        return Ok(actual.eq_ignore_ascii_case(expected_hex(spec)));
     }
     let file = staged.try_clone().await?.into_std().await;
-    let spec = spec.clone();
-    blocking(move || verify_open_file(file, &spec)).await
+    let hash = hash.cloned();
+    let sha512 = plan.sha512.clone();
+    blocking(move || verify_open_file(file, hash.as_ref(), sha512.as_deref())).await
 }
 
-fn verify_open_file(mut file: std::fs::File, spec: &HashSpec) -> DmcResult<bool> {
+fn verify_open_file(
+    mut file: std::fs::File,
+    spec: Option<&HashSpec>,
+    sha512: Option<&str>,
+) -> DmcResult<bool> {
     file.seek(SeekFrom::Start(0))?;
-    let mut hasher = StreamingHasher::from_spec(spec);
+    let mut hasher = spec.map(StreamingHasher::from_spec);
+    let mut strong = sha512.map(|_| Sha512::new());
     let mut buffer = [0; 64 * 1024];
     loop {
         let read = file.read(&mut buffer)?;
         if read == 0 {
-            return Ok(hasher
-                .finalize_hex()
-                .eq_ignore_ascii_case(expected_hex(spec)));
+            break;
         }
-        hasher.update(&buffer[..read]);
+        if let Some(h) = &mut hasher {
+            h.update(&buffer[..read]);
+        }
+        if let Some(h) = &mut strong {
+            h.update(&buffer[..read]);
+        }
     }
+    Ok(hasher
+        .zip(spec)
+        .is_none_or(|(h, s)| h.finalize_hex().eq_ignore_ascii_case(expected_hex(s)))
+        && strong
+            .zip(sha512)
+            .is_none_or(|(h, s)| hex::encode(h.finalize()).eq_ignore_ascii_case(s)))
 }
 
 fn expected_hex(spec: &HashSpec) -> &str {

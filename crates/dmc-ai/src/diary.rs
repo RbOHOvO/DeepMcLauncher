@@ -1,4 +1,4 @@
-//! 会话 JSONL 事件、作用域路径与逐条脱敏追加。
+//! 管理会话日记路径、单写者锁及逐条脱敏追加；每次追加都在返回前刷新。
 
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
@@ -9,195 +9,12 @@ use std::sync::{LazyLock, Mutex};
 use dmc_core::security::{resolve_in_sandbox, Redactor};
 use dmc_core::storage::{validate_id, FsPaths};
 use dmc_core::{DmcError, DmcResult, SandboxAccessMode};
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{compaction::WorkingMemoryCard, llm::UsageStats, undo::TurnSnapshotRefRecord};
+use crate::plugins::McpToolSnapshot;
 
-/// 会话所属的存储作用域。
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum SessionScope {
-    /// 全局会话。
-    Global,
-    /// 指定正式实例的会话。
-    Instance {
-        /// 实例 ID。
-        instance_id: String,
-    },
-}
-
-/// 历史分叉的来源节点，序号从零起算。
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ForkOrigin {
-    /// 原会话 ID。
-    pub session_id: String,
-    /// 原会话中包含在分叉内的最后一个事件序号。
-    pub from_seq: u64,
-}
-
-/// 工具调用的真实结账状态。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum ToolResultStatus {
-    /// 已完成。
-    Ok,
-    /// 已执行且失败。
-    Error,
-    /// 异常中断，执行状态未知。
-    Interrupted,
-    /// 玩家拒绝审批。
-    ApprovalDenied,
-    /// 审批超时。
-    ApprovalTimeout,
-    /// 取消时尚未执行或安全中止。
-    Cancelled,
-}
-
-/// 玩家确认卡的结账状态。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FeedbackDecision {
-    /// 玩家批准。
-    Approved,
-    /// 玩家拒绝。
-    Denied,
-    /// 等待超时。
-    Timeout,
-    /// 用户取消。
-    Cancelled,
-    /// 软件重启后合成关闭。
-    Interrupted,
-}
-
-/// 一条只追加的会话日记。时间字段为 Unix 毫秒。
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-pub enum DiaryEvent {
-    /// 会话首行。
-    SessionMeta {
-        /// 会话 ID。
-        session_id: String,
-        /// 存储作用域。
-        scope: SessionScope,
-        /// 上游分叉位置。
-        forked_from: Option<ForkOrigin>,
-        /// 创建时间。
-        created_at: i64,
-    },
-    /// 已脱敏的开聊快照，分叉和重启时沿用。
-    SessionContext {
-        /// 第二段提示的原始结构。
-        snapshot: Value,
-    },
-    /// 玩家开启一个对话轮次。
-    UserInput {
-        /// 对话轮次 ID。
-        turn_id: String,
-        /// 玩家原话。
-        text: String,
-        /// 一键修复关联的进程运行 ID。
-        attached_run_id: Option<String>,
-        /// 创建时间。
-        created_at: i64,
-    },
-    /// 模型思考过程。
-    AssistantReasoning {
-        /// 对话轮次 ID。
-        turn_id: String,
-        /// 思考正文。
-        reasoning_content: String,
-        /// 思考耗时（毫秒）。
-        duration_ms: u64,
-        /// 内容曾被脱敏。
-        redacted: bool,
-        /// 创建时间。
-        created_at: i64,
-    },
-    /// 模型回复正文。
-    AssistantText {
-        /// 对话轮次 ID。
-        turn_id: String,
-        /// 回复正文。
-        text: String,
-        /// 供应商返回的用量。
-        usage: Option<UsageStats>,
-        /// 创建时间。
-        created_at: i64,
-    },
-    /// 派发前已落盘的调用。
-    ToolCall {
-        /// 对话轮次 ID。
-        turn_id: String,
-        /// 供应商调用 ID。
-        call_id: String,
-        /// 原批次下标。
-        call_index: usize,
-        /// 点分工具名。
-        tool_name: String,
-        /// JSON 工具参数。
-        arguments: Value,
-        /// 创建时间。
-        created_at: i64,
-    },
-    /// 调用结账结果。
-    ToolResult {
-        /// 对话轮次 ID。
-        turn_id: String,
-        /// 供应商调用 ID。
-        call_id: String,
-        /// 原批次下标。
-        call_index: usize,
-        /// 已结账状态。
-        status: ToolResultStatus,
-        /// 是否由工作台合成。
-        synthetic: bool,
-        /// 摘要或结构化结果。
-        content: Value,
-        /// 会话绑定的外置产物 ID。
-        artifact_id: Option<String>,
-        /// 创建时间。
-        created_at: i64,
-    },
-    /// 已结束旧历史的工作记忆检查点。
-    Compaction {
-        /// 六项工作记忆。
-        summary_card: WorkingMemoryCard,
-        /// 归入摘要的最后一个逻辑事件序号（含）。
-        compacted_through_seq: u64,
-        /// 创建时间。
-        created_at: i64,
-    },
-    /// 向玩家展示确认卡。
-    FeedbackRequested {
-        /// 卡片请求 ID。
-        request_id: String,
-        /// 对话轮次 ID。
-        turn_id: String,
-        /// 卡片类别。
-        card_kind: String,
-        /// 卡片载荷。
-        payload: Value,
-        /// 创建时间。
-        created_at: i64,
-    },
-    /// 确认卡的最终决定。
-    FeedbackResolved {
-        /// 卡片请求 ID。
-        request_id: String,
-        /// 对话轮次 ID。
-        turn_id: String,
-        /// 玩家决定或合成结账。
-        decision: FeedbackDecision,
-        /// 玩家勾选的项目。
-        selected_items: Option<Vec<String>>,
-        /// 创建时间。
-        created_at: i64,
-    },
-    /// 正式实例连续写入的撤回锚点。
-    TurnSnapshotRef(TurnSnapshotRefRecord),
-}
+mod events;
+pub use events::*;
 
 /// 定位会话文件，拒绝不合法的目录段与符号链接别名。
 pub fn session_path(paths: &FsPaths, scope: &SessionScope, session_id: &str) -> DmcResult<PathBuf> {
@@ -233,32 +50,44 @@ pub struct SessionDiary {
     file: File,
     path: PathBuf,
     redactor: Redactor,
+    line_buf: Vec<u8>,
     next_seq: u64,
     expected_len: u64,
     consumed: u64,
     write_failed: bool,
+    stamp: Option<crate::presets::FileStamp>,
+    pub(crate) history_revision: u64,
 }
 
 impl SessionDiary {
-    /// 创建新会话并写入封面。已有文件会导致创建失败。
+    /// 创建新会话并原子发布首行封面。已有文件或首行写入失败不会残留空文件。
     pub fn create(
         paths: &FsPaths,
         session_id: &str,
         scope: SessionScope,
         redactor: &Redactor,
     ) -> DmcResult<Self> {
-        let path = session_path(paths, &scope, session_id)?;
-        let _creation = SESSION_CREATION_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let mut diary = Self::create_at(&path, redactor)?;
-        diary.append(&DiaryEvent::SessionMeta {
-            session_id: session_id.to_owned(),
+        Self::create_with_tools(
+            paths,
+            session_id,
             scope,
-            forked_from: None,
-            created_at: now(),
-        })?;
-        Ok(diary)
+            redactor,
+            McpToolSnapshot {
+                builtin_catalog_version: crate::tools::BuiltinCatalogVersion::V2,
+                bindings: Vec::new(),
+            },
+        )
+    }
+
+    /// 将会话授权时的工具清单与首行封面一起原子发布，避免崩溃后重新授权。
+    pub(crate) fn create_with_tools(
+        paths: &FsPaths,
+        session_id: &str,
+        scope: SessionScope,
+        redactor: &Redactor,
+        snapshot: McpToolSnapshot,
+    ) -> DmcResult<Self> {
+        publish::create_diary_atomically(paths, session_id, scope, redactor, Some(snapshot), None)
     }
 
     /// 返回当前日记路径。
@@ -280,9 +109,18 @@ impl SessionDiary {
             return Err(DmcError::invalid_params("会话封面只能出现在第一行"));
         }
         let record = redact_event(&self.redactor, event)?;
-        let mut line = serde_json::to_vec(&record)?;
-        line.push(b'\n');
-        self.write_line(&line)?;
+        self.line_buf.clear();
+        serde_json::to_writer(&mut self.line_buf, &record)?;
+        self.line_buf.push(b'\n');
+        if self.next_seq == 0 && self.line_buf.len() > MAX_COVER_BYTES {
+            return Err(DmcError::invalid_params("含工具清单的会话封面超过大小限制"));
+        }
+        let line = std::mem::take(&mut self.line_buf);
+        let write_res = self.write_line(&line);
+        if line.capacity() <= 64 * 1024 {
+            self.line_buf = line;
+        }
+        write_res?;
         let seq = self.next_seq;
         self.next_seq += 1;
         Ok((seq, record))
@@ -310,17 +148,20 @@ impl SessionDiary {
         }
         let file = options.open(path)?;
         let path = path.canonicalize()?;
-        let mut writers = WRITERS.lock().expect("会话登记锁");
+        let mut writers = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
         let expected_len = file.metadata()?.len();
         if !writers.insert(path.clone()) {
             return Err(DmcError::instance_busy("会话日记已有写者"));
         }
         Ok(Self {
             expected_len,
+            stamp: crate::presets::FileStamp::read(&file),
+            history_revision: 0,
             consumed: 0,
             file,
             path,
             redactor: redactor.clone(),
+            line_buf: Vec::new(),
             next_seq: 0,
             write_failed: false,
         })
@@ -354,6 +195,7 @@ impl SessionDiary {
         torn: bool,
     ) -> DmcResult<()> {
         self.expected_len = len;
+        self.stamp = crate::presets::FileStamp::read(&self.file);
         self.resume_at(seq as u64, torn)?;
         self.consumed = self.expected_len;
         Ok(())
@@ -369,11 +211,22 @@ impl SessionDiary {
         self.consumed = offset;
     }
 
+    pub(crate) fn stamp_matches(&self, file: &File) -> bool {
+        self.stamp.is_some() && self.stamp == crate::presets::FileStamp::read(file)
+    }
+
     fn write_line(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let was_current = self.stamp_matches(&self.file);
         let result = self.file.write_all(bytes).and_then(|()| self.file.flush());
         self.write_failed = result.is_err();
         if result.is_ok() {
             self.expected_len += bytes.len() as u64;
+            // An intervening external edit must still be visible after our next append.
+            self.stamp = if was_current {
+                crate::presets::FileStamp::read(&self.file)
+            } else {
+                None
+            };
         }
         result
     }
@@ -381,9 +234,15 @@ impl SessionDiary {
 
 impl Drop for SessionDiary {
     fn drop(&mut self) {
-        WRITERS.lock().expect("会话登记锁").remove(&self.path);
+        WRITERS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.path);
     }
 }
+
+/// 插件清单允许 4 MiB；工具绑定展开后可能更大。读写共用上限，防止发布无法恢复的封面。
+pub(crate) const MAX_COVER_BYTES: usize = 16 * 1024 * 1024;
 
 /// 封存半行所用的记录终止标记，合法 JSON 字符串不会包含该原始控制字符。
 pub(crate) const DISCARDED_TAIL: &[u8] = b"\x1e\n";
@@ -393,6 +252,11 @@ pub(crate) fn now() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
+mod publish;
 mod redaction;
+pub(crate) use publish::{create_diary_atomically, lock_path_for_delete, publish_new_diary_file};
 /// 按指定出口脱敏结构化 JSON。
-pub(crate) use redaction::{redact_event, redact_value};
+pub(crate) use redaction::*;
+
+#[cfg(test)]
+mod cover_tests;

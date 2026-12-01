@@ -43,6 +43,7 @@ CREATE TRIGGER zh_mod_index_au AFTER UPDATE ON zh_mod_index BEGIN
 END;
 CREATE TABLE trash_entries (
     id TEXT PRIMARY KEY,
+    data_root TEXT NOT NULL DEFAULT '',
     blob_filename TEXT NOT NULL UNIQUE,
     sha256 TEXT NOT NULL,
     original_instance_id TEXT NOT NULL,
@@ -86,7 +87,14 @@ pub(super) fn initialize(connection: &mut Connection) -> DmcResult<()> {
     if mode != "wal" {
         return Err(DmcError::internal("SQLite could not enable WAL mode"));
     }
-    connection.execute_batch("PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;")?;
+    connection.execute_batch(
+        "PRAGMA synchronous = FULL;
+         PRAGMA foreign_keys = ON;
+         PRAGMA temp_store = MEMORY;
+         PRAGMA cache_size = -16384;",
+    )?;
+    let _ = connection.execute_batch("PRAGMA mmap_size = 67108864;");
+    connection.set_prepared_statement_cache_capacity(32);
     let migration = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = migration.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     match version {
@@ -98,12 +106,27 @@ pub(super) fn initialize(connection: &mut Connection) -> DmcResult<()> {
             migration.execute_batch(SCHEMA_V1_TO_V2)?;
             migration.pragma_update(None, "user_version", 2)?;
         }
-        2 => {}
+        2 | 3 => {}
         _ => {
             return Err(DmcError::invalid_params(format!(
                 "Unsupported database schema version {version}"
             )))
         }
+    }
+    if version < 3 {
+        let has_scope: bool = migration.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('trash_entries') WHERE name='data_root')",
+            [], |row| row.get(0),
+        )?;
+        if !has_scope {
+            migration.execute_batch(
+                "ALTER TABLE trash_entries ADD COLUMN data_root TEXT NOT NULL DEFAULT ''",
+            )?;
+        }
+        migration.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_trash_root_sha ON trash_entries(data_root, sha256)",
+        )?;
+        migration.pragma_update(None, "user_version", 3)?;
     }
     migration.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_active_runs_open

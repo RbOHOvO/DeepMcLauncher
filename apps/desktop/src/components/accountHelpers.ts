@@ -39,25 +39,31 @@ export function accountChannelSub(account?: AccountRecord): string {
   return "AUTHLIB";
 }
 
+export type AccountResolutionStatus = "bound" | "bound_missing" | "default" | "none";
+
 export interface ResolvedAccounts {
+  status: AccountResolutionStatus;
   active?: AccountRecord;
   defaultAccount?: AccountRecord;
   overrideAccount?: AccountRecord;
+  missingOverrideId?: string;
 }
 
 export function resolveActiveAccount(
   accounts: readonly AccountRecord[],
   defaultAccountId: string | null,
-  instance?: InstanceRecord,
+  instance?: Pick<InstanceRecord, "account">,
 ): ResolvedAccounts {
-  const defaultAccount = accounts.find(({ id }) => id === defaultAccountId) ?? accounts[0];
+  const defaultAccount = accounts.find(({ id }) => id === defaultAccountId?.trim());
   const overrideId = instance?.account.override_account_id?.trim();
-  const overrideAccount = overrideId ? accounts.find(({ id }) => id === overrideId) : undefined;
-  return {
-    active: overrideAccount ?? defaultAccount,
-    defaultAccount,
-    overrideAccount,
-  };
+  if (!overrideId) {
+    return { status: defaultAccount ? "default" : "none", active: defaultAccount, defaultAccount };
+  }
+
+  // 启动器按配置里的 ID 选人。即使名册里还有其他人，也不能用他们的身份代替失效绑定。
+  const overrideAccount = accounts.find(({ id }) => id === overrideId);
+  if (!overrideAccount) return { status: "bound_missing", missingOverrideId: overrideId, defaultAccount };
+  return { status: "bound", active: overrideAccount, overrideAccount, defaultAccount };
 }
 
 export function parseAvailableProfiles(hint?: string): SkinProfileOption[] {

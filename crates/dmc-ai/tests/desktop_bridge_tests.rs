@@ -113,6 +113,9 @@ async fn l3_approval_hub_publishes_events_shares_http_popup_times_out_and_blocks
         .request_approval(L3ApprovalRequest {
             channel: DispatchChannel::DesktopUi,
             command: "instance.delete".into(),
+            origin_session_id: None,
+            origin_turn_id: None,
+            require_typed_confirmation: true,
             target_summary: "inst-deny".into(),
             risk_summary: "timeout test".into(),
             fixed_timeout_secs: 1,
@@ -267,20 +270,42 @@ async fn ai_feedback_hub_and_clone_diff_card_evaluate_amber_partial_selection() 
 #[test]
 fn export_desktop_command_schemas_merges_core_and_ai_with_byte_determinism() {
     let ai_only = export_ai_command_schemas(None).unwrap();
-    assert_eq!(ai_only.len(), 11);
-    for expected in [
+    let expected_commands = [
+        "ai.presets_list",
+        "ai.presets_upsert",
+        "ai.presets_delete",
         "ai.profile_list",
         "ai.profile_upsert",
         "ai.profile_delete",
         "ai.profile_test",
+        "ai.profile_models",
         "ai.session_list",
         "ai.session_open",
         "ai.session_fork",
+        "ai.session_delete",
+        "ai.session_compact",
+        "ai.session_search",
+        "ai.read_image",
+        "ai.memory_get",
+        "ai.memory_set",
         "ai.send_message",
         "ai.cancel",
         "ai.undo_turn",
+        "ai.undo_status",
         "ai.evaluate_clone_diff_card",
-    ] {
+        "ai.workspace_files",
+        "ai.tools_list",
+        "ai.plugins_get",
+        "ai.mcp_upsert",
+        "ai.mcp_delete",
+        "ai.mcp_toggle",
+        "ai.mcp_test",
+        "ai.skill_upsert",
+        "ai.skill_delete",
+        "ai.skill_toggle",
+    ];
+    assert_eq!(ai_only.len(), expected_commands.len());
+    for expected in expected_commands {
         assert!(ai_only.contains_key(expected), "missing {expected}");
     }
 

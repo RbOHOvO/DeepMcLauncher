@@ -13,6 +13,8 @@ fn input(text: &str) -> DiaryEvent {
         turn_id: "t".into(),
         text: text.into(),
         attached_run_id: None,
+        mode: None,
+        images: Vec::new(),
         created_at: 1,
     }
 }
@@ -106,6 +108,7 @@ fn summary_scan_preserves_bad_line_torn_tail_and_scope_rules() {
             scope,
             created_at: 1,
             forked_from: None,
+            mcp_tools: None,
         };
         let mut file = File::create(root.join(format!("{name}.jsonl"))).unwrap();
         writeln!(file, "{}", serde_json::to_string(&event).unwrap()).unwrap();

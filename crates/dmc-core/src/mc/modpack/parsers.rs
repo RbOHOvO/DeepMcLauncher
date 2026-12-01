@@ -92,8 +92,19 @@ fn parse_modrinth<R: Read + Seek>(
                     "整合包文件 {rel_path} 缺少有效的 HTTPS 下载地址。"
                 )));
             }
-            let sha1 = non_empty(&entry["hashes"]["sha1"]).map(|s| s.to_ascii_lowercase());
-            let sha512 = non_empty(&entry["hashes"]["sha512"]).map(|s| s.to_ascii_lowercase());
+            let digest = |key: &str, len| {
+                entry["hashes"][key]
+                    .as_str()
+                    .filter(|s| s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                    .map(str::to_ascii_lowercase)
+            };
+            let sha1 = digest("sha1", 40);
+            let sha512 = digest("sha512", 128);
+            if sha1.is_none() && sha512.is_none() {
+                return Err(DmcError::invalid_params(format!(
+                    "整合包文件 {rel_path} 缺少有效的 SHA-512 或 SHA-1 摘要。"
+                )));
+            }
             let file_size = entry["fileSize"].as_u64();
             remote_files.push(ModpackRemoteFile {
                 rel_path,

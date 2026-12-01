@@ -1,30 +1,30 @@
 //! 构造脱敏的 Chat Completions 请求，并驱动可取消的 SSE 与脱敏事件推送。
 
+mod error_diag;
 mod prepared;
+mod stream;
+mod stream_deltas;
+mod transport;
 
 use prepared::PreparedStep;
 /// 请求组装接口与已脱敏的结构化正文。
-pub use prepared::{build_chat_request, ChatRequest};
+pub use prepared::{build_chat_request, build_chat_request_with_effort, ChatRequest};
+pub(crate) use stream_deltas::publish_usage;
+#[cfg(test)]
+pub(crate) use stream_deltas::SafeDeltas;
 
-use std::io::{self, Cursor, Read, Write};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::borrow::Cow;
 use std::time::Duration;
 
-use crate::profile_credentials::completion_url;
 use dmc_core::security::{RedactionExit, Redactor};
-use dmc_core::{
-    AiProfileMeta, DmcError, DmcResult, EventBus, RedactedSecret, TOPIC_AI_STREAM_DELTA,
-};
-use futures_util::StreamExt;
+use dmc_core::{AiProfileMeta, DmcError, DmcResult, EventBus, RedactedSecret};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::diary::DiaryEvent;
-use crate::llm_sse::{SseParser, StreamDelta, StreamResponse};
-use crate::prompt::Prompt;
-use crate::{AiStreamDelta, AiStreamDeltaEvent};
+use crate::llm_sse::StreamResponse;
+use crate::prompt::{Prompt, ReasoningEffort};
 
 /// 供应商返回的单步用量与观测指标。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,6 +37,9 @@ pub struct UsageStats {
     pub total_tokens: u64,
     /// DeepSeek 报告的命中 token 数。
     pub prompt_cache_hit_tokens: Option<u64>,
+    /// DeepSeek 报告的未命中 token 数（DSH 缓存观测指标）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_miss_tokens: Option<u64>,
     /// OpenAI 兼容接口报告的缓存输入 token 数。
     pub cached_tokens: Option<u64>,
 }
@@ -68,8 +71,11 @@ pub struct ChatCompletion {
 #[derive(Clone, Debug)]
 pub struct LlmClient {
     client: Client,
+    checked_tools: prepared::CheckedTools,
+    frozen_messages: prepared::PrefixCache,
     redactor: Redactor,
     events: EventBus,
+    image_paths: Option<dmc_core::storage::FsPaths>,
 }
 
 impl LlmClient {
@@ -81,11 +87,7 @@ impl LlmClient {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|_| DmcError::network("无法初始化模型客户端"))?;
-        Ok(Self {
-            client,
-            redactor,
-            events,
-        })
+        Ok(Self::with_client(client, redactor, events))
     }
 
     /// 复用核心 `NetClient` 的代理、DoH 与礼貌 `User-Agent`，同时启用 120s 读超时并禁用重定向防携 Key 跳转。
@@ -98,11 +100,24 @@ impl LlmClient {
             Some(Duration::from_secs(120)),
             reqwest::redirect::Policy::none(),
         )?;
-        Ok(Self {
+        Ok(Self::with_client(client, redactor, events))
+    }
+
+    fn with_client(client: Client, redactor: Redactor, events: EventBus) -> Self {
+        Self {
             client,
+            checked_tools: Default::default(),
+            frozen_messages: Default::default(),
             redactor,
             events,
-        })
+            image_paths: None,
+        }
+    }
+
+    /// 绑定数据根路径以支持多模态图片附件的会话安全回读。
+    pub(crate) fn with_paths(mut self, paths: Option<dmc_core::storage::FsPaths>) -> Self {
+        self.image_paths = paths;
+        self
     }
 
     /// 发出流式请求并推送脱敏增量。可选凭据只进入受控鉴权头。
@@ -114,11 +129,20 @@ impl LlmClient {
         turn: &ChatTurn<'_>,
         cancel: &CancellationToken,
     ) -> DmcResult<ChatCompletion> {
-        self.stream_prepared_step(profile, api_key, prompt, turn, cancel, false, None)
-            .await
+        self.stream_prepared_step(
+            profile,
+            api_key,
+            prompt,
+            turn,
+            cancel,
+            false,
+            ReasoningEffort::Auto,
+            None,
+        )
+        .await
     }
 
-    /// 执行模型步骤，支持只生成总结的请求。
+    /// 执行模型步骤，支持总结模式、推理深度与瞬态故障退避重试。
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn stream_prepared_step(
         &self,
@@ -128,214 +152,109 @@ impl LlmClient {
         turn: &ChatTurn<'_>,
         cancel: &CancellationToken,
         summary_only: bool,
+        effort: ReasoningEffort,
         prepared: Option<PreparedStep>,
     ) -> DmcResult<ChatCompletion> {
-        let bearer = api_key
-            .map(RedactedSecret::expose_secret)
-            .filter(|key| !key.is_empty());
-        let mut builder = self.client.post(completion_url(&profile.base_url)?);
-        if let Some(key) = bearer {
-            builder = builder.bearer_auth(key);
-        }
-        let request = self.ready_step(profile, api_key, prompt, turn, summary_only, prepared)?;
-        let builder = builder
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(request.encoded);
-        let response = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Err(DmcError::cancelled("已取消模型生成")),
-            response = builder.send() => response.map_err(|_| DmcError::network("无法连接模型服务"))?,
-        };
-        if !response.status().is_success() {
-            return Err(DmcError::network(format!(
-                "模型接口返回 HTTP {}",
-                response.status().as_u16()
-            )));
-        }
-        let mut publisher = SafeDeltas::new(&self.redactor, &self.events, turn);
-        let mut stream = response.bytes_stream();
-        let mut parser = SseParser::new(cancel.clone());
-        while !parser.is_done() {
-            let next = tokio::select! {
-                biased;
-                () = cancel.cancelled() => return Err(DmcError::cancelled("已取消模型生成")),
-                next = stream.next() => next,
-            };
-            let Some(bytes) = next else { break };
-            let bytes = bytes.map_err(|_| DmcError::network("模型流式连接中断"))?;
-            publisher.push(parser.feed(&bytes)?);
-        }
-        let (mut response, tail) = parser.finish()?;
-        publisher.push(tail);
-        publisher.finish().await;
+        let request = self.ready_step(
+            profile,
+            api_key,
+            prompt,
+            turn,
+            summary_only,
+            effort,
+            prepared,
+        )?;
+        let http = self.build_http_request(profile, api_key, request.encoded)?;
+        let mut response = self
+            .stream_once_with_pre_output_retry(&http, request.revision, turn, cancel)
+            .await?;
         publish_usage(
             &self.redactor,
             &self.events,
             turn,
             response.usage.clone().unwrap_or_default(),
         );
-        let reasoning = self
+        let reasoning_redacted = match self
             .redactor
-            .redact_for_exit(RedactionExit::ToolResult, &response.reasoning_content);
-        let reasoning_redacted = reasoning != response.reasoning_content;
-        response.reasoning_content = reasoning;
-        response.text = self
+            .redact_for_exit_cow(RedactionExit::ToolResult, &response.reasoning_content)
+        {
+            Cow::Borrowed(_) => false,
+            Cow::Owned(masked) => {
+                let changed = masked != response.reasoning_content;
+                response.reasoning_content = masked;
+                changed
+            }
+        };
+        if let Cow::Owned(masked) = self
             .redactor
-            .redact_for_exit(RedactionExit::ToolResult, &response.text);
+            .redact_for_exit_cow(RedactionExit::ToolResult, &response.text)
+        {
+            response.text = masked;
+        }
         Ok(ChatCompletion {
             response,
             reasoning_redacted,
             reasoning_context_reset: request.reasoning_context_reset,
         })
     }
-}
 
-/// 推送一次完成的模型步骤的用量。
-pub(crate) fn publish_usage(
-    redactor: &Redactor,
-    events: &EventBus,
-    turn: &ChatTurn<'_>,
-    mut usage: UsageStats,
-) {
-    usage.cached_tokens = usage.cached_tokens.or(usage.prompt_cache_hit_tokens);
-    let session = redactor.redact_for_exit(RedactionExit::ToolResult, turn.session_id);
-    let turn_id = redactor.redact_for_exit(RedactionExit::ToolResult, turn.turn_id);
-    events.publish_typed(
-        TOPIC_AI_STREAM_DELTA,
-        &AiStreamDeltaEvent::new(&session, &turn_id, AiStreamDelta::Usage { usage }),
-    );
-}
-
-/// 使用流式脱敏器发布正文和思考事件。
-pub(crate) struct SafeDeltas {
-    text: Option<RedactedStream>,
-    reasoning: Option<RedactedStream>,
-}
-
-impl SafeDeltas {
-    /// 按事件订阅状态启动增量脱敏流。
-    pub(crate) fn new(redactor: &Redactor, events: &EventBus, turn: &ChatTurn<'_>) -> Self {
-        let mut output = Self {
-            text: None,
-            reasoning: None,
+    /// 供 DSH 缓存友好压缩调用的非流式前缀复放请求（复用完整热缓存前缀）。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn complete_prefix_replay(
+        &self,
+        profile: &AiProfileMeta,
+        api_key: Option<&RedactedSecret>,
+        prompt: &Prompt,
+        turn: &ChatTurn<'_>,
+        effort: ReasoningEffort,
+        instruction: &str,
+        cancel: &CancellationToken,
+    ) -> DmcResult<String> {
+        if let Some(key) = api_key {
+            self.redactor.register("api_key", key.expose_secret());
+        }
+        let revision = self.redactor.revision();
+        let body = prepared::build_compaction_request(
+            profile,
+            prompt,
+            turn,
+            &self.redactor,
+            effort,
+            instruction,
+        )?;
+        let http = self.build_http_request(profile, api_key, body)?;
+        let response = self.post_json_with_retry(&http, revision, cancel).await?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+        let bytes = match crate::http_read::read_response_bounded(
+            response,
+            2 * 1024 * 1024,
+            deadline,
+            cancel,
+        )
+        .await
+        {
+            Ok(b) => b,
+            Err(crate::http_read::BoundedReadError::Cancelled) => {
+                return Err(DmcError::cancelled("已取消压缩摘要"))
+            }
+            Err(crate::http_read::BoundedReadError::Timeout) => {
+                return Err(DmcError::network("读取压缩摘要响应超时"))
+            }
+            Err(crate::http_read::BoundedReadError::TooLarge) => {
+                return Err(DmcError::network("压缩摘要响应超过 2 MiB 安全上限"))
+            }
+            Err(crate::http_read::BoundedReadError::Transport(_)) => {
+                return Err(DmcError::network("读取压缩摘要响应失败"))
+            }
         };
-        if events.receiver_count() != 0 {
-            let session_id = redactor.redact_for_exit(RedactionExit::ToolResult, turn.session_id);
-            let turn_id = redactor.redact_for_exit(RedactionExit::ToolResult, turn.turn_id);
-            let start = |reasoning| {
-                RedactedStream::new(
-                    redactor.clone(),
-                    DeltaWriter {
-                        events: events.clone(),
-                        session_id: session_id.clone(),
-                        turn_id: turn_id.clone(),
-                        reasoning,
-                    },
-                )
-            };
-            output.text = Some(start(false));
-            output.reasoning = Some(start(true));
-        }
-        output
-    }
-
-    /// 将解析器产出的分片交给脱敏流。
-    pub(crate) fn push(&mut self, deltas: Vec<StreamDelta>) {
-        for delta in deltas {
-            let (worker, value) = match delta {
-                StreamDelta::Text(value) => (&self.text, value),
-                StreamDelta::Reasoning(value) => (&self.reasoning, value),
-            };
-            if let Some(worker) = worker {
-                let _ = worker.input.send(Some(value));
-            }
-        }
-    }
-
-    /// 完成增量脱敏并等待所有分片发出。
-    pub(crate) async fn finish(self) {
-        let workers = [self.text, self.reasoning];
-        for worker in workers.iter().flatten() {
-            let _ = worker.input.send(None);
-        }
-        for worker in workers.into_iter().flatten() {
-            let _ = worker.task.await;
-        }
-    }
-}
-
-// 跨分片的秘密由核心流式脱敏器识别。只有完整安全行立即推送，最后半行在正常结束时刷新。
-struct RedactedStream {
-    input: Sender<Option<String>>,
-    task: JoinHandle<()>,
-}
-
-impl RedactedStream {
-    fn new(redactor: Redactor, writer: DeltaWriter) -> Self {
-        let (input, queue) = mpsc::channel();
-        let task = tokio::task::spawn_blocking(move || {
-            let reader = DeltaReader {
-                queue,
-                pending: Cursor::new(Vec::new()),
-            };
-            let _ = redactor.redact_reader(reader, writer);
-        });
-        Self { input, task }
-    }
-}
-
-struct DeltaReader {
-    queue: Receiver<Option<String>>,
-    pending: Cursor<Vec<u8>>,
-}
-
-impl Read for DeltaReader {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let count = self.pending.read(buf)?;
-        if count != 0 || buf.is_empty() {
-            return Ok(count);
-        }
-        match self.queue.recv() {
-            Ok(Some(value)) => {
-                self.pending = Cursor::new(value.into_bytes());
-                self.pending.read(buf)
-            }
-            Ok(None) => Ok(0),
-            // 取消或失败不把残缺的敏感串当作合法输出刷新。
-            Err(_) => Err(io::Error::other("模型增量流取消")),
-        }
-    }
-}
-
-struct DeltaWriter {
-    events: EventBus,
-    session_id: String,
-    turn_id: String,
-    reasoning: bool,
-}
-
-impl Write for DeltaWriter {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let delta = std::str::from_utf8(buf).map_err(io::Error::other)?;
-        if !delta.is_empty() {
-            let delta = if self.reasoning {
-                AiStreamDelta::Reasoning {
-                    delta: delta.to_owned(),
-                }
-            } else {
-                AiStreamDelta::Text {
-                    delta: delta.to_owned(),
-                }
-            };
-            self.events.publish_typed(
-                TOPIC_AI_STREAM_DELTA,
-                &AiStreamDeltaEvent::new(&self.session_id, &self.turn_id, delta),
-            );
-        }
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
+        let payload: serde_json::Value = serde_json::from_slice(&bytes)
+            .map_err(|_| DmcError::network("压缩摘要响应不是合法 JSON"))?;
+        let content = payload
+            .pointer("/choices/0/message/content")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        Ok(self
+            .redactor
+            .redact_for_exit(RedactionExit::ToolResult, content))
     }
 }

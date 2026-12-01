@@ -178,3 +178,101 @@ async fn clone_mutex_allows_read_during_active_run_and_version_segment_allows_pl
         assert!(validate_version_segment(bad).is_err(), "{bad}");
     }
 }
+
+#[tokio::test]
+async fn independent_appdirs_share_os_write_locks_and_active_game_leases() {
+    use crate::storage::FsPaths;
+    use crate::{AppCore, GameSpec, InstanceConfig, LoaderKind};
+    const CHILD_ROOT: &str = "DMC_TEST_SHARED_INSTANCE_LOCK_ROOT";
+    let id = "shared-run-lease-test";
+    if let Some(root) = std::env::var_os(CHILD_ROOT) {
+        let root = std::path::PathBuf::from(root);
+        let child = AppCore::open(FsPaths::from_roots(
+            root.join("child-app"),
+            root.join("data"),
+        ))
+        .unwrap();
+        assert_eq!(
+            child.create_instance_snapshot(id).await.unwrap_err().code,
+            ErrorCode::InstanceBusy
+        );
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("data");
+    let open = |name| AppCore::open(FsPaths::from_roots(temp.path().join(name), &data)).unwrap();
+    let a = open("a");
+    let b = open("b");
+    let check_child = || {
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "storage::locks::tests::independent_appdirs_share_os_write_locks_and_active_game_leases"])
+            .env(CHILD_ROOT, temp.path())
+            .output().unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stdout)
+        );
+        assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+    };
+    let cfg = InstanceConfig::new(
+        id,
+        "Shared",
+        "today",
+        GameSpec {
+            mc_version: "1.21".into(),
+            loader: LoaderKind::Vanilla,
+            loader_version: String::new(),
+        },
+    );
+    a.create_instance(&cfg).await.unwrap();
+    let lock_file = File::open(data.join(format!(".dmc-locks/instances/{id}.lock"))).unwrap();
+    let a_guard = a
+        .instance_locks()
+        .acquire_for_write(id, a.db().unwrap())
+        .await
+        .unwrap();
+    assert!(FileExt::try_lock_exclusive(&lock_file).is_err());
+    {
+        let mut write = Box::pin(b.create_instance_snapshot(id));
+        assert!(futures_util::poll!(&mut write).is_pending());
+    }
+    check_child();
+    drop(a_guard);
+    FileExt::try_lock_exclusive(&lock_file).unwrap();
+    assert_eq!(
+        b.create_instance_snapshot(id).await.unwrap_err().code,
+        ErrorCode::InstanceBusy
+    );
+    drop(lock_file);
+
+    let db = a.db().unwrap();
+    db.insert_run_starting("game", id, None).unwrap();
+    let path = data.join(format!(".dmc-locks/runs/{id}/game.lease"));
+    assert!(path.is_file());
+    assert_eq!(
+        b.create_instance_snapshot(id).await.unwrap_err().code,
+        ErrorCode::InstanceBusy
+    );
+    let pid = std::process::id();
+    let birth = crate::mc::query_proc_start_time_ns(pid).unwrap();
+    db.mark_run_running("game", pid, birth).unwrap();
+    let lease: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(lease["pid"], pid);
+    assert_eq!(lease["proc_start_time_ns"], birth);
+    assert!(lease["app_id"].is_string());
+    assert_eq!(
+        b.create_instance_snapshot(id).await.unwrap_err().code,
+        ErrorCode::InstanceBusy
+    );
+    check_child();
+    db.mark_run_exited("game").unwrap();
+    assert!(!path.exists());
+    b.create_instance_snapshot(id).await.unwrap();
+    db.insert_run_starting("reused", id, None).unwrap();
+    db.mark_run_running("reused", pid, birth - 2_000_000_000)
+        .unwrap();
+    // A disappeared or reused process no longer blocks another AppDir.
+    b.create_instance_snapshot(id).await.unwrap();
+    assert!(!path.with_file_name("reused.lease").exists());
+}

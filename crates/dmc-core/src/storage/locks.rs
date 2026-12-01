@@ -59,6 +59,33 @@ impl AppLock {
 type LockTable = HashMap<String, Weak<AsyncMutex<()>>>;
 static LOCKS: LazyLock<Mutex<LockTable>> = LazyLock::new(Mutex::default);
 
+/// Owns the local guard and the advisory file lock for the entire operation.
+#[derive(Debug)]
+pub struct InstanceGuard {
+    _shared: Option<File>,
+    _local: OwnedMutexGuard<()>,
+}
+
+impl InstanceGuard {
+    fn bind(local: OwnedMutexGuard<()>, id: &str, db: &AppDb) -> DmcResult<Self> {
+        Ok(Self {
+            _shared: db
+                .leases
+                .as_ref()
+                .map(|leases| leases.lock(id))
+                .transpose()?,
+            _local: local,
+        })
+    }
+
+    pub(crate) fn local(local: OwnedMutexGuard<()>) -> Self {
+        Self {
+            _shared: None,
+            _local: local,
+        }
+    }
+}
+
 /// 进程内按实例/副本维度分桶的异步互斥锁协调器（弱引用自动回收空闲锁槽，无内存泄漏）。
 #[derive(Debug, Default, Clone, Copy)]
 pub struct InstanceLockManager;
@@ -70,12 +97,22 @@ impl InstanceLockManager {
         acquire_lock_key(instance_id.to_ascii_lowercase()).await
     }
 
-    /// 应用同步启动时尝试获取实例锁，繁忙时由之后的维护入口继续处理。
-    pub(crate) fn try_acquire(&self, instance_id: &str) -> DmcResult<Option<OwnedMutexGuard<()>>> {
-        validate_id(instance_id)?;
-        Ok(mutex_for(instance_id.to_ascii_lowercase())?
-            .try_lock_owned()
-            .ok())
+    /// Hold the process and DataRoot locks without checking running JVMs (multi-launch).
+    pub(crate) async fn acquire_scoped(&self, id: &str, db: &AppDb) -> DmcResult<InstanceGuard> {
+        InstanceGuard::bind(self.acquire(id).await?, id, db)
+    }
+
+    /// Skip startup maintenance while another process or task holds the instance lock.
+    pub(crate) fn try_acquire(&self, id: &str, db: &AppDb) -> DmcResult<Option<InstanceGuard>> {
+        validate_id(id)?;
+        let Ok(local) = mutex_for(id.to_ascii_lowercase())?.try_lock_owned() else {
+            return Ok(None);
+        };
+        match InstanceGuard::bind(local, id, db) {
+            Ok(guard) => Ok(Some(guard)),
+            Err(error) if error.code == crate::ErrorCode::InstanceBusy => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     /// 获取正式实例写锁，并核验该正式实例无存活或未核实 `STARTING` 进程（运行中的隔离副本 `is_clone = 1` 不阻塞正式实例）。
@@ -83,8 +120,9 @@ impl InstanceLockManager {
         &self,
         instance_id: &str,
         db: &AppDb,
-    ) -> DmcResult<OwnedMutexGuard<()>> {
-        let guard = self.acquire(instance_id).await?;
+    ) -> DmcResult<InstanceGuard> {
+        let guard = self.acquire_scoped(instance_id, db).await?;
+        db.require_shared_idle(instance_id, false)?;
         let active = db.list_active_for_instance(instance_id)?;
         if active.is_empty() {
             return Ok(guard);
@@ -133,8 +171,9 @@ impl InstanceLockManager {
         &self,
         instance_id: &str,
         db: &AppDb,
-    ) -> DmcResult<OwnedMutexGuard<()>> {
-        let guard = self.acquire(instance_id).await?;
+    ) -> DmcResult<InstanceGuard> {
+        let guard = self.acquire_scoped(instance_id, db).await?;
+        db.require_shared_idle(instance_id, true)?;
         let active = db.list_active_for_instance_including_clones(instance_id)?;
         if active.is_empty() {
             return Ok(guard);
@@ -211,6 +250,63 @@ pub fn validate_version_segment(version: &str) -> DmcResult<()> {
         return Err(DmcError::invalid_params("Invalid version segment"));
     }
     Ok(())
+}
+
+/// 按单个实例维度跟踪在途安装/导入状态的轻量协调器（跨实例完全隔离，互不阻塞）。
+#[derive(Debug, Default, Clone)]
+pub struct InstallRegistry {
+    active: Arc<Mutex<HashMap<String, String>>>,
+}
+
+/// 单个实例正在安装/导入期间持有的 RAII 守卫，离开作用域或取消/报错时自动释放。
+#[derive(Debug)]
+pub struct InstanceInstallGuard {
+    active: Arc<Mutex<HashMap<String, String>>>,
+    key: String,
+}
+
+impl Drop for InstanceInstallGuard {
+    fn drop(&mut self) {
+        let mut set = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        set.remove(&self.key);
+    }
+}
+
+impl InstallRegistry {
+    /// 标记指定实例进入安装态；同一实例并发重复安装直接返回 `INSTANCE_BUSY`，其他实例不受影响。
+    pub fn begin(&self, instance_id: &str) -> DmcResult<InstanceInstallGuard> {
+        validate_id(instance_id)?;
+        let key = instance_id.to_ascii_lowercase();
+        let mut set = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        if set.contains_key(&key) {
+            return Err(DmcError::instance_busy("该版本正在安装中，请勿重复操作。"));
+        }
+        set.insert(key.clone(), instance_id.to_owned());
+        Ok(InstanceInstallGuard {
+            active: Arc::clone(&self.active),
+            key,
+        })
+    }
+
+    /// Snapshot instance identities under the same mutex used for guard registration and removal.
+    pub fn active_instances(&self) -> Vec<String> {
+        let mut ids: Vec<_> = self
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    /// 检查指定实例当前是否正在安装或导入。
+    pub fn is_installing(&self, instance_id: &str) -> bool {
+        let key = instance_id.to_ascii_lowercase();
+        let set = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        set.contains_key(&key)
+    }
 }
 
 #[cfg(test)]

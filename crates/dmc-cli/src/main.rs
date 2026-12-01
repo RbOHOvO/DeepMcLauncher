@@ -1,8 +1,12 @@
-//! `dmc` 命令行入口，解析参数并向标准输出写入单行 JSON。
+//! `dmc` 命令行入口，解析参数并向标准输出写入单行 JSON（含可取消有界异步 SSE 输出循环）。
+//!
+//! Copyright (C) 2026 RbOH_OvO. Licensed under GPL-3.0-only with Section 7
+//! Additional Terms (see `LICENSE` and `ADDITIONAL_TERMS.md`).
 
-use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{error::ErrorKind, Parser, Subcommand};
@@ -10,12 +14,14 @@ use dmc_cli::{
     client::{resolve_paths, DmcClient},
     shortcuts,
 };
-use dmc_core::{export_command_schemas, CallRequest, CallResponse, DmcError, DmcResult, ErrorCode};
-use serde::Serialize;
+use dmc_core::{export_command_schemas, CallRequest, DmcError, DmcResult, ErrorCode};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 mod auth;
+mod stdout_io;
+
+use stdout_io::{finish, stream_events_async};
 
 #[derive(Debug, Parser)]
 #[command(name = "dmc", version, about = "DeepMinecraft 命令行工具")]
@@ -101,8 +107,8 @@ enum Command {
     Auth(auth::Auth),
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
+    let untainted = AtomicBool::new(false);
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(error)
@@ -115,17 +121,29 @@ async fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Err(_) => {
-            return finish(Err(DmcError::invalid_params(
-                "命令行参数无效，请查看 dmc --help。",
-            )))
+            return finish(
+                Err(DmcError::invalid_params(
+                    "命令行参数无效，请查看 dmc --help。",
+                )),
+                false,
+                &untainted,
+            )
         }
     };
+    execute(cli)
+}
+
+// Help, version and argument errors are synchronous and need no worker threads.
+#[tokio::main]
+async fn execute(cli: Cli) -> ExitCode {
+    let is_events = matches!(cli.command, Command::Events { .. });
     let timeout = cli.timeout;
     let cancel = CancellationToken::new();
-    let work = run(cli, cancel.clone());
+    let stdout_tainted = Arc::new(AtomicBool::new(false));
+    let work = run(cli, cancel.clone(), Arc::clone(&stdout_tainted));
     tokio::pin!(work);
     let reason = tokio::select! {
-        result = &mut work => return finish(result),
+        result = &mut work => return finish(result, false, &stdout_tainted),
         signal = tokio::signal::ctrl_c() => match signal {
             Ok(()) => DmcError::cancelled("已收到 Ctrl+C。"),
             Err(_) => DmcError::internal("无法监听 Ctrl+C。"),
@@ -133,10 +151,12 @@ async fn main() -> ExitCode {
         () = deadline(timeout) => DmcError::cancelled("命令行等待超时。"),
     };
     cancel.cancel();
-    // 离线写入可能已经进入事务提交阶段，等待其结束再释放应用锁。
+    // 离线写入可能已经进入事务提交阶段，等待其结束再释放应用锁；SSE 流在取消后快速排空或中止。
     match work.await {
-        Err(error) if error.code == ErrorCode::Cancelled => finish(Err(reason)),
-        result => finish(result),
+        Err(error) if error.code == ErrorCode::Cancelled => {
+            finish(Err(reason), is_events, &stdout_tainted)
+        }
+        result => finish(result, is_events, &stdout_tainted),
     }
 }
 
@@ -147,39 +167,34 @@ async fn deadline(timeout: Option<u64>) {
     }
 }
 
-async fn run(cli: Cli, cancel: CancellationToken) -> DmcResult<Option<Value>> {
-    // 参数错误在任何文件初始化或网络探测之前报告。
-    let operation = match cli.command {
-        Command::Schema { command } => {
-            return Ok(Some(serde_json::to_value(export_command_schemas(
-                command.as_deref(),
-            )?)?))
-        }
-        Command::Status => Operation::Status,
-        Command::Events { topic } => Operation::Events(topic),
-        Command::Auth(command) => Operation::Auth(command),
-        command => Operation::Call(command.into_request()?),
+async fn run(
+    cli: Cli,
+    cancel: CancellationToken,
+    stdout_tainted: Arc<AtomicBool>,
+) -> DmcResult<Option<Value>> {
+    // 仅在参数校验通过后探测端点，离线 schema 导出无需连接。
+    let connect = async {
+        let verify_root = cli.data_root.is_some() || std::env::var_os("DMC_DATA_ROOT").is_some();
+        let paths = resolve_paths(cli.app_dir, cli.data_root)?;
+        DmcClient::connect_for_root(paths, verify_root, &cancel).await
     };
-    let paths = resolve_paths(cli.app_dir, cli.data_root)?;
-    let client = DmcClient::connect(paths, &cancel).await?;
-    match operation {
-        Operation::Call(request) => client.call(request, cancel).await.map(Some),
-        Operation::Auth(command) => command.run(&client, cancel).await.map(Some),
-        Operation::Status => client.status(cancel).await.map(Some),
-        Operation::Events(topics) => {
-            client
-                .events(topics.as_deref(), &cancel, |frame| write_json(&frame))
+    match cli.command {
+        Command::Schema { command } => {
+            let schemas = export_command_schemas(command.as_deref())?;
+            Ok(Some(Value::Object(schemas.into_iter().collect())))
+        }
+        Command::Status => connect.await?.status(cancel).await.map(Some),
+        Command::Auth(command) => command.run(&connect.await?, cancel).await.map(Some),
+        Command::Events { topic } => {
+            stream_events_async(&connect.await?, topic.as_deref(), &cancel, &stdout_tainted)
                 .await?;
             Ok(None)
         }
+        command => {
+            let request = command.into_request()?;
+            connect.await?.call(request, cancel).await.map(Some)
+        }
     }
-}
-
-enum Operation {
-    Call(CallRequest),
-    Auth(auth::Auth),
-    Status,
-    Events(Option<String>),
 }
 
 impl Command {
@@ -229,31 +244,4 @@ impl Command {
             }
         })
     }
-}
-
-fn finish(result: DmcResult<Option<Value>>) -> ExitCode {
-    let (response, code) = match result {
-        Ok(None) => return ExitCode::SUCCESS,
-        Ok(Some(value)) => (CallResponse::success(value), 0),
-        Err(error) => {
-            let code = error.exit_code() as u8;
-            (CallResponse::failure(error), code)
-        }
-    };
-    match write_json(&response) {
-        Ok(()) => ExitCode::from(code),
-        Err(error) => {
-            eprintln!("{error}");
-            ExitCode::FAILURE
-        }
-    }
-}
-
-fn write_json(value: &impl Serialize) -> DmcResult<()> {
-    let mut line = serde_json::to_vec(value)?;
-    line.push(b'\n');
-    let mut stdout = io::stdout().lock();
-    stdout.write_all(&line)?;
-    stdout.flush()?;
-    Ok(())
 }

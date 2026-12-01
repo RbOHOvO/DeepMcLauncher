@@ -7,37 +7,40 @@ button:disabled,select:disabled,input:disabled { cursor:default }
 input:not([type="checkbox"],[type="radio"],[type="range"],[type="button"],[type="submit"],[type="reset"]),
 textarea,[contenteditable="true"] { user-select:text; -webkit-user-select:text; cursor:text }
 .virtual-log,.virtual-log-line,.codebox,pre,.st-device-code,.st-path,
-.a-message p,.a-message li,.a-message code,.a-reasoning,.a-artifact pre,#feedback .toast-details {
+.a-message p,.a-message li,.a-message code,.a-md,.a-md *,.a-thought-body,.a-tool-detail pre,.a-artifact pre,#feedback .toast-details {
   user-select:text; -webkit-user-select:text; cursor:text;
 }
 #l3-modal .target { user-select:all; -webkit-user-select:all; cursor:text }
-#sheet[data-mode="sub"] :is(.rail,.stage) { height:100% }
-#sheet[data-mode="sub"] .dock { visibility:hidden; opacity:0; pointer-events:none }
-.win-drag { position:absolute; left:124px; right:108px; top:0; height:58px; z-index:18; -webkit-app-region:drag }
-#sheet[data-mode="sub"] .win-drag { right:112px; height:78px }
+#sheet[data-mode="sub"] .dock { display:none }
+.win-drag { position:absolute; left:124px; right:206px; top:0; height:58px; z-index:18; -webkit-app-region:drag }
+#sheet[data-mode="sub"] .win-drag { right:206px; height:78px }
+.win-drag.is-fullscreen { -webkit-app-region:no-drag; pointer-events:none }
 .win-controls {
   position:absolute; right:20px; top:41.9px; transform:translateY(-50%); z-index:35;
-  display:flex; align-items:center; gap:10px; -webkit-app-region:no-drag;
+  display:flex; align-items:center; gap:8px; -webkit-app-region:no-drag;
 }
+.win-sep { width:1px; height:15px; background:var(--rule-soft); margin:0 2px; flex:none }
 .win-btn {
   width:34px; height:34px; display:grid; place-items:center;
   border:1px solid transparent; border-radius:2px; color:var(--ink); background:transparent;
   transition:background .14s,border-color .14s,color .14s;
 }
-.win-btn svg { width:29px; height:29px; display:block; transition:transform .18s cubic-bezier(.2,.85,.25,1) }
-.win-btn:hover { background:var(--surface-2); border-color:var(--sig); color:var(--sig) }
+.win-btn svg { width:29px; height:29px; display:block; transition:transform var(--dur-fast) var(--ease-out) }
+.win-btn:hover { background:var(--surface-2); border-color:var(--sig); color:var(--sig-text) }
 .win-btn:focus-visible { outline:2px solid var(--sig); outline-offset:2px }
+.win-btn.win-full:hover svg { transform:scale(1.08) }
+.win-btn.win-full[aria-pressed="true"]:hover svg { transform:scale(.92) }
 .win-btn.win-close:hover { background:var(--danger-bg); border-color:var(--danger); color:var(--danger) }
 .win-btn.win-close:hover svg { transform:rotate(90deg) }
+html:fullscreen { background-color:var(--paper) }
+html::backdrop { background:var(--paper) }
 .dock-actions.no-assistant { grid-template-columns:766fr 392fr }
+.launch-installing { font-size:28px; font-weight:800; letter-spacing:.08em }
 #panel[data-panel="account"] { left:44px }
 #quick-label { min-width:0; overflow:hidden; text-overflow:ellipsis; padding:0 8px }
 .account-text { min-width:0 }
 .account-text b { overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
 #version-name { overflow:hidden; text-overflow:ellipsis }
-#feedback .close { float:right; margin:-3px -8px 0 12px; line-height:1 }
-#feedback .toast-details { clear:both; color:var(--ink); overflow-wrap:anywhere }
-#feedback .toast-details code { color:var(--danger) }
 #l3-modal .target { max-height:190px; overflow:auto; overflow-wrap:anywhere; white-space:pre-wrap }
 #l3-modal .bar > span { overflow-wrap:anywhere; min-width:0 }
 #l3-modal textarea {
@@ -47,10 +50,12 @@ textarea,[contenteditable="true"] { user-select:text; -webkit-user-select:text; 
 #l3-modal textarea:focus-visible { outline:2px solid var(--sig); outline-offset:2px }
 .wizard-layer {
   position:absolute; inset:0; z-index:20; display:grid; place-items:center; background:rgba(0,0,0,.46);
+  animation:dmc-fade-in var(--dur-fast) var(--ease-out) both;
 }
 .wizard-panel {
   width:550px; max-height:90%; overflow:auto; outline:none; font-size:16px;
-  padding:22px 26px 24px; border:2px solid var(--ink); background:var(--surface-1);
+  padding:22px 26px 24px; border:2px solid var(--ink); border-radius:8px; background:var(--surface-1);
+  animation:dmc-modal-in var(--dur-fast) var(--ease-out) both;
 }
 .wizard-panel header { padding-bottom:14px; margin-bottom:14px; border-bottom:1.5px solid var(--ink) }
 .wizard-panel form,.wizard-field { display:grid; gap:10px }
@@ -65,9 +70,9 @@ textarea,[contenteditable="true"] { user-select:text; -webkit-user-select:text; 
 .wizard-disks { max-height:138px; overflow:auto; padding:8px 12px; border:1px solid var(--rule-soft) }
 .wizard-disks > div + div { margin-top:5px }
 .wizard-panel code { overflow-wrap:anywhere }
-.shell-page-body { display:grid; grid-template-columns:minmax(0, 1fr); justify-items:start; align-content:start; gap:14px; overflow:auto; padding:20px 0 }
+.shell-page-body { display:grid; grid-template-columns:minmax(0, 1fr); justify-items:start; align-content:start; gap:14px; overflow:auto; scrollbar-gutter:stable; padding:20px 12px 20px 0 }
 .shell-version { justify-content:flex-start }
-.shell-project-icon { width:24px; height:24px; flex:none; color:var(--sig) }
+.shell-project-icon { width:24px; height:24px; flex:none; color:var(--sig-text) }
 .shell-list-row { width:min(100%, 580px); padding-bottom:8px; border-bottom:1px solid var(--rule-soft) }
 .st-print-host { display:contents }
 .virtual-log {
@@ -77,7 +82,7 @@ textarea,[contenteditable="true"] { user-select:text; -webkit-user-select:text; 
 .pack-drop-overlay {
   position:absolute; inset:0; z-index:48; padding:28px; pointer-events:none;
   background:color-mix(in srgb, var(--paper) 88%, transparent);
-  display:grid; place-items:center;
+  display:grid; place-items:center; animation:dmc-fade-in 110ms ease-out both;
 }
 :root[data-theme^="oled"] .pack-drop-overlay { background:rgba(0,0,0,.84) }
 .pack-drop-frame {
@@ -85,7 +90,35 @@ textarea,[contenteditable="true"] { user-select:text; -webkit-user-select:text; 
   background:color-mix(in srgb, var(--surface-1) 92%, transparent); display:flex; flex-direction:column;
   align-items:center; justify-content:center; gap:14px; color:var(--ink);
 }
-.pack-drop-ico { width:56px; height:56px; color:var(--sig); display:grid; place-items:center }
+.pack-drop-ico { width:56px; height:56px; color:var(--sig-text); display:grid; place-items:center }
 .pack-drop-ico svg { width:100%; height:100% }
 .pack-drop-frame strong { font-size:30px; font-weight:800; letter-spacing:-.02em }
 .pack-drop-frame p { font-size:13.5px; color:var(--ink-muted); letter-spacing:.08em }
+
+.crash-diagnosis {
+  position:absolute; right:24px; bottom:24px; z-index:19;
+  width:min(580px, 65%); max-height:380px; overflow:auto;
+  display:grid; gap:12px; padding:14px 18px 16px;
+  border:1px solid var(--ink); border-top:2px solid var(--danger); border-radius:6px;
+  background:var(--surface-1); color:var(--ink);
+}
+#sheet[data-mode="home"] .crash-diagnosis { bottom:calc(100% - var(--stage-height) + 16px) }
+.crash-diagnosis header {
+  display:flex; align-items:flex-start; justify-content:space-between; gap:16px;
+}
+.crash-diagnosis h2 { margin:0; font-size:19px; line-height:1.3; overflow-wrap:anywhere }
+.crash-diagnosis header .btn { flex:none; min-width:32px; padding:0 8px; border-radius:4px }
+.crash-diagnosis-meta { display:flex; flex-wrap:wrap; gap:6px 16px; color:var(--ink-muted); overflow-wrap:anywhere }
+.crash-diagnosis-body { display:grid; gap:6px; overflow-wrap:anywhere }
+.crash-diagnosis-body p { margin:0 }
+.crash-diagnosis-error { color:var(--danger) }
+.crash-diagnosis footer {
+  display:flex; flex-wrap:wrap; gap:8px; border-top:1px solid var(--rule-strong); padding-top:12px;
+}
+.crash-diagnosis footer .btn:first-child { border-color:var(--sig); color:var(--sig-text) }
+.crash-action-buttons { display:flex; flex-wrap:wrap; gap:6px 8px }
+#versions .v-crash-report .crash-action-buttons { margin:8px 0 }
+#versions .v-export-drawer .v-export-field { flex:1; min-width:0; display:grid; gap:4px }
+#versions .v-export-drawer .v-export-field input { width:100% }
+#versions .v-export-field [aria-invalid="true"] { border-color:var(--danger) }
+#versions .v-export-field .path-error { color:var(--danger) }

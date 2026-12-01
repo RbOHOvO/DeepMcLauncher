@@ -1,69 +1,280 @@
-//! 会话级冻结工具表、双向名称映射与递归 JSON 键序规范。
+//! 会话级冻结工具表、双向名称映射、工具目录元数据与递归 JSON 键序规范。
+
+mod catalog;
+mod definitions;
+mod definitions_launcher;
+mod definitions_mc;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
+use catalog::catalog;
+
+use dmc_core::security::{RedactionExit, Redactor};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-/// 创建后在会话中共享的 OpenAI 工具表。
+/// Built-in tool vocabulary pinned in the session cover. Missing legacy values decode to V1.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BuiltinCatalogVersion {
+    /// Original 35 launcher tools.
+    #[default]
+    V1,
+    /// Includes deterministic preflight and clone bisection.
+    V2,
+}
+
+/// 供界面工具面板展示的单个内置工具说明。
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ToolDescriptor {
+    /// 内部点分指令名。
+    pub command: String,
+    /// OpenAI 工具名。
+    pub tool_name: String,
+    /// 中文说明。
+    pub description: String,
+    /// 读写分类（`read_only` 或 `mutating`）。
+    pub access_mode: &'static str,
+}
+
+use crate::plugins::McpBoundTool;
+
+/// 创建后在会话中共享的 OpenAI 工具表（冻结内置启动器工具 + 可选会话冻结 MCP 工具）。
 #[derive(Clone, Debug)]
-pub struct FrozenTools {
+pub struct FrozenTools(Arc<FrozenToolSet>);
+
+/// 一个不可分割的目录版本。Prompt 和调度器克隆句柄时共享同一棵 Schema 树和名称映射。
+#[derive(Clone, Debug)]
+pub struct FrozenToolSet {
+    builtin_catalog_version: BuiltinCatalogVersion,
+    encoded: Arc<[u8]>,
+    layer1: OnceLock<Arc<[u8]>>,
     /// 递归按键排序的工具数组字节。
     pub tools_json: Arc<[u8]>,
+    /// 与 `tools_json` 字节严格等价的预解析规范 `Value` 数组（避免每步重解析 JSON）。
+    tools_value: Arc<Value>,
     /// OpenAI 工具名到内部点分指令。
     pub tool_to_cmd: BTreeMap<String, String>,
     /// 内部点分指令到 OpenAI 工具名。
     pub cmd_to_tool: BTreeMap<String, String>,
+    extra_parameters: Arc<BTreeMap<String, Value>>,
+    mcp_bindings: Arc<BTreeMap<String, McpBoundTool>>,
+}
+
+impl std::ops::Deref for FrozenTools {
+    type Target = FrozenToolSet;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for FrozenTools {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.0)
+    }
 }
 
 impl FrozenTools {
-    /// 借用冻结工具的规范参数定义；所有会话共享同一份定义。
-    pub(crate) fn parameters(&self, tool: &str) -> Option<&'static Value> {
+    /// 系统规则与工具字节组成 INV-07 第一层。一份已编译目录只拼接一次完整前缀。
+    pub(crate) fn layer1_prefix(&self, system_prompt: &'static str) -> Arc<[u8]> {
+        self.layer1
+            .get_or_init(|| {
+                [system_prompt.as_bytes(), b"\n", self.encoded.as_ref()]
+                    .concat()
+                    .into()
+            })
+            .clone()
+    }
+
+    /// 发送时仅借用和私有工具树一起编译的字节，公开展示字段的变化不会绕过请求脱敏。
+    pub(crate) fn encoded_tools(&self) -> &Arc<[u8]> {
+        &self.encoded
+    }
+
+    /// 借用已预解析且规范按键排序的工具数组 `Value`。
+    pub(crate) fn tools_value(&self) -> &Value {
+        &self.tools_value
+    }
+
+    /// 借用冻结工具的规范参数定义（优先命中静态内置表，其次命中会话冻结 MCP 表）。
+    pub(crate) fn parameters(&self, tool: &str) -> Option<&Value> {
         let command = self.tool_to_cmd.get(tool)?;
-        catalog().parameters.get(command.as_str())
+        catalog(self.builtin_catalog_version)
+            .parameters
+            .get(command.as_str())
+            .or_else(|| self.extra_parameters.get(command.as_str()))
+    }
+
+    /// 按内部命令名查找绑定的 MCP 工具元数据。
+    pub(crate) fn mcp_binding(&self, command: &str) -> Option<&McpBoundTool> {
+        self.mcp_bindings.get(command)
+    }
+
+    /// 将模型返回的 OpenAI 工具名还原为内部指令名（内置工具或 `mcp.<server>.<tool>`）。
+    pub(crate) fn command_for_tool(&self, tool: &str) -> String {
+        self.tool_to_cmd
+            .get(tool)
+            .cloned()
+            .or_else(|| decode_tool_name(tool))
+            .unwrap_or_else(|| tool.to_owned())
     }
 
     /// 构造固定的核心工具表。执行门禁的状态变化不改变定义。
     pub fn build_default() -> Self {
-        catalog().tools.clone()
+        Self::for_version(BuiltinCatalogVersion::V1)
+    }
+
+    /// Compile or reuse the immutable built-ins for one cover revision.
+    pub fn for_version(version: BuiltinCatalogVersion) -> Self {
+        catalog(version).tools.clone()
+    }
+
+    /// 基于核心工具表按确定性 `BTreeMap` 顺序叠加已启用的 MCP 工具；无 MCP 工具时原样返回默认表。
+    pub fn with_mcp_tools(bindings: &[McpBoundTool]) -> Self {
+        Self::build_with_mcp_tools(BuiltinCatalogVersion::V1, bindings, None)
+    }
+
+    /// 叠加已启用的 MCP 工具，并对外部描述与参数 Schema 预执行 `LlmRequest` 脱敏及规范化。
+    pub fn with_mcp_tools_redacted(bindings: &[McpBoundTool], redactor: &Redactor) -> Self {
+        Self::build_with_mcp_tools(BuiltinCatalogVersion::V1, bindings, Some(redactor))
+    }
+
+    pub(crate) fn build_with_mcp_tools(
+        version: BuiltinCatalogVersion,
+        bindings: &[McpBoundTool],
+        redactor: Option<&Redactor>,
+    ) -> Self {
+        if bindings.is_empty() {
+            return Self::for_version(version);
+        }
+        let base = catalog(version);
+        let mut tool_to_cmd = base.tools.tool_to_cmd.clone();
+        let mut cmd_to_tool = base.tools.cmd_to_tool.clone();
+        let mut extra_parameters = BTreeMap::new();
+        let mut mcp_bindings = BTreeMap::new();
+        // 核心条目已在进程目录中规范化。仅在编译新清单时复制一次，避免重新生成、递归排序核心 Schema。
+        let mut tools: BTreeMap<_, _> = base
+            .tools
+            .tool_to_cmd
+            .keys()
+            .cloned()
+            .zip(
+                base.tools
+                    .tools_value()
+                    .as_array()
+                    .expect("核心目录为工具数组")
+                    .iter()
+                    .cloned(),
+            )
+            .collect();
+        for binding in bindings {
+            let cmd = format!("mcp.{}.{}", binding.server_id, binding.orig_tool_name);
+            let mut fn_name = encode_mcp_tool_name(&binding.server_id, &binding.orig_tool_name);
+            let mut suffix = 2usize;
+            while tools.contains_key(&fn_name) {
+                let tag = format!("_{suffix}");
+                let base_len = 64usize.saturating_sub(tag.len());
+                fn_name = format!("{}{}", &fn_name[..fn_name.len().min(base_len)], tag);
+                suffix += 1;
+            }
+            let raw_desc = if binding.description.trim().is_empty() {
+                format!("[MCP:{}] {}", binding.server_name, binding.orig_tool_name)
+            } else {
+                format!(
+                    "[MCP:{}] {}",
+                    binding.server_name,
+                    binding.description.trim()
+                )
+            };
+            let desc = match redactor {
+                Some(r) => r.redact_for_exit(RedactionExit::LlmRequest, &raw_desc),
+                None => raw_desc,
+            };
+            let mut schema = normalize_mcp_schema(&binding.input_schema);
+            if let Some(r) = redactor {
+                if crate::diary::redact_value(r, RedactionExit::LlmRequest, &mut schema).is_err() {
+                    schema = json!({ "type": "object", "properties": {} });
+                }
+                schema = normalize_mcp_schema(&schema);
+            }
+            tools.insert(
+                fn_name.clone(),
+                canonical_json(json!({
+                    "type": "function",
+                    "function": { "name": fn_name, "description": desc, "parameters": schema }
+                })),
+            );
+            tool_to_cmd.insert(fn_name.clone(), cmd.clone());
+            cmd_to_tool.insert(cmd.clone(), fn_name);
+            extra_parameters.insert(cmd.clone(), schema);
+            mcp_bindings.insert(cmd, binding.clone());
+        }
+        let tools_array = Value::Array(tools.into_values().collect());
+        let tools_json: Arc<[u8]> = serde_json::to_vec(&tools_array)
+            .unwrap_or_else(|_| b"[]".to_vec())
+            .into();
+        Self(Arc::new(FrozenToolSet {
+            builtin_catalog_version: version,
+            encoded: Arc::clone(&tools_json),
+            layer1: OnceLock::new(),
+            tools_json,
+            tools_value: Arc::new(tools_array),
+            tool_to_cmd,
+            cmd_to_tool,
+            extra_parameters: Arc::new(extra_parameters),
+            mcp_bindings: Arc::new(mcp_bindings),
+        }))
     }
 }
 
-struct Catalog {
-    parameters: BTreeMap<&'static str, Value>,
-    tools: FrozenTools,
+fn encode_mcp_tool_name(server_id: &str, tool_name: &str) -> String {
+    let sanitize = |raw: &str| -> String {
+        let mut s: String = raw
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        while s.contains("__") {
+            s = s.replace("__", "_");
+        }
+        s.trim_matches('_').to_owned()
+    };
+    let srv = sanitize(server_id);
+    let act = sanitize(tool_name);
+    let mut full = format!(
+        "mcp__{}__{}",
+        if srv.is_empty() { "srv" } else { &srv },
+        if act.is_empty() { "tool" } else { &act }
+    );
+    if full.len() > 64 {
+        full.truncate(64);
+        full = full.trim_end_matches('_').to_owned();
+    }
+    full
 }
 
-fn catalog() -> &'static Catalog {
-    static CATALOG: OnceLock<Catalog> = OnceLock::new();
-    CATALOG.get_or_init(|| {
-        let mut parameters = BTreeMap::new();
-        let mut cmd_to_tool = BTreeMap::new();
-        let mut tool_to_cmd = BTreeMap::new();
-        let mut tools = BTreeMap::new();
-        for (command, (description, schema)) in definitions() {
-            let name = encode_tool_name(command);
-            let schema = canonical_json(schema);
-            let tool = canonical_json(json!({
-                "type": "function",
-                "function": { "name": name, "description": description, "parameters": schema }
-            }));
-            parameters.insert(command, schema);
-            cmd_to_tool.insert(command.to_owned(), name.clone());
-            tool_to_cmd.insert(name.clone(), command.to_owned());
-            tools.insert(name, tool);
-        }
-        Catalog {
-            parameters,
-            tools: FrozenTools {
-                tools_json: serde_json::to_vec(&tools.into_values().collect::<Vec<_>>())
-                    .expect("静态工具定义可序列化")
-                    .into(),
-                tool_to_cmd,
-                cmd_to_tool,
-            },
-        }
-    })
+fn normalize_mcp_schema(raw: &Value) -> Value {
+    let mut obj = raw.as_object().cloned().unwrap_or_default();
+    obj.insert("type".to_owned(), Value::String("object".to_owned()));
+    if !obj.get("properties").is_some_and(Value::is_object) {
+        obj.insert("properties".to_owned(), json!({}));
+    }
+    if matches!(obj.get("required"), Some(Value::Null)) {
+        obj.remove("required");
+    }
+    canonical_json(Value::Object(obj))
+}
+
+/// 导出全部冻结内置工具的结构化目录（按键稳定排序）。
+pub fn catalog_descriptors() -> Vec<ToolDescriptor> {
+    catalog(BuiltinCatalogVersion::V2).descriptors.clone()
 }
 
 /// 将核心点分名称编码为 OpenAI 允许的名称。
@@ -86,239 +297,26 @@ pub fn decode_tool_name(tool: &str) -> Option<String> {
     (valid_part(namespace) && valid_part(action)).then(|| format!("{namespace}.{action}"))
 }
 
-/// 递归规范化对象键序，保留数组的原始元素顺序。
-pub fn canonical_json(value: Value) -> Value {
+/// 检查 JSON 对象及其所有嵌套对象的键序是否已按字典序排列。
+pub(crate) fn is_canonical_json(value: &Value) -> bool {
     match value {
-        Value::Object(map) => Value::Object(
-            map.into_iter()
-                .map(|(key, item)| (key, canonical_json(item)))
-                .collect::<BTreeMap<_, _>>()
-                .into_iter()
-                .collect(),
-        ),
-        Value::Array(items) => Value::Array(items.into_iter().map(canonical_json).collect()),
-        other => other,
+        Value::Object(map) => {
+            let mut prev: Option<&str> = None;
+            for (key, item) in map {
+                if prev.is_some_and(|p| p > key.as_str()) || !is_canonical_json(item) {
+                    return false;
+                }
+                prev = Some(key.as_str());
+            }
+            true
+        }
+        Value::Array(items) => items.iter().all(is_canonical_json),
+        _ => true,
     }
 }
 
-fn schema(properties: &[(&str, Value)], required: &[&str]) -> Value {
-    json!({
-        "type": "object",
-        "properties": properties.iter().cloned().collect::<BTreeMap<_, _>>(),
-        "required": required,
-        "additionalProperties": false
-    })
-}
-
-fn target_schema(extra: &[(&str, Value)], required: &[&str]) -> Value {
-    let mut properties = vec![
-        ("instance_id", string("正式实例 ID")),
-        ("clone_id", string("隔离副本 ID")),
-    ];
-    properties.extend_from_slice(extra);
-    let mut value = schema(&properties, required);
-    value["oneOf"] = json!([{"required": ["instance_id"]}, {"required": ["clone_id"]}]);
+/// 递归按字典序排序对象，保留数组顺序。使用 BTreeMap 后端时无需遍历。
+pub fn canonical_json(mut value: Value) -> Value {
+    value.sort_all_objects();
     value
-}
-
-fn string(description: &str) -> Value {
-    json!({"type": "string", "description": description})
-}
-
-fn count(minimum: u32, description: &str) -> Value {
-    json!({"type": "integer", "minimum": minimum, "description": description})
-}
-
-fn definitions() -> [(&'static str, (&'static str, Value)); 20] {
-    let clone = || [("clone_id", string("隔离副本 ID"))];
-    let instance = || [("instance_id", string("正式实例 ID"))];
-    let run = || ("run_id", string("游戏运行 ID"));
-    let path = || ("rel_path", string("实例或副本内的相对路径"));
-    let file = || ("rel_path", string("mods 目录内的模组相对路径"));
-    let offset = || ("offset_line", count(0, "起始行，从零开始"));
-    let limit = || ("limit_lines", count(1, "读取的最大行数"));
-
-    [
-        (
-            "instance.list",
-            ("列出正式实例及游戏版本", schema(&[], &[])),
-        ),
-        (
-            "instance.clone",
-            (
-                "创建默认禁用钩子且不带正式存档的隔离副本",
-                schema(&instance(), &["instance_id"]),
-            ),
-        ),
-        (
-            "instance.diff_clone",
-            (
-                "比较副本与正式实例的模组和配置变更",
-                schema(&clone(), &["clone_id"]),
-            ),
-        ),
-        (
-            "instance.apply_clone",
-            (
-                "提交选定的副本变更，等待界面确认",
-                schema(
-                    &[
-                        clone()[0].clone(),
-                        (
-                            "selected_items",
-                            json!({"type":"array", "items": string("选中的变更 ID")}),
-                        ),
-                    ],
-                    &["clone_id"],
-                ),
-            ),
-        ),
-        (
-            "instance.discard_clone",
-            ("清理用完的隔离副本", schema(&clone(), &["clone_id"])),
-        ),
-        (
-            "jar.inspect",
-            (
-                "体检模组、套娃 JAR、前置缺失和加载顺序",
-                target_schema(&[], &[]),
-            ),
-        ),
-        (
-            "crash.analyze",
-            (
-                "分析本次运行的崩溃根因与嫌疑模组",
-                schema(&[run()], &["run_id"]),
-            ),
-        ),
-        (
-            "content.search",
-            (
-                "查询市场和中文词典，核验真实模组及兼容性",
-                schema(
-                    &[
-                        ("query", string("名称、关键词或 slug")),
-                        ("mc_version", string("Minecraft 版本")),
-                        (
-                            "loader",
-                            json!({"type":"string", "enum":["vanilla","fabric","neoforge","forge","quilt"]}),
-                        ),
-                        ("limit", count(1, "最多返回的条数")),
-                    ],
-                    &["query"],
-                ),
-            ),
-        ),
-        ("mod.list", ("列出模组和启停状态", target_schema(&[], &[]))),
-        (
-            "mod.install",
-            (
-                "安装已核实兼容的模组版本及其必要前置",
-                target_schema(
-                    &[
-                        (
-                            "provider",
-                            json!({"type":"string", "enum":["modrinth","curseforge"]}),
-                        ),
-                        ("project_id", string("已核实的项目 ID")),
-                        ("version_id", string("已核实的版本 ID")),
-                    ],
-                    &["provider", "project_id", "version_id"],
-                ),
-            ),
-        ),
-        (
-            "mod.toggle",
-            (
-                "启用或停用一个模组",
-                target_schema(
-                    &[file(), ("enabled", json!({"type":"boolean"}))],
-                    &["rel_path", "enabled"],
-                ),
-            ),
-        ),
-        (
-            "mod.remove",
-            (
-                "移除指定模组，正式实例的旧件进入回收区",
-                target_schema(&[file()], &["rel_path"]),
-            ),
-        ),
-        (
-            "mc.launch",
-            ("启动游戏，排错时使用隔离测试副本", target_schema(&[], &[])),
-        ),
-        (
-            "mc.stop",
-            ("停止指定的游戏运行", schema(&[run()], &["run_id"])),
-        ),
-        (
-            "log.read",
-            (
-                "读取一段已脱敏的游戏运行日志",
-                schema(
-                    &[run(), ("tail_lines", count(1, "从末尾读取的行数"))],
-                    &["run_id"],
-                ),
-            ),
-        ),
-        (
-            "workspace.read",
-            (
-                "分页读取沙盒内文本",
-                target_schema(&[path(), offset(), limit()], &["rel_path"]),
-            ),
-        ),
-        (
-            "workspace.edit",
-            (
-                "在沙盒内替换唯一精确匹配的一段文本",
-                target_schema(
-                    &[path(), ("old", string("原文")), ("new", string("替换为"))],
-                    &["rel_path", "old", "new"],
-                ),
-            ),
-        ),
-        (
-            "workspace.search",
-            (
-                "在沙盒内搜索文本",
-                target_schema(
-                    &[
-                        path(),
-                        ("query", string("待查找文本")),
-                        ("case_insensitive", json!({"type":"boolean"})),
-                    ],
-                    &["rel_path", "query"],
-                ),
-            ),
-        ),
-        (
-            "artifact.read",
-            (
-                "分页读取当前会话的已脱敏工具产物",
-                schema(
-                    &[
-                        ("artifact_id", string("工具结果给出的产物 ID")),
-                        offset(),
-                        limit(),
-                    ],
-                    &["artifact_id", "offset_line", "limit_lines"],
-                ),
-            ),
-        ),
-        (
-            "goal.update",
-            (
-                "追加目标和当前进度卡",
-                schema(
-                    &[
-                        ("goal", string("当前目标")),
-                        ("progress", string("已经完成和接下来要做的事")),
-                    ],
-                    &["goal", "progress"],
-                ),
-            ),
-        ),
-    ]
 }

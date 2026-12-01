@@ -26,6 +26,9 @@ fn explicit_quilt_alias_version_never_falls_back_to_parent_version() {
         game_versions: vec!["1.21.1".into()],
         loaders: vec!["quilt".into()],
         files: vec![],
+        source: "modrinth".into(),
+        third_party_download_allowed: true,
+        website_url: None,
     };
     let mut item = ResolvedMissingDep {
         mod_id: "foo".into(),
@@ -92,6 +95,9 @@ fn quilt_jar_with_malformed_provided_version_is_rejected_by_resolver() {
                 game_versions: vec!["1.21.1".into()],
                 loaders: vec!["quilt".into()],
                 files: vec![],
+                source: "modrinth".into(),
+                third_party_download_allowed: true,
+                website_url: None,
             },
         },
         file: ModrinthFile {
@@ -108,4 +114,35 @@ fn quilt_jar_with_malformed_provided_version_is_rejected_by_resolver() {
         assert!(jar.mods[0].provides.is_empty());
         assert!(!provides(jar, &item));
     }
+}
+
+#[tokio::test]
+async fn multi_choice_alternatives_never_auto_install_and_preserve_options() {
+    let mut report = InspectionReport::default();
+    report.anomalies.push(InspectionAnomaly::MissingDependency {
+        target_mod_id: "rubidium".into(),
+        is_virtual_env: false,
+        required_by: vec![],
+        required_ranges: vec!["[0.7,)".into()],
+        intersected_range: VersionRange::parse_maven("[0.7,)").ok(),
+        alternatives: vec!["embeddium".into(), "sodium".into()],
+    });
+    let client = ModrinthClient::with_base_url(reqwest::Client::new(), "http://127.0.0.1:1");
+    let plan = plan_missing_deps_zero_ai(
+        &report,
+        LoaderKind::Forge,
+        "1.20.1",
+        &client,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert!(plan.ready_to_install.is_empty());
+    assert_eq!(plan.ambiguous_or_unverified.len(), 1);
+    assert_eq!(plan.ambiguous_or_unverified[0].mod_id, "rubidium");
+    assert_eq!(
+        plan.ambiguous_or_unverified[0].alternatives,
+        vec!["embeddium".to_owned(), "sodium".to_owned()]
+    );
+    assert!(plan.ambiguous_or_unverified[0].reason.contains("多种可选"));
 }

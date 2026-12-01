@@ -9,9 +9,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use dmc_core::DmcResult;
 
-use super::reader::{identity, open_regular, scan};
+use super::reader::{open_regular, scan};
 use crate::desktop_schema::AiSessionSummary;
 use crate::diary::{DiaryEvent, SessionScope};
+use crate::file_identity::identity;
 
 #[derive(PartialEq, Eq)]
 struct FileStamp {
@@ -34,6 +35,7 @@ impl FileStamp {
 /// 桌面桥接实例共享的会话列表缓存；每个文件至多保留一个摘要。
 #[derive(Default)]
 pub(crate) struct SummaryCache {
+    pub(crate) undo_anchor: super::undo_status::UndoAnchorCache,
     entries: Mutex<BTreeMap<PathBuf, (FileStamp, AiSessionSummary)>>,
     #[cfg(test)]
     scans: std::sync::atomic::AtomicUsize,
@@ -120,6 +122,7 @@ impl SummaryCache {
                     scope,
                     created_at,
                     forked_from,
+                    ..
                 } => {
                     let modified_at = stamp
                         .modified
@@ -138,7 +141,14 @@ impl SummaryCache {
                 }
                 DiaryEvent::UserInput { text, .. } => {
                     if let Some(item) = summary.as_mut() {
-                        item.last_user_preview = Some(text.chars().take(120).collect());
+                        let preview = item.last_user_preview.get_or_insert_with(String::new);
+                        preview.clear();
+                        let end = if text.len() <= 120 {
+                            text.len()
+                        } else {
+                            text.char_indices().nth(120).map_or(text.len(), |(i, _)| i)
+                        };
+                        preview.push_str(&text[..end]);
                     }
                 }
                 _ => {}

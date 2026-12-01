@@ -9,7 +9,10 @@ static IO_SLOTS: Semaphore = Semaphore::const_new(4);
 pub(crate) async fn run<T: Send + 'static>(
     operation: impl FnOnce() -> DmcResult<T> + Send + 'static,
 ) -> DmcResult<T> {
-    let permit = IO_SLOTS.acquire().await.expect("工作台 I/O 信号量常驻");
+    let permit = IO_SLOTS
+        .acquire()
+        .await
+        .map_err(|_| DmcError::internal("工作台 I/O 信号量已关闭"))?;
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         operation()

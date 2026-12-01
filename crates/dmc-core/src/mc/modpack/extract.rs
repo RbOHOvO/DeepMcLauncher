@@ -1,12 +1,14 @@
-//! 防 Zip Slip 与防解压炸弹的整合包覆盖目录安全解包器。
+//! 防 Zip Slip、防软链越界与防解压炸弹的整合包覆盖目录安全解包器。
 
-use std::fs::{self, File};
-use std::io::{self, BufReader, Read, Seek, Write};
+use std::collections::HashSet;
+use std::io::{BufReader, Read, Seek, Write};
 use std::path::Path;
 
 use zip::ZipArchive;
 
 use crate::error::{DmcError, DmcResult};
+use crate::storage::dir_handle::BoundDir;
+use crate::storage::metadata_dir::open_regular_nofollow;
 
 const MAX_EXTRACT_FILES: usize = 20_000;
 const MAX_SINGLE_FILE_BYTES: u64 = 512 * 1024 * 1024;
@@ -73,7 +75,7 @@ pub(super) fn count_override_entries<R: Read + Seek>(
     count
 }
 
-/// 按前缀先后顺序将覆盖目录安全解压至新建实例根目录（`client-overrides` 自动覆盖 `overrides`）。
+/// 按前缀先后顺序通过 `BoundDir` 逐段核验/创建目录并原子解压覆盖文件至实例根目录。
 pub fn extract_modpack_overrides(
     archive_path: &Path,
     override_prefixes: &[String],
@@ -82,7 +84,8 @@ pub fn extract_modpack_overrides(
     if override_prefixes.is_empty() {
         return Ok(0);
     }
-    let file = File::open(archive_path)?;
+    let bound_root = BoundDir::open_trusted_root(instance_root)?;
+    let (file, _) = open_regular_nofollow(archive_path)?;
     let mut archive = ZipArchive::new(BufReader::new(file))
         .map_err(|_| DmcError::invalid_params("整合包压缩归档损坏。"))?;
     let mut extracted = 0usize;
@@ -90,6 +93,7 @@ pub fn extract_modpack_overrides(
 
     // 按前缀顺序分层解包，保证靠后的覆盖目录（如 client-overrides/）优先生效。
     for prefix in override_prefixes {
+        let mut destinations = HashSet::new();
         for idx in 0..archive.len() {
             let mut entry = archive
                 .by_index(idx)
@@ -105,6 +109,11 @@ pub fn extract_modpack_overrides(
                 continue;
             }
             let rel = validate_pack_rel_path(rest)?;
+            if !destinations.insert(rel.to_uppercase()) {
+                return Err(DmcError::invalid_params(format!(
+                    "整合包覆盖目录 {prefix} 包含重复目标：{rel}"
+                )));
+            }
             extracted += 1;
             if extracted > MAX_EXTRACT_FILES {
                 return Err(DmcError::invalid_params(
@@ -116,32 +125,28 @@ pub fn extract_modpack_overrides(
                     "整合包文件 {rel} 体积超过 512 MiB 上限。"
                 )));
             }
-            let dest = instance_root.join(&rel);
-            if let Some(parent) = dest.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            // 解压前确认目标及父级非符号链接，防止目录内软链重定向。
-            ensure_no_symlink_between(instance_root, &dest)?;
-            let mut out = File::create(&dest)?;
-            let mut buf = [0u8; 32 * 1024];
-            let mut written_file = 0u64;
-            loop {
-                let n = entry.read(&mut buf)?;
-                if n == 0 {
-                    break;
+            // 先经已绑定目录句柄逐级核验并创建真实子目录，遇已有软链/重解析点在建目录前立即拒绝。
+            let target = bound_root.target(Path::new(&rel), true)?;
+            target.replace(|out| {
+                let mut buf = [0u8; 32 * 1024];
+                let mut written_file = 0u64;
+                loop {
+                    let n = entry.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    written_file += n as u64;
+                    total_bytes += n as u64;
+                    if written_file > MAX_SINGLE_FILE_BYTES || total_bytes > MAX_TOTAL_EXTRACT_BYTES
+                    {
+                        return Err(DmcError::invalid_params(
+                            "整合包解压体积超过安全上限，已中止。",
+                        ));
+                    }
+                    out.write_all(&buf[..n])?;
                 }
-                written_file += n as u64;
-                total_bytes += n as u64;
-                if written_file > MAX_SINGLE_FILE_BYTES || total_bytes > MAX_TOTAL_EXTRACT_BYTES {
-                    drop(out);
-                    let _ = fs::remove_file(&dest);
-                    return Err(DmcError::invalid_params(
-                        "整合包解压体积超过安全上限，已中止。",
-                    ));
-                }
-                out.write_all(&buf[..n])?;
-            }
-            out.flush()?;
+                Ok(())
+            })?;
         }
     }
     Ok(extracted)
@@ -151,25 +156,4 @@ fn is_zip_symlink<R: Read>(entry: &zip::read::ZipFile<'_, R>) -> bool {
     entry
         .unix_mode()
         .is_some_and(|mode| (mode & 0o170000) == 0o120000)
-}
-
-fn ensure_no_symlink_between(root: &Path, target: &Path) -> DmcResult<()> {
-    let rel = target
-        .strip_prefix(root)
-        .map_err(|_| DmcError::sandbox_violation("解压路径脱离实例根目录。"))?;
-    let mut cur = root.to_path_buf();
-    for comp in rel.components() {
-        cur.push(comp);
-        match fs::symlink_metadata(&cur) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(DmcError::sandbox_violation(
-                    "检测到符号链接，拒绝解压写入。",
-                ));
-            }
-            Ok(_) => {}
-            Err(err) if err.kind() == io::ErrorKind::NotFound => break,
-            Err(err) => return Err(err.into()),
-        }
-    }
-    Ok(())
 }

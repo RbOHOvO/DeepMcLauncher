@@ -9,12 +9,14 @@ use std::time::{Duration, Instant};
 
 use tokio_util::sync::CancellationToken;
 
-use crate::events::{EventBus, TaskProgressBatch, TaskProgressItem, TOPIC_TASK_PROGRESS_BATCH};
+use crate::events::{ActiveTask, TaskProgressItem};
 
 /// Lock-free atomic progress counters shared across concurrent workers of a single batch.
 pub(crate) struct SharedBatchMetrics {
     pub(crate) task_id: String,
     pub(crate) label: String,
+    pub(crate) instance_id: Option<String>,
+    pub(crate) call_id: Option<String>,
     pub(crate) total_files: usize,
     pub(crate) completed_files: AtomicUsize,
     pub(crate) skipped_existing: AtomicUsize,
@@ -27,12 +29,16 @@ impl SharedBatchMetrics {
     pub(crate) fn new(
         task_id: String,
         label: String,
+        instance_id: Option<String>,
+        call_id: Option<String>,
         total_files: usize,
         initial_total: u64,
     ) -> Self {
         Self {
             task_id,
             label,
+            instance_id,
+            call_id,
             total_files,
             completed_files: AtomicUsize::new(0),
             skipped_existing: AtomicUsize::new(0),
@@ -40,6 +46,21 @@ impl SharedBatchMetrics {
             completed_bytes: AtomicU64::new(0),
             total_bytes: AtomicU64::new(initial_total),
         }
+    }
+
+    /// 未知大小的文件只贡献当前镜像的估算值。源切换或 416 丢弃检查点时，
+    /// 以差额修正整批总数，避免把两个镜像对同一文件的长度累加。
+    pub(crate) fn update_inferred_total(&self, previous: &mut u64, size: u64) {
+        match size.cmp(previous) {
+            std::cmp::Ordering::Greater => self
+                .total_bytes
+                .fetch_add(size - *previous, Ordering::Relaxed),
+            std::cmp::Ordering::Less => self
+                .total_bytes
+                .fetch_sub(*previous - size, Ordering::Relaxed),
+            std::cmp::Ordering::Equal => return,
+        };
+        *previous = size;
     }
 
     pub(crate) fn add_completed_bytes(&self, delta: u64) {
@@ -73,6 +94,8 @@ impl SharedBatchMetrics {
         TaskProgressItem {
             task_id: self.task_id.clone(),
             label: self.label.clone(),
+            instance_id: self.instance_id.clone(),
+            call_id: self.call_id.clone(),
             completed_bytes: completed,
             total_bytes: total,
             speed_bytes_per_sec: speed_bps,
@@ -85,12 +108,12 @@ impl SharedBatchMetrics {
 
 /// 启动后台 100ms 周期定时器，持续向 `EventBus` 发布汇总后的 `TaskProgressBatch` 进度帧。
 pub(crate) fn spawn_progress_ticker(
-    events: Option<EventBus>,
+    task: Option<std::sync::Weak<ActiveTask>>,
     interval: Duration,
     metrics: Arc<SharedBatchMetrics>,
     stop: CancellationToken,
 ) -> Option<tokio::task::JoinHandle<()>> {
-    let bus = events?;
+    let task = task?;
     let interval_dur = interval.max(Duration::from_millis(10));
 
     Some(tokio::spawn(async move {
@@ -117,11 +140,8 @@ pub(crate) fn spawn_progress_ticker(
                     prev_bytes = cur_bytes;
                     prev_at = now;
 
-                    let batch = TaskProgressBatch {
-                        tasks: vec![metrics.snapshot_item(speed_bps, "running")],
-                        dropped_frames: 0,
-                    };
-                    bus.publish_typed(TOPIC_TASK_PROGRESS_BATCH, &batch);
+                    let Some(task) = task.upgrade() else { break };
+                    task.publish(metrics.snapshot_item(speed_bps, "running"));
                 }
             }
         }
@@ -130,16 +150,12 @@ pub(crate) fn spawn_progress_ticker(
 
 /// 向 `EventBus` 发送单帧终态或关键节点（如 `completed`、`cancelled`、`PAUSED_NO_MIRROR`）的 `TaskProgressBatch`。
 pub(crate) fn publish_progress_frame(
-    events: &Option<EventBus>,
+    task: Option<&ActiveTask>,
     metrics: &SharedBatchMetrics,
     speed_bps: u64,
     status: &str,
 ) {
-    if let Some(ref bus) = events {
-        let batch = TaskProgressBatch {
-            tasks: vec![metrics.snapshot_item(speed_bps, status)],
-            dropped_frames: 0,
-        };
-        bus.publish_typed(TOPIC_TASK_PROGRESS_BATCH, &batch);
+    if let Some(task) = task {
+        task.publish(metrics.snapshot_item(speed_bps, status));
     }
 }

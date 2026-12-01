@@ -1,18 +1,20 @@
 /** 将实时运行版本显示为 v26 的单列滚动 RUN 链。 */
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { toDmcError } from "@/api/dmc";
-import { useAppStore } from "@/state/store";
+import { useAppActions, useAppSelector } from "@/state/store";
 
-export function HomeRunRail() {
-  const { state, navigate, pushToast, setSelectedInstanceId, stopRun } = useAppStore();
-  const runs = state.runningInstances;
+export const HomeRunRail = memo(function HomeRunRail() {
+  const runs = useAppSelector((s) => s.runningInstances);
+  const instances = useAppSelector((s) => s.instances);
+  const { navigate, pushToast, setSelectedInstanceId, stopRun } = useAppActions();
+  const byId = useMemo(() => new Map(instances.map((item) => [item.id, item])), [instances]);
   const chain = useRef<HTMLDivElement>(null);
   const wrap = useRef<HTMLDivElement>(null);
   const popover = useRef<HTMLDivElement>(null);
   const [selected, setSelected] = useState<{ id: string; top: number }>();
   const [stopping, setStopping] = useState(false);
   const run = runs.find(({ run_id }) => run_id === selected?.id);
-  const instance = state.instances.find(({ id }) => id === run?.instance_id);
+  const instance = run && byId.get(run.instance_id);
   const scrollable = runs.length > 7;
   const occurrences = new Map<string, number>();
   for (const item of runs) occurrences.set(item.instance_id, (occurrences.get(item.instance_id) ?? 0) + 1);
@@ -49,7 +51,7 @@ export function HomeRunRail() {
           {runs.map((item) => {
             const ordinal = (seen.get(item.instance_id) ?? 0) + 1;
             seen.set(item.instance_id, ordinal);
-            const name = state.instances.find(({ id }) => id === item.instance_id)?.name ?? item.instance_id;
+            const name = byId.get(item.instance_id)?.name ?? item.instance_id;
             const active = item.run_id === run?.run_id;
             return (
               <div key={item.run_id} className={`run${active ? " active" : ""}`} data-run-id={item.run_id}>
@@ -58,7 +60,8 @@ export function HomeRunRail() {
                     const dot = event.currentTarget;
                     const pageBox = wrap.current?.parentElement?.getBoundingClientRect();
                     const box = dot.getBoundingClientRect();
-                    const top = pageBox?.height ? (box.top + box.height / 2 - pageBox.top) * 749 / pageBox.height : 100;
+                    const rawTop = pageBox?.height ? (box.top + box.height / 2 - pageBox.top) * 749 / pageBox.height : 100;
+                    const top = Math.max(76, Math.min(688, rawTop));
                     setSelected(active ? undefined : { id: item.run_id, top });
                   }}>
                   {(occurrences.get(item.instance_id) ?? 0) > 1 && <span className="run-idx">{ordinal}</span>}
@@ -78,10 +81,14 @@ export function HomeRunRail() {
             setSelected(undefined);
             navigate("versions");
           }}>{instance?.name ?? run.instance_id}</button>
-          <span className="micro">{run.state === "STARTING" ? "启动中" : "运行中"}</span>
-          <button type="button" className="stop-btn" disabled={stopping} onClick={() => void stop()}><i className="stop-sq" />停止</button>
+          <span className={`micro ${run.state === "STARTING" ? "amber" : "good"}`}>
+            <i className="dot" aria-hidden="true" />{run.state === "STARTING" ? "启动中" : "运行中"}
+          </span>
+          <button type="button" className="stop-btn" disabled={stopping} onClick={() => void stop()}>
+            <i className="stop-sq" />{stopping ? "停止中…" : "停止"}
+          </button>
         </div>}
       </div>
     </>
   );
-}
+});

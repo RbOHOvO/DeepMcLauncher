@@ -1,5 +1,7 @@
 //! 离线发版反例、真实提交后取消、同目标屏障和五出口脱敏。
 
+#[path = "common/approval_origin_tests.rs"]
+mod approval_origin_tests;
 mod common;
 #[path = "common/redaction.rs"]
 mod redaction;
@@ -236,15 +238,16 @@ impl FeedbackChannel for WaitForFeedback {
 async fn counterexample_3_partial_commit_then_cancel_preserves_ok_and_closes_pending_cancelled() {
     let f = Fixture::new();
     let root = f.instance(INSTANCE).await;
-    let clone = f.core.create_instance_clone(INSTANCE).await.unwrap();
+    let mut session = session(&f.core, "cancel");
+    let clone = common::owned_clone(&scheduler(&f.core), &mut session.diary, INSTANCE).await;
     f.core
-        .workspace_write_clone(INSTANCE, &clone.clone_id, "config/extra.toml", "extra = 1")
+        .workspace_write_clone(INSTANCE, &clone, "config/extra.toml", "extra = 1")
         .await
         .unwrap();
     common::verify_trial(
         &f,
         INSTANCE,
-        &clone.clone_id,
+        &clone,
         "verified_trial",
         &["config/settings.toml", "config/extra.toml"],
     )
@@ -254,16 +257,11 @@ async fn counterexample_3_partial_commit_then_cancel_preserves_ok_and_closes_pen
         root: root.clone(),
         reached: Arc::clone(&reached),
     }));
-    let mut session = session(&f.core, "cancel");
     let mut tracker = TurnUndoTracker::new("turn");
     let cancel = CancellationToken::new();
     let calls = [
         edit("0", "1"),
-        call(
-            1,
-            "instance.apply_clone",
-            json!({"clone_id": clone.clone_id}),
-        ),
+        call(1, "instance.apply_clone", json!({"clone_id": clone})),
         call(
             2,
             "workspace.read",
@@ -310,7 +308,9 @@ async fn counterexample_3_partial_commit_then_cancel_preserves_ok_and_closes_pen
         .unwrap();
     let first_result = events
         .iter()
-        .position(|event| matches!(event, DiaryEvent::ToolResult { .. }))
+        .position(
+            |event| matches!(event, DiaryEvent::ToolResult { turn_id, .. } if turn_id == "turn"),
+        )
         .unwrap();
     assert!(cancelled < first_result);
     assert!(events
@@ -324,7 +324,7 @@ async fn counterexample_3_partial_commit_then_cancel_preserves_ok_and_closes_pen
     assert_eq!(resumed.events, events);
     assert_eq!(read(&root, SETTINGS), "value = 1");
     assert!(!root.join("config/extra.toml").exists());
-    assert!(f.core.diff_instance_clone(&clone.clone_id).await.is_ok());
+    assert!(f.core.diff_instance_clone(&clone).await.is_ok());
 }
 
 #[tokio::test]
@@ -537,7 +537,8 @@ async fn clone_launch_l3_approval_exposes_redacted_custom_java_and_jvm_args() {
         "-Dcustom.flag=1".into(),
     ];
     f.core.create_instance(&cfg).await.unwrap();
-    let clone = f.core.create_instance_clone(INSTANCE).await.unwrap();
+    let mut s = session(&f.core, "l3_check");
+    let clone = common::owned_clone(&scheduler(&f.core), &mut s.diary, INSTANCE).await;
 
     struct CaptureL3(Arc<Mutex<Option<L3ApprovalRequest>>>);
     #[async_trait]
@@ -551,14 +552,13 @@ async fn clone_launch_l3_approval_exposes_redacted_custom_java_and_jvm_args() {
     let captured = Arc::new(Mutex::new(None));
     let sched =
         scheduler(&f.core).with_l3_approval_handler(Arc::new(CaptureL3(Arc::clone(&captured))));
-    let mut s = session(&f.core, "l3_check");
     let mut tracker = TurnUndoTracker::new("turn_l3");
     let launch_out = batch(
         &sched,
         &mut s,
         "l3_check",
         "turn_l3",
-        &[call(0, "mc.launch", json!({"clone_id": clone.clone_id}))],
+        &[call(0, "mc.launch", json!({"clone_id": clone}))],
         &mut tracker,
         CancellationToken::new(),
     )
@@ -572,6 +572,10 @@ async fn clone_launch_l3_approval_exposes_redacted_custom_java_and_jvm_args() {
         .unwrap()
         .clone()
         .expect("L3 approval invoked");
+    assert_eq!(l3_req.channel, dmc_core::DispatchChannel::AiAgent);
+    assert_eq!(l3_req.origin_session_id.as_deref(), Some("l3_check"));
+    assert_eq!(l3_req.origin_turn_id.as_deref(), Some("turn_l3"));
+    assert!(!l3_req.require_typed_confirmation);
     assert!(l3_req
         .target_summary
         .contains("/opt/custom-jdk-21/bin/java"));
@@ -623,22 +627,18 @@ async fn adding_an_unapproved_path_invalidates_full_clone_diff_and_preserves_clo
 async fn assert_drift_after_full_selection(edited: &str) {
     let f = Fixture::new();
     let root = f.instance(INSTANCE).await;
-    let clone = f.core.create_instance_clone(INSTANCE).await.unwrap();
+    let mut diary = session(&f.core, "diff_cas");
+    let clone = common::owned_clone(&scheduler(&f.core), &mut diary.diary, INSTANCE).await;
     let paths = f.core.paths().unwrap();
-    let clone_root = paths.data_root.join("clones").join(&clone.clone_id);
+    let clone_root = paths.data_root.join("clones").join(&clone);
     fs::write(clone_root.join(SETTINGS), "approved content").unwrap();
     let scheduler = scheduler(&f.core).with_feedback_channel(Arc::new(EditCloneAfterApproval {
         core: Arc::clone(&f.core),
-        clone: clone.clone_id.clone(),
+        clone: clone.clone(),
         file: clone_root.join(edited),
     }));
-    let mut diary = session(&f.core, "diff_cas");
     let mut tracker = TurnUndoTracker::new("turn");
-    let calls = [call(
-        0,
-        "instance.apply_clone",
-        json!({"clone_id": clone.clone_id}),
-    )];
+    let calls = [call(0, "instance.apply_clone", json!({"clone_id": clone}))];
     let out = batch(
         &scheduler,
         &mut diary,
@@ -705,13 +705,13 @@ fn configure_clone_for_local_launch(core: &AppCore, clone: &str, vanilla: bool) 
 async fn clone_launch_rejects_a_config_changed_after_l3_capture() {
     let f = Fixture::new();
     f.instance(INSTANCE).await;
-    let clone = f.core.create_instance_clone(INSTANCE).await.unwrap();
-    let config_path = configure_clone_for_local_launch(&f.core, &clone.clone_id, true);
+    let mut diary = session(&f.core, "clone_launch_cas");
+    let clone = common::owned_clone(&scheduler(&f.core), &mut diary.diary, INSTANCE).await;
+    let config_path = configure_clone_for_local_launch(&f.core, &clone, true);
     let scheduler = scheduler(&f.core)
         .with_l3_approval_handler(Arc::new(EditLaunchConfigAfterApproval(config_path)));
-    let mut diary = session(&f.core, "clone_launch_cas");
     let mut tracker = TurnUndoTracker::new("turn");
-    let calls = [call(0, "mc.launch", json!({"clone_id": clone.clone_id}))];
+    let calls = [call(0, "mc.launch", json!({"clone_id": clone}))];
     let out = batch(
         &scheduler,
         &mut diary,
@@ -760,8 +760,9 @@ async fn quilt_clone_launch_skips_bmclapi_when_official_source_is_disabled() {
 async fn assert_clone_launch_pauses_for_mirrors(quilt_with_bmclapi: bool) {
     let f = Fixture::new();
     f.instance(INSTANCE).await;
-    let clone = f.core.create_instance_clone(INSTANCE).await.unwrap();
-    let config_path = configure_clone_for_local_launch(&f.core, &clone.clone_id, false);
+    let mut diary = session(&f.core, "clone_no_mirror");
+    let clone = common::owned_clone(&scheduler(&f.core), &mut diary.diary, INSTANCE).await;
+    let config_path = configure_clone_for_local_launch(&f.core, &clone, false);
     if quilt_with_bmclapi {
         let config = fs::read_to_string(&config_path)
             .unwrap()
@@ -774,9 +775,8 @@ async fn assert_clone_launch_pauses_for_mirrors(quilt_with_bmclapi: bool) {
         .unwrap();
     f.core.set_mirror_enabled("mojang", false).await.unwrap();
     let scheduler = scheduler(&f.core).with_l3_approval_handler(Arc::new(ApproveLaunch));
-    let mut diary = session(&f.core, "clone_no_mirror");
     let mut tracker = TurnUndoTracker::new("turn");
-    let calls = [call(0, "mc.launch", json!({"clone_id": clone.clone_id}))];
+    let calls = [call(0, "mc.launch", json!({"clone_id": clone}))];
     let out = batch(
         &scheduler,
         &mut diary,

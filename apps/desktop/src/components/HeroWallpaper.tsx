@@ -35,36 +35,67 @@ export const HeroWallpaper = memo(function HeroWallpaper({ family, active, reduc
     const pointer = matchMedia("(hover:hover) and (pointer:fine)");
     const motion = matchMedia("(prefers-reduced-motion: reduce)");
     let frame = 0;
-    let x = 0;
-    let y = 0;
-    const offset = (value: number) => `${Math.min(1, Math.max(0, value)) - 0.5}px`;
+    let curX = 0;
+    let curY = 0;
+    let targetX = 0;
+    let targetY = 0;
+    const clampOffset = (value: number) => Math.min(1, Math.max(0, value)) - 0.5;
+    const tick = () => {
+      frame = 0;
+      const dx = targetX - curX;
+      const dy = targetY - curY;
+      if (Math.abs(dx) < 0.002 && Math.abs(dy) < 0.002) {
+        curX = targetX;
+        curY = targetY;
+        if (curX === 0 && curY === 0) {
+          svg.style.removeProperty("--pointer-x");
+          svg.style.removeProperty("--pointer-y");
+        } else {
+          svg.style.setProperty("--pointer-x", `${curX.toFixed(4)}px`);
+          svg.style.setProperty("--pointer-y", `${curY.toFixed(4)}px`);
+        }
+        return;
+      }
+      curX += dx * 0.22;
+      curY += dy * 0.22;
+      svg.style.setProperty("--pointer-x", `${curX.toFixed(4)}px`);
+      svg.style.setProperty("--pointer-y", `${curY.toFixed(4)}px`);
+      frame = requestAnimationFrame(tick);
+    };
+    const schedule = () => {
+      if (!frame) frame = requestAnimationFrame(tick);
+    };
     const move = (event: PointerEvent) => {
       if (event.pointerType === "touch" || !pointer.matches || motion.matches) return;
-      x = event.clientX;
-      y = event.clientY;
-      if (frame) return;
-      frame = requestAnimationFrame(() => {
-        frame = 0;
-        const box = home.getBoundingClientRect();
-        if (!box.width || !box.height) return;
-        svg.style.setProperty("--pointer-x", offset((x - box.left) / box.width));
-        svg.style.setProperty("--pointer-y", offset((y - box.top) / box.height));
-      });
+      const box = home.getBoundingClientRect();
+      if (!box.width || !box.height) return;
+      targetX = clampOffset((event.clientX - box.left) / box.width);
+      targetY = clampOffset((event.clientY - box.top) / box.height);
+      schedule();
+    };
+    const leave = () => {
+      targetX = 0;
+      targetY = 0;
+      schedule();
     };
     const reset = () => {
       cancelAnimationFrame(frame);
       frame = 0;
+      curX = 0;
+      curY = 0;
+      targetX = 0;
+      targetY = 0;
       svg.style.removeProperty("--pointer-x");
       svg.style.removeProperty("--pointer-y");
     };
     home.addEventListener("pointermove", move, { passive: true });
-    home.addEventListener("pointerleave", reset);
+    home.addEventListener("pointerleave", leave);
     motion.addEventListener("change", reset);
     pointer.addEventListener("change", reset);
     return () => {
       reset();
       home.removeEventListener("pointermove", move);
-      home.removeEventListener("pointerleave", reset);
+      home.removeEventListener("pointerleave", leave);
       motion.removeEventListener("change", reset);
       pointer.removeEventListener("change", reset);
     };

@@ -341,3 +341,312 @@ async fn upsert_rejects_keyless_online_accounts() {
         .accounts
         .is_empty());
 }
+
+#[tokio::test]
+async fn save_microsoft_login_deduplicates_same_uuid_and_reuses_id_and_cred_key() {
+    let (_dir, core) = fixture();
+    let uuid = Uuid::new_v4();
+    let first_account = AccountRecord {
+        id: "ms-orig".into(),
+        kind: AccountKind::Microsoft,
+        username: "OldName".into(),
+        uuid: uuid.simple().to_string(),
+        cred_key: Some("auth:ms-orig".into()),
+        ms_client_id: Some("old-client-id".into()),
+        yggdrasil_api_url: None,
+        skin_url: None,
+        updated_at: "2026-01-01T00:00:00Z".into(),
+    };
+    let first_creds = AuthCredentials::Microsoft {
+        profile_id: uuid,
+        username: "OldName".into(),
+        access_token: RedactedSecret::new("initial-access"),
+        refresh_token: RedactedSecret::new("initial-refresh"),
+        expires_at: 100,
+    };
+    let saved_first = core
+        .save_microsoft_login(first_account, &first_creds, true)
+        .await
+        .unwrap();
+    assert_eq!(saved_first.id, "ms-orig");
+
+    let relogin_account = AccountRecord {
+        id: "ms-duplicate".into(),
+        kind: AccountKind::Microsoft,
+        username: "NewName".into(),
+        uuid: uuid.hyphenated().to_string().to_uppercase(),
+        cred_key: Some("auth:ms-duplicate".into()),
+        ms_client_id: Some("new-client-id".into()),
+        yggdrasil_api_url: None,
+        skin_url: Some("https://textures.minecraft.net/texture/newskin".into()),
+        updated_at: "2026-02-01T00:00:00Z".into(),
+    };
+    let relogin_creds = AuthCredentials::Microsoft {
+        profile_id: uuid,
+        username: "NewName".into(),
+        access_token: RedactedSecret::new("rotated-access"),
+        refresh_token: RedactedSecret::new("rotated-refresh"),
+        expires_at: 200,
+    };
+    let saved_second = core
+        .save_microsoft_login(relogin_account, &relogin_creds, true)
+        .await
+        .unwrap();
+    assert_eq!(saved_second.id, "ms-orig");
+    assert_eq!(saved_second.cred_key.as_deref(), Some("auth:ms-orig"));
+    assert_eq!(saved_second.username, "NewName");
+
+    let snapshot = core.config_snapshot().await;
+    assert_eq!(snapshot.accounts.len(), 1);
+    assert_eq!(snapshot.accounts[0].id, "ms-orig");
+    assert_eq!(snapshot.accounts[0].username, "NewName");
+    assert_eq!(snapshot.default_account_id.as_deref(), Some("ms-orig"));
+
+    let stored = core
+        .auth_store()
+        .unwrap()
+        .load("auth:ms-orig")
+        .await
+        .unwrap()
+        .unwrap();
+    let AuthCredentials::Microsoft {
+        access_token,
+        refresh_token,
+        ..
+    } = stored
+    else {
+        unreachable!()
+    };
+    assert_eq!(access_token.expose_secret(), "rotated-access");
+    assert_eq!(refresh_token.expose_secret(), "rotated-refresh");
+    assert!(core
+        .auth_store()
+        .unwrap()
+        .load("auth:ms-duplicate")
+        .await
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn config_update_persists_and_clears_ms_client_id_and_reports_auth_status() {
+    let (_dir, core) = fixture();
+    let dispatcher = crate::commands::CommandDispatcher::new(
+        core.clone(),
+        crate::commands::DispatchChannel::DesktopUi,
+    );
+
+    dispatcher
+        .dispatch(
+            crate::CallRequest {
+                command: "config.update".into(),
+                params: serde_json::json!({ "ms_client_id": "  custom-test-client-id  " }),
+                confirm_token: None,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    let persisted = ConfigStore::new(&core.paths().unwrap().app_dir)
+        .load()
+        .unwrap();
+    assert_eq!(
+        persisted.ms_client_id.as_deref(),
+        Some("custom-test-client-id")
+    );
+    assert_eq!(
+        core.microsoft_auth_status().await,
+        (true, "config", Some("custom-test-client-id".to_owned()))
+    );
+    assert_eq!(
+        core.microsoft_provider_effective(None)
+            .await
+            .unwrap()
+            .client_id()
+            .unwrap(),
+        "custom-test-client-id"
+    );
+
+    let list_val = dispatcher
+        .dispatch(
+            crate::CallRequest {
+                command: "auth.list".into(),
+                params: serde_json::json!({}),
+                confirm_token: None,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_val["microsoft_auth"]["configured"], true);
+    assert_eq!(list_val["microsoft_auth"]["source"], "config");
+    assert_eq!(
+        list_val["microsoft_auth"]["custom_client_id"],
+        "custom-test-client-id"
+    );
+
+    dispatcher
+        .dispatch(
+            crate::CallRequest {
+                command: "config.update".into(),
+                params: serde_json::json!({ "ms_client_id": serde_json::Value::Null }),
+                confirm_token: None,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    let cleared = ConfigStore::new(&core.paths().unwrap().app_dir)
+        .load()
+        .unwrap();
+    assert!(cleared.ms_client_id.is_none());
+    let (_, source, custom) = core.microsoft_auth_status().await;
+    assert_ne!(source, "config");
+    assert!(custom.is_none());
+}
+
+#[tokio::test]
+async fn concurrent_save_microsoft_login_deduplicates_same_uuid_and_normalizes_return() {
+    let (_dir, core) = fixture();
+    let uuid = Uuid::new_v4();
+    let make = |id: &str, name: &str| {
+        let acc = AccountRecord {
+            id: id.into(),
+            kind: AccountKind::Microsoft,
+            username: name.into(),
+            uuid: uuid.simple().to_string(),
+            cred_key: Some(format!("  auth:{id}  ")),
+            ms_client_id: Some("  custom-cid  ".into()),
+            yggdrasil_api_url: None,
+            skin_url: None,
+            updated_at: "2026-01-01T00:00:00Z".into(),
+        };
+        let creds = AuthCredentials::Microsoft {
+            profile_id: uuid,
+            username: name.into(),
+            access_token: RedactedSecret::new(format!("tok-{id}")),
+            refresh_token: RedactedSecret::new(format!("ref-{id}")),
+            expires_at: 300,
+        };
+        (acc, creds)
+    };
+    let (a1, c1) = make("ms-race-1", "SteveOne");
+    let (a2, c2) = make("ms-race-2", "SteveTwo");
+    let (r1, r2) = tokio::join!(
+        core.save_microsoft_login(a1, &c1, true),
+        core.save_microsoft_login(a2, &c2, true),
+    );
+    let r1 = r1.unwrap();
+    let r2 = r2.unwrap();
+    assert_eq!(r1.id, r2.id);
+    assert_eq!(r1.cred_key, r2.cred_key);
+    assert_eq!(r1.ms_client_id.as_deref(), Some("custom-cid"));
+    assert_eq!(r2.ms_client_id.as_deref(), Some("custom-cid"));
+    assert!(!r1.cred_key.as_deref().unwrap().starts_with(' '));
+    let snapshot = core.config_snapshot().await;
+    assert_eq!(snapshot.accounts.len(), 1);
+}
+
+#[tokio::test]
+async fn dropping_config_caller_after_disk_commit_finishes_live_update() {
+    let (_dir, core) = fixture();
+    let disk = ConfigStore::new(&core.paths().unwrap().app_dir);
+    let reader = core.config.read().await;
+    let before = reader.ai_enabled;
+    let writer = core.clone();
+    let commit = tokio::spawn(async move {
+        writer
+            .mutate_config(|cfg| {
+                cfg.ai_enabled = !before;
+                Ok(())
+            })
+            .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while disk.load().unwrap().ai_enabled == before {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    commit.abort();
+    let _ = commit.await;
+    drop(reader);
+    let _guard = core.config_commit_lock.lock().await;
+    assert_eq!(core.config_snapshot().await.ai_enabled, !before);
+}
+
+#[tokio::test]
+async fn startup_completes_account_cleanup_only_after_last_reference_is_removed() {
+    let (_dir, core) = fixture();
+    let (account, credentials) = microsoft_account("player");
+    let paths = core.paths().unwrap().clone();
+    core.save_account_with_credentials(account, &credentials, true)
+        .await
+        .unwrap();
+    let intent = format!("{CLEANUP_PREFIX}auth:shared");
+    core.db().unwrap().set_with_ttl(&intent, "", None).unwrap();
+    drop(core);
+    let core = AppCore::open(paths.clone()).unwrap();
+    assert!(core
+        .auth_store()
+        .unwrap()
+        .load("auth:shared")
+        .await
+        .unwrap()
+        .is_some());
+    assert!(core.db().unwrap().get(&intent).unwrap().is_none());
+    core.db().unwrap().set_with_ttl(&intent, "", None).unwrap();
+    core.mutate_config(|cfg| {
+        cfg.accounts.clear();
+        cfg.default_account_id = None;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    drop(core);
+    let core = AppCore::open(paths).unwrap();
+    assert!(core
+        .auth_store()
+        .unwrap()
+        .load("auth:shared")
+        .await
+        .unwrap()
+        .is_none());
+    assert!(core.db().unwrap().get(&intent).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn vault_failure_during_remove_leaves_a_retryable_cleanup_intent() {
+    let (_temp, core) = fixture();
+    let (account, creds) = microsoft_account("player");
+    core.save_account_with_credentials(account, &creds, true)
+        .await
+        .unwrap();
+    let paths = core.paths().unwrap().clone();
+    let original = paths.app_dir.join("credentials.enc");
+    let saved = paths.app_dir.join("saved.vault");
+    std::fs::rename(&original, &saved).unwrap();
+    std::fs::create_dir(&original).unwrap();
+    assert!(core.remove_account("player").await.is_err());
+    assert!(core.config_snapshot().await.accounts.is_empty());
+    assert!(core
+        .db()
+        .unwrap()
+        .get(&format!("{CLEANUP_PREFIX}auth:shared"))
+        .unwrap()
+        .is_some());
+    std::fs::remove_dir(&original).unwrap();
+    std::fs::rename(saved, original).unwrap();
+    drop(core);
+    let core = AppCore::open(paths).unwrap();
+    assert!(core
+        .auth_store()
+        .unwrap()
+        .load("auth:shared")
+        .await
+        .unwrap()
+        .is_none());
+}

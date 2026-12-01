@@ -1,4 +1,4 @@
-/** 配置 React、Tauri 开发端口与可长期缓存的 React 运行时分包。 */
+/** 配置桌面开发服务器与 React 公共分包，工作区沿动态导入边界拆分。 */
 import react from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
 
@@ -16,7 +16,12 @@ export default defineConfig({
     emptyOutDir: true,
     rollupOptions: {
       output: {
-        manualChunks: { react: ["react", "react-dom/client", "react/jsx-runtime"] },
+        manualChunks(id) {
+          if (id.includes("/node_modules/react/") || id.includes("/node_modules/react-dom/")) {
+            return "react";
+          }
+          return undefined;
+        },
       },
     },
   },

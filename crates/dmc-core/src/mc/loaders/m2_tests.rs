@@ -255,14 +255,14 @@ async fn forge_install_profile_falls_back_to_mc_suffixed_maven_directory() {
     let addr = listener.local_addr().unwrap();
     let profile_body = r#"{"mainClass":"net.minecraft.launchwrapper.Launch","libraries":[]}"#;
     let server = tokio::spawn(async move {
-        for _ in 0..3 {
+        for _ in 0..6 {
             let (mut sock, _) = listener.accept().await.unwrap();
             let mut buf = [0_u8; 2048];
             let n = sock.read(&mut buf).await.unwrap();
             let req = String::from_utf8_lossy(&buf[..n]);
-            let resp = if req
-                .contains("/net/minecraftforge/forge/1.7.10-10.13.4.1614-1.7.10/profile.json")
-            {
+            let matched =
+                req.contains("/net/minecraftforge/forge/1.7.10-10.13.4.1614-1.7.10/profile.json");
+            let resp = if matched {
                 format!(
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{profile_body}",
                     profile_body.len()
@@ -272,7 +272,11 @@ async fn forge_install_profile_falls_back_to_mc_suffixed_maven_directory() {
                     .to_owned()
             };
             sock.write_all(resp.as_bytes()).await.unwrap();
+            if matched {
+                return;
+            }
         }
+        panic!("expected fallback profile.json request was not received");
     });
 
     let loader = ForgeLoader::with_base_url(reqwest::Client::new(), format!("http://{addr}"));

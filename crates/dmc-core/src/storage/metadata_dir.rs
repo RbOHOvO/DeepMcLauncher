@@ -6,14 +6,14 @@
 #[cfg(unix)]
 mod relative_io;
 mod remove_tree;
-pub(super) use remove_tree::BoundEntry;
+pub(super) use remove_tree::{file_identity, BoundEntry, RawBoundChild};
 #[cfg(windows)]
 mod windows_io;
 #[cfg(windows)]
 /// 通过绑定目录或同卷路径原子发布文件。
 pub(super) use windows_io::move_file_write_through;
 #[cfg(windows)]
-use windows_io::{atomic_write, windows_open};
+use windows_io::{atomic_write, windows_open, windows_open_file_read};
 
 use std::fs::{self, File, OpenOptions};
 #[cfg(unix)]
@@ -46,16 +46,7 @@ pub(super) struct MetadataDir {
 impl MetadataDir {
     /// 打开目录句柄并拒绝软链和重解析点。
     pub(super) fn open(path: &Path) -> DmcResult<Self> {
-        let mut options = OpenOptions::new();
-        options.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.custom_flags(NOFOLLOW | relative_io::FLAGS.0);
-        }
-        #[cfg(windows)]
-        windows_open(&mut options);
-        let file = options.open(path)?;
+        let file = nofollow_options(true).open(path)?;
         Self::checked(Self {
             #[cfg(unix)]
             file,
@@ -66,6 +57,20 @@ impl MetadataDir {
             #[cfg(windows)]
             ancestors: Vec::new(),
         })
+    }
+
+    /// Keep the directory object allocated across approval while allowing rename and unlink.
+    pub(super) fn pin_identity(&self) -> DmcResult<File> {
+        #[cfg(unix)]
+        return Ok(self.file.try_clone()?);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // The existing directory handle denies rename while we open the pin.
+            Ok(windows_open(OpenOptions::new().read(true))
+                .share_mode(7)
+                .open(&self.path)?)
+        }
     }
 
     /// 在 Unix 将目录收紧到当前用户权限。
@@ -149,9 +154,11 @@ impl MetadataDir {
     /// 打开绑定目录中的普通文件及其大小。
     pub(super) fn open_file(&self, name: &str) -> DmcResult<(File, u64)> {
         #[cfg(unix)]
-        let f = relative_io::open(&self.file, name, false)?;
+        let f = relative_io::open(&self.file, name, false).map_err(map_open_nofollow_error)?;
         #[cfg(windows)]
-        let f = windows_open(OpenOptions::new().read(true)).open(self.path.join(name))?;
+        let f = windows_open_file_read(OpenOptions::new().read(true))
+            .open(self.path.join(name))
+            .map_err(map_open_nofollow_error)?;
         let len = regular_file_len(&f)?;
         Ok((f, len))
     }
@@ -167,22 +174,22 @@ impl MetadataDir {
 
     /// 在硬字节预算内完整读取普通文件。
     pub(super) fn read_bounded(&self, name: &str, max_bytes: u64) -> DmcResult<Vec<u8>> {
+        let too_large = || {
+            DmcError::invalid_params(format!(
+                "Metadata file '{name}' exceeds {max_bytes}-byte limit"
+            ))
+        };
         let (mut f, len) = self.open_file(name)?;
         if len > max_bytes {
-            return Err(DmcError::invalid_params(format!(
-                "Metadata file '{name}' exceeds {max_bytes}-byte limit"
-            )));
+            return Err(too_large());
         }
         let mut bytes = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
         (&mut f)
             .take(max_bytes.saturating_add(1))
             .read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > max_bytes {
-            return Err(DmcError::invalid_params(format!(
-                "Metadata file '{name}' exceeds {max_bytes}-byte limit"
-            )));
-        }
-        Ok(bytes)
+        (bytes.len() as u64 <= max_bytes)
+            .then_some(bytes)
+            .ok_or_else(too_large)
     }
 
     /// 将字节刷盘后原子替换文件。
@@ -339,31 +346,6 @@ impl MetadataDir {
     }
 }
 
-/// 读取已打开文件的设备与 inode，或 Windows 卷序列号与文件索引。
-pub(super) fn file_identity(file: &File) -> DmcResult<(u64, u64)> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let meta = file.metadata()?;
-        Ok((meta.dev(), meta.ino()))
-    }
-    #[cfg(windows)]
-    {
-        use std::{mem::MaybeUninit, os::windows::io::AsRawHandle};
-        use windows_sys::Win32::Storage::FileSystem::GetFileInformationByHandle;
-        let mut info = MaybeUninit::uninit();
-        // 句柄保持打开，API 成功时初始化整个输出结构。
-        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
-            return Err(io::Error::last_os_error().into());
-        }
-        let info = unsafe { info.assume_init() };
-        Ok((
-            u64::from(info.dwVolumeSerialNumber),
-            (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
-        ))
-    }
-}
-
 fn regular_file_len(file: &File) -> DmcResult<u64> {
     let meta = file.metadata()?;
     if !meta.is_file() || is_link(&meta) {
@@ -372,18 +354,40 @@ fn regular_file_len(file: &File) -> DmcResult<u64> {
     Ok(meta.len())
 }
 
-/// 打开普通文件并从实际句柄核验类型，拒绝链接与重解析点。
-pub(crate) fn open_regular_nofollow(path: &Path) -> DmcResult<(File, u64)> {
+fn nofollow_options(for_dir: bool) -> OpenOptions {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
     {
+        let _ = for_dir;
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(NOFOLLOW | relative_io::FLAGS.0);
     }
     #[cfg(windows)]
-    windows_open(&mut options);
-    let file = options.open(path)?;
+    if for_dir {
+        windows_open(&mut options);
+    } else {
+        windows_open_file_read(&mut options);
+    }
+    options
+}
+
+fn map_open_nofollow_error(err: io::Error) -> DmcError {
+    #[cfg(unix)]
+    let is_link_err = matches!(err.raw_os_error(), Some(62 | 40 | 31));
+    #[cfg(windows)]
+    let is_link_err = matches!(err.raw_os_error(), Some(1920 | 4390 | 4392 | 4393));
+    if is_link_err {
+        return DmcError::sandbox_violation("Refusing to open symbolic link");
+    }
+    err.into()
+}
+
+/// 打开普通文件并从实际句柄核验类型，拒绝链接与重解析点（Windows 使用 `share_mode(7)` 兼容在写日志）。
+pub fn open_regular_nofollow(path: &Path) -> DmcResult<(File, u64)> {
+    let file = nofollow_options(false)
+        .open(path)
+        .map_err(map_open_nofollow_error)?;
     let len = regular_file_len(&file)?;
     Ok((file, len))
 }

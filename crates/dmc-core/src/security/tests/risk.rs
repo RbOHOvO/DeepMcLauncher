@@ -37,6 +37,15 @@ fn global_path_change_and_external_import_are_critical() {
     );
     assert_eq!(
         evaluate_risk(
+            "instance.scan_external_mc",
+            RiskTarget::HostPath(Path::new("external"))
+        )
+        .unwrap(),
+        RiskLevel::Critical
+    );
+    assert!(evaluate_risk("instance.scan_external_mc", RiskTarget::NoPath).is_err());
+    assert_eq!(
+        evaluate_risk(
             "workspace.edit",
             RiskTarget::HostPath(Path::new("external"))
         )

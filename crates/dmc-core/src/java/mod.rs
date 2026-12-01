@@ -33,7 +33,8 @@ pub use matcher::{
     parse_mc_version_tuple, plan_java_runtime, select_target_arch, JavaMatchRequest,
 };
 pub use platform::{
-    detect_rosetta_status, HostOs, HostPlatform, RosettaStatus, ROSETTA_INSTALL_CMD,
+    detect_rosetta_status, host_total_memory_mib, HostOs, HostPlatform, RosettaStatus,
+    ROSETTA_INSTALL_CMD,
 };
 pub use probe::{
     discover_java_candidates, parse_java_major_from_version_str, parse_java_version_output,

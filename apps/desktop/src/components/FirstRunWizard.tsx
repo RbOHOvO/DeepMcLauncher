@@ -1,9 +1,13 @@
-/** 可跳过的两步启动引导，确认 DataRoot 后可选添加游戏账号。 */
+//! 可跳过的两步启动引导，确认 DataRoot 后可选添加游戏账号。
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
-import { dmcCall, toDmcError } from "@/api/dmc";
+import { cancelDmcCall, dmcCall, toDmcError } from "@/api/dmc";
+import { HostPathButton } from "@/components/HostPathButton";
 import type { AccountKind, DiskSpace, DmcError } from "@/api/types";
 import { diskSpaceKey, fetchCached } from "@/state/dataCache";
-import { useAppStore } from "@/state/store";
+import { useAppActions, useAppSelector } from "@/state/store";
+import { useDataRootDraft } from "@/state/useDataRootDraft";
+import { formatGiB } from "@/utils/format";
+import { parseAvailableProfiles } from "./accountHelpers";
 import { SwSelect, type SwOption } from "./SwSelect";
 
 const accountOptions: SwOption<AccountKind>[] = [
@@ -18,24 +22,12 @@ const loginCommands: Record<AccountKind, string> = {
   yggdrasil: "auth.login_yggdrasil",
 };
 
-function profilesFromHint(hint: string): SwOption<string>[] {
-  const prefix = "available_profiles=";
-  if (!hint.startsWith(prefix)) return [];
-  try {
-    const parsed: unknown = JSON.parse(hint.slice(prefix.length));
-    if (!Array.isArray(parsed)) return [];
-    return parsed.flatMap((item: unknown) =>
-      typeof item === "object" && item !== null && "id" in item && typeof item.id === "string"
-        && "name" in item && typeof item.name === "string" ? [{ value: item.id, label: item.name }] : [],
-    );
-  } catch { return []; }
-}
-
 export function FirstRunWizard({ onClose, inert }: { onClose: () => void; inert: boolean }) {
-  const { refreshAll, state } = useAppStore();
+  const dataRoot = useAppSelector((s) => s.config?.data_root);
+  const { refreshAll } = useAppActions();
   const [step, setStep] = useState(1);
   const [disks, setDisks] = useState<DiskSpace>();
-  const [path, setPath] = useState("");
+  const root = useDataRootDraft();
   const [kind, setKind] = useState<AccountKind>("offline");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<DmcError>();
@@ -43,6 +35,20 @@ export function FirstRunWizard({ onClose, inert }: { onClose: () => void; inert:
   const [profiles, setProfiles] = useState<SwOption<string>[]>([]);
   const [profile, setProfile] = useState("");
   const dialog = useRef<HTMLElement>(null);
+  const accountCallId = useRef<string | null>(null);
+
+  function cancelAccount() {
+    const id = accountCallId.current;
+    accountCallId.current = null;
+    if (id) void cancelDmcCall(id).catch(() => false);
+  }
+
+  function skipAccount() {
+    cancelAccount();
+    onClose();
+  }
+
+  useEffect(() => cancelAccount, []);
 
   useEffect(() => {
     let active = true;
@@ -74,10 +80,10 @@ export function FirstRunWizard({ onClose, inert }: { onClose: () => void; inert:
     event.preventDefault();
     setBusy(true);
     setError(undefined);
-    const nextPath = path.trim();
+    const nextPath = root.path.trim();
     try {
-      if (nextPath && nextPath !== disks?.data_root && nextPath !== state.config?.data_root) {
-        await dmcCall("config.update", { data_root: nextPath });
+      if (root.hasTicket || (nextPath && nextPath !== disks?.data_root && nextPath !== dataRoot)) {
+        await root.save();
         await refreshAll();
       }
       setStep(2);
@@ -90,6 +96,7 @@ export function FirstRunWizard({ onClose, inert }: { onClose: () => void; inert:
 
   async function addAccount(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (accountCallId.current) return;
     const form = event.currentTarget;
     const fields = new FormData(form);
     const params: Record<string, unknown> = { set_as_default: true };
@@ -100,17 +107,21 @@ export function FirstRunWizard({ onClose, inert }: { onClose: () => void; inert:
       if (origin && fields.has("confirmedOrigin")) params.confirmed_api_origin = origin;
       if (profile) params.profile_id = profile;
     }
+    const callId = `onboarding_auth_${crypto.randomUUID()}`;
+    accountCallId.current = callId;
     setBusy(true);
     setError(undefined);
     try {
-      await dmcCall(loginCommands[kind], params);
+      await dmcCall(loginCommands[kind], params, undefined, callId);
+      if (accountCallId.current !== callId) return;
       form.reset();
       await refreshAll();
-      onClose();
+      if (accountCallId.current === callId) onClose();
     } catch (failure) {
+      if (accountCallId.current !== callId) return;
       const reason = toDmcError(failure);
       const hint = reason.hint ?? "";
-      const nextProfiles = profilesFromHint(hint);
+      const nextProfiles = parseAvailableProfiles(hint).map(({ id, name }) => ({ value: id, label: name }));
       if (nextProfiles.length) {
         setProfiles(nextProfiles);
         setProfile(nextProfiles[0].value);
@@ -118,7 +129,10 @@ export function FirstRunWizard({ onClose, inert }: { onClose: () => void; inert:
       if (hint.startsWith("resolved_origin=")) setOrigin(hint.slice("resolved_origin=".length));
       setError(reason);
     } finally {
-      setBusy(false);
+      if (accountCallId.current === callId) {
+        accountCallId.current = null;
+        setBusy(false);
+      }
     }
   }
 
@@ -137,23 +151,28 @@ export function FirstRunWizard({ onClose, inert }: { onClose: () => void; inert:
         </header>
         {step === 1 ? (
           <form onSubmit={(event) => void next(event)}>
-            <p>当前目录 <code>{disks?.data_root ?? state.config?.data_root ?? "系统默认位置"}</code></p>
+            <p>当前目录 <code>{disks?.data_root ?? dataRoot ?? "系统默认位置"}</code></p>
             {disks?.disks.length ? (
               <div className="wizard-disks">
                 {disks.disks.map((disk) => (
                   <div className="bar" key={disk.mount_point}>
                     <span>{disk.name || disk.mount_point}</span>
-                    <span className="mono">{(disk.available_bytes / 2 ** 30).toFixed(1)} GiB 可用</span>
+                    <span className="mono">{formatGiB(disk.available_bytes, { precision: 1 })} 可用</span>
                   </div>
                 ))}
               </div>
             ) : null}
-            <label className="wizard-field">自定义目录（可选）
-              <input value={path} onChange={(event) => setPath(event.currentTarget.value)}
-                spellCheck={false} placeholder="填写绝对路径" disabled={busy} />
-            </label>
+            <div className="wizard-field"><label htmlFor="wizard-root">自定义目录（可选）</label>
+              <div className="host-path-row">
+                <input id="wizard-root" value={root.path} onChange={(event) => root.edit(event.currentTarget.value)}
+                  spellCheck={false} placeholder="填写绝对路径" disabled={busy} />
+                <HostPathButton kind="directory" disabled={busy} onPicked={root.select}>选择目录…</HostPathButton>
+              </div>
+            </div>
             <footer><button type="button" className="btn" onClick={onClose} disabled={busy}>跳过引导</button>
-              <button type="submit" className="btn pri" disabled={busy}>{busy ? "正在保存" : "继续"}</button></footer>
+              <button type="submit" className="btn pri" disabled={busy}>
+                {busy && root.hasTicket ? "等待目录变更确认…" : busy ? "正在保存" : "继续"}
+              </button></footer>
           </form>
         ) : (
           <form onSubmit={(event) => void addAccount(event)}>
@@ -186,7 +205,7 @@ export function FirstRunWizard({ onClose, inert }: { onClose: () => void; inert:
             )}
             <footer>
               <button type="button" className="btn" onClick={() => { setStep(1); setError(undefined); }} disabled={busy}>返回</button>
-              <button type="button" className="btn" onClick={onClose}>跳过账号</button>
+              <button type="button" className="btn" onClick={skipAccount}>跳过账号</button>
               <button type="submit" className="btn pri" disabled={busy}>{busy ? "正在登录" : kind === "offline" ? "创建账号" : "登录"}</button>
             </footer>
           </form>

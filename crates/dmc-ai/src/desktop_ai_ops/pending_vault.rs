@@ -17,6 +17,7 @@ pub(super) static PROFILE_LOCK: Mutex<()> = Mutex::const_new(());
 
 /// 桌面启动后重试遗留删除，启动失败时保留持久队列。
 pub(crate) fn retry_at_startup(core: &Arc<AppCore>) {
+    crate::plugins::credentials::retry_at_startup(core);
     if !core
         .db()
         .and_then(|db| db.get(QUEUE))

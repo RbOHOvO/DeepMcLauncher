@@ -81,6 +81,9 @@ impl SaveRestoreJournal {
         extracting: &mut bool,
     ) -> DmcResult<()> {
         let parent = BoundDir::open(saves)?;
+        if overwrite {
+            check_displaceable(&parent.child(&self.world_name, false)?)?;
+        }
         self.phase = Phase::Displacing;
         *extracting = false;
         self.write(journal)?;
@@ -97,6 +100,71 @@ impl SaveRestoreJournal {
     }
 }
 
+// Cleanup walks only real files and directories. Check that same boundary while the
+// live name and complete previous tree are still in place.
+fn check_displaceable(world: &BoundDir) -> DmcResult<()> {
+    use crate::storage::dir_handle::BoundChildKind;
+    world.verify()?;
+    let meta = world.path().metadata()?;
+    if meta.permissions().readonly() || protected_entry(&meta) {
+        return Err(DmcError::conflict("Read-only directory in live save"));
+    }
+    #[cfg(unix)]
+    {
+        use std::ffi::{c_char, c_int, CString};
+        use std::os::unix::ffi::OsStrExt;
+        unsafe extern "C" {
+            fn access(path: *const c_char, mode: c_int) -> c_int;
+        }
+        let path = CString::new(world.path().as_os_str().as_bytes())
+            .map_err(|_| DmcError::invalid_params("Invalid world directory"))?;
+        // W_OK | X_OK: unlinking a child needs both write and search on its parent.
+        if unsafe { access(path.as_ptr(), 3) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+    }
+    for name in world.sorted_entry_names()? {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // Test delete access/sharing before binding a directory handle that denies rename.
+            std::fs::OpenOptions::new()
+                .access_mode(0x0001_0000) // DELETE
+                .share_mode(7)
+                .custom_flags(0x0220_0000) // BACKUP_SEMANTICS | OPEN_REPARSE_POINT
+                .open(world.path().join(&name))?;
+        }
+        match world.open_child_entry(&name)? {
+            BoundChildKind::Dir(child) => check_displaceable(&child)?,
+            BoundChildKind::File(file, _) => {
+                let meta = file.metadata()?;
+                if (cfg!(windows) && meta.permissions().readonly()) || protected_entry(&meta) {
+                    return Err(DmcError::conflict("Protected file in live save"));
+                }
+            }
+            _ => {
+                return Err(DmcError::sandbox_violation(
+                    "Cannot displace save with a link, special or changing entry",
+                ))
+            }
+        }
+    }
+    Ok(())
+}
+
+fn protected_entry(_meta: &std::fs::Metadata) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::macos::fs::MetadataExt;
+        // User/system immutable and append-only flags also prohibit deletion.
+        _meta.st_flags() & 0x0006_0006 != 0
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
 /// 已有的存档覆盖日志必须在实例锁内恢复；无日志时此操作为空。
 pub(crate) fn recover_pending_save_restore(root: &Path) -> DmcResult<()> {
     recover_checked(root, || Ok(()))
@@ -109,6 +177,7 @@ pub(crate) fn recover_save_restore_if_idle(
     instance_id: &str,
 ) -> DmcResult<()> {
     recover_checked(root, || {
+        db.require_shared_idle(instance_id, false)?;
         if !db.list_active_for_instance(instance_id)?.is_empty() {
             db.reconcile_active_runs()?;
             if !db.list_active_for_instance(instance_id)?.is_empty() {

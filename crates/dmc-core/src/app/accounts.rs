@@ -3,16 +3,13 @@
 //! 统一通过串行配置提交管道更新 `config.toml` 账号元数据，将敏感令牌加密写入 `credentials.enc`，
 //! 并在读锁内仅克隆单条命中账号以解析临时启动令牌。
 
-use std::sync::Arc;
-
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::auth::offline::OfflineAppearance;
+use crate::auth::offline::{validate_offline_skin_data_url, OfflineAppearance};
 use crate::auth::{
-    normalize_account_cred_key, normalize_cred_key, normalize_microsoft_client_id,
-    normalize_proxy_cred_key, AuthCredentialStore, AuthCredentials, AuthManager,
-    MicrosoftAuthProvider, MicrosoftEndpoints, OfflineAuthProvider,
+    normalize_account_cred_key, normalize_cred_key, normalize_proxy_cred_key, AuthCredentialStore,
+    AuthCredentials, AuthManager, OfflineAuthProvider,
 };
 use crate::error::{DmcError, DmcResult};
 use crate::security::VaultOp;
@@ -22,7 +19,13 @@ use crate::types::{
     RedactedSecret,
 };
 
+use super::accounts_ms::normalize_account_client_id;
 use super::AppCore;
+
+#[path = "credential_cleanup.rs"]
+mod cleanup;
+pub(super) use cleanup::recover_credential_cleanups;
+use cleanup::CLEANUP_PREFIX;
 
 impl AppCore {
     /// 创建离线账号（支持自定义 UUID）并持久化写入 `config.toml`。
@@ -32,11 +35,30 @@ impl AppCore {
         custom_uuid: Option<Uuid>,
         set_as_default: bool,
     ) -> DmcResult<AccountRecord> {
-        let created = OfflineAuthProvider.create_account(
+        self.add_offline_account_with_skin(username, custom_uuid, None, set_as_default)
+            .await
+    }
+
+    /// 创建离线账号（支持自定义 UUID 与可选 PNG Data URL 皮肤 `<= 131_072` 字节）并写入 `config.toml`。
+    pub async fn add_offline_account_with_skin(
+        &self,
+        username: impl Into<String>,
+        custom_uuid: Option<Uuid>,
+        skin_url: Option<String>,
+        set_as_default: bool,
+    ) -> DmcResult<AccountRecord> {
+        let validated_skin = skin_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(validate_offline_skin_data_url)
+            .transpose()?;
+        let mut created = OfflineAuthProvider.create_account(
             username,
             custom_uuid,
             OfflineAppearance::default(),
         )?;
+        created.account.skin_url = validated_skin;
         self.upsert_account(created.account.clone(), set_as_default)
             .await?;
         Ok(created.account)
@@ -67,6 +89,7 @@ impl AppCore {
                     Ok(())
                 },
                 None,
+                false,
             )
             .await
             .map(drop)
@@ -102,7 +125,7 @@ impl AppCore {
             let previous = p.auth_store.snapshot(&cred_key).await?;
             let commit = async {
                 p.auth_store.save(&cred_key, &credentials).await?;
-                core.commit_config_candidate(candidate, None).await
+                core.commit_config_candidate(candidate, None, false).await
             }
             .await;
             if let Err(err) = commit {
@@ -158,6 +181,9 @@ impl AppCore {
                             key_changed = true;
                             return Err(DmcError::invalid_params("账号凭据键已变更。"));
                         }
+                        if let (Some(p), Some(key)) = (&self.persistent, &key) {
+                            p.db.set_with_ttl(&format!("{CLEANUP_PREFIX}{key}"), "", None)?;
+                        }
                         let account = next.accounts.remove(idx);
                         if next.default_account_id.as_deref() == Some(account.id.as_str()) {
                             next.default_account_id = next.accounts.first().map(|a| a.id.clone());
@@ -166,6 +192,7 @@ impl AppCore {
                         Ok(())
                     },
                     None,
+                    false,
                 )
                 .await;
             if key_changed {
@@ -202,6 +229,7 @@ impl AppCore {
             if !referenced {
                 p.auth_store.remove(key).await?;
             }
+            p.db.consume_once(&format!("{CLEANUP_PREFIX}{key}"))?;
         }
         Ok(())
     }
@@ -220,7 +248,7 @@ impl AppCore {
         }
         if password.expose_secret() != "0" {
             self.redactor
-                .register("proxy_auth", password.expose_secret());
+                .try_register("proxy_auth", password.expose_secret())?;
         }
         let user_op = VaultOp::set_tagged(
             format!("{key}:username"),
@@ -243,39 +271,9 @@ impl AppCore {
             .map(str::trim)
             == Some(key.as_str())
         {
-            self.commit_config_mutation(|_| Ok(()), None).await?;
+            self.commit_config_mutation(|_| Ok(()), None, true).await?;
         }
         Ok(key)
-    }
-
-    /// 获取绑定当前网络/代理状态的微软鉴权提供方；若传入显式 `client_id` 则派生使用该 ID 的提供方实例。
-    pub fn microsoft_provider(&self, client_id: Option<&str>) -> DmcResult<MicrosoftAuthProvider> {
-        let p = self.persistent()?;
-        if let Some(custom_id) = client_id.map(normalize_microsoft_client_id).transpose()? {
-            let factory = super::build_auth_client_factory(Arc::clone(&p.live_auth_network));
-            let store: Arc<dyn AuthCredentialStore> =
-                Arc::clone(&p.auth_store) as Arc<dyn AuthCredentialStore>;
-            MicrosoftAuthProvider::with_client_factory(
-                Some(custom_id),
-                MicrosoftEndpoints::default(),
-                factory,
-                store,
-            )
-        } else {
-            Ok((*p.microsoft_auth).clone())
-        }
-    }
-
-    fn microsoft_provider_for_account(
-        &self,
-        account: &AccountRecord,
-    ) -> DmcResult<Option<MicrosoftAuthProvider>> {
-        account
-            .ms_client_id
-            .as_deref()
-            .filter(|_| account.kind == AccountKind::Microsoft)
-            .map(|id| self.microsoft_provider(Some(id)))
-            .transpose()
     }
 
     /// 解析指定实例的有效账号（实例专属覆写优先于全局默认号），刷新并准备临时启动令牌，
@@ -286,8 +284,7 @@ impl AppCore {
         account_id_override: Option<&str>,
         cancel: CancellationToken,
     ) -> DmcResult<LaunchAuthTokens> {
-        let p = self.persistent()?;
-        let instance = p.instance_store.load_instance(instance_id)?;
+        let instance = self.load_instance_async(instance_id).await?;
         self.prepare_launch_auth_for_instance(&instance, account_id_override, cancel)
             .await
     }
@@ -359,20 +356,14 @@ impl AppCore {
 
         // 跳过离线占位令牌 `"0"`，避免把普通数字 `0` 误注册进脱敏词典污染全部日志。
         if !tokens.access_token.is_empty() && tokens.access_token != "0" {
-            self.redactor.register("mc_token", &tokens.access_token);
+            self.redactor
+                .try_register("mc_token", &tokens.access_token)?;
         }
         Ok(tokens)
     }
 }
 
-fn normalize_account_client_id(account: &mut AccountRecord) -> DmcResult<()> {
-    if let Some(id) = &mut account.ms_client_id {
-        *id = normalize_microsoft_client_id(id)?.to_owned();
-    }
-    Ok(())
-}
-
-fn update_account(config: &mut AppConfig, account: AccountRecord, set_as_default: bool) {
+pub(super) fn update_account(config: &mut AppConfig, account: AccountRecord, set_as_default: bool) {
     if set_as_default || config.default_account_id.is_none() {
         config.default_account_id = Some(account.id.clone());
     }

@@ -1,9 +1,11 @@
-/** 渲染品牌印章与自动等距排布的主导航导轨，支持显隐切换与动态扩展左栏图标。 */
-import { useSyncExternalStore } from "react";
+//! 渲染品牌印章与自动等距排布的主导航导轨，支持显隐切换与动态扩展左栏图标。
+import { memo, useMemo, useSyncExternalStore } from "react";
 import { ICONS } from "@/assets/icons";
 import { LOGO_C2 } from "@/assets/logo";
-import { useAppStore } from "@/state/store";
-import type { AppState, NavPage } from "@/state/types";
+import { withPrewarmData } from "@/state/idle";
+import { shallowEqual, useAppActions, useAppSelector } from "@/state/store";
+import type { CoreAppState, NavPage } from "@/state/types";
+import { warmPage } from "./workspaceRoutes";
 import { startWindowDrag } from "./WindowChrome";
 
 export interface RailNavItem {
@@ -12,7 +14,7 @@ export interface RailNavItem {
   label: string;
   icon: string;
   order: number;
-  visible?: (state: AppState) => boolean;
+  visible?: (state: CoreAppState) => boolean;
   onSelect?: () => void;
 }
 
@@ -22,7 +24,6 @@ export const NAV_ITEMS: readonly RailNavItem[] = [
   { id: "downloads", page: "downloads", label: "下载", icon: ICONS.downloads, order: 300 },
   {
     id: "assistant", page: "assistant", label: "助手", icon: ICONS.assistant, order: 400,
-    visible: (state) => Boolean(state.capabilities.features.ai_workbench),
   },
   { id: "settings", page: "settings", label: "设置", icon: ICONS.settings, order: 900 },
 ];
@@ -84,15 +85,39 @@ function subscribeRail(listener: () => void) {
   return () => { railListeners.delete(listener); };
 }
 
-export function BrandRail({ inert }: { inert: boolean }) {
-  const { state, navigate } = useAppStore();
+export const BrandRail = memo(function BrandRail({ inert }: { inert: boolean }) {
   const extras = useSyncExternalStore(subscribeRail, () => customItems);
-  const visibleItems = [...NAV_ITEMS, ...extras]
-    .filter((item) => !item.visible || item.visible(state))
-    .sort((a, b) => a.order - b.order);
-  const layout = computeRailLayout(visibleItems.length);
-  const activeIndex = visibleItems.findIndex((item) => item.page === state.page);
+  const { navigate } = useAppActions();
+  const candidates = useMemo(() => [...NAV_ITEMS, ...extras].sort((a, b) => a.order - b.order), [extras]);
+  // Visibility predicates may read any field. A stable bit mask isolates unrelated updates.
+  const visibility = useAppSelector((state) => candidates.map((item) =>
+    !item.visible || item.visible(state) ? "1" : "0").join(""));
+  const visibleItems = useMemo(() => candidates.filter((_, i) => visibility[i] === "1"), [candidates, visibility]);
+  const layout = useMemo(() => computeRailLayout(visibleItems.length), [visibleItems.length]);
+  const { page, selectedInstanceId, mirrors, instances, aiEnabled } = useAppSelector((s) => ({
+    page: s.page, selectedInstanceId: s.selectedInstanceId, mirrors: s.config?.mirrors,
+    instances: s.instances, aiEnabled: s.capabilities.features.ai_workbench,
+  }), shallowEqual);
+  const activeIndex = visibleItems.findIndex((item) => item.page === page);
   const activeTop = activeIndex >= 0 ? layout.positions[activeIndex] : undefined;
+
+  function warmNav(item: RailNavItem) {
+    if (!item.page || item.page === "home" || (item.page === "assistant" && !aiEnabled)) return;
+    warmPage(item.page);
+    withPrewarmData((data) => {
+      if (item.page === "versions") {
+        if (selectedInstanceId) data.prewarmInstanceWorkspace(selectedInstanceId);
+      } else if (item.page === "downloads") {
+        const hasAnyMirror = Boolean((mirrors?.bmclapi.enabled ?? true) || (mirrors?.mojang.enabled ?? true));
+        const selected = instances.find((entry) => entry.id === selectedInstanceId);
+        data.prewarmDownloadsMarket({ mcVersion: selected?.game.mc_version, hasAnyMirror });
+      } else if (item.page === "assistant") {
+        data.prewarmAssistantPage(selectedInstanceId);
+      } else if (item.page === "settings") {
+        data.prewarmSettingsData();
+      }
+    });
+  }
 
   function activate(item: RailNavItem) {
     try { sessionStorage.removeItem("dmc.versions.fromHome"); } catch { /* 导航不受存储影响。 */ }
@@ -100,6 +125,16 @@ export function BrandRail({ inert }: { inert: boolean }) {
     else if (item.page) navigate(item.page);
   }
 
+  const buttons = visibleItems.map((item, idx) => (
+    <button type="button" key={item.id} className={layout.scrollable ? "rail-item is-flow" : "rail-item"}
+      data-tab={item.id} style={{ top: layout.positions[idx], height: layout.itemHeight }}
+      aria-label={`${String(idx + 1).padStart(2, "0")} ${item.label}`}
+      aria-current={item.page === page ? "page" : undefined}
+      onPointerEnter={() => warmNav(item)} onFocus={() => warmNav(item)} onClick={() => activate(item)}>
+      <span className="icon" dangerouslySetInnerHTML={{ __html: item.icon }} />
+      <span>{item.label}</span>
+    </button>
+  ));
   return (
     <nav className="rail" aria-label="主导航" inert={inert}
       onMouseDown={(event) => { if (event.target === event.currentTarget) startWindowDrag(event); }}>
@@ -110,31 +145,9 @@ export function BrandRail({ inert }: { inert: boolean }) {
         <svg aria-hidden="true"><use id="brand-mark" href="#logo-S" /></svg>
       </button>
       {!layout.scrollable && activeTop !== undefined && (
-        <i className="rail-indicator" aria-hidden="true" style={{ transform: `translateY(${activeTop}px)` }} />
+        <span className="rail-indicator" aria-hidden="true" style={{ top: activeTop - 18 }} />
       )}
-      {layout.scrollable ? (
-        <div className="rail-scroll">
-          {visibleItems.map((item, idx) => (
-            <button type="button" key={item.id} className="rail-item is-flow" data-tab={item.id}
-              style={{ height: layout.itemHeight }}
-              aria-label={`${String(idx + 1).padStart(2, "0")} ${item.label}`}
-              aria-current={item.page === state.page ? "page" : undefined}
-              onClick={() => activate(item)}>
-              <span className="icon" dangerouslySetInnerHTML={{ __html: item.icon }} />
-              <span>{item.label}</span>
-            </button>
-          ))}
-        </div>
-      ) : visibleItems.map((item, idx) => (
-        <button type="button" key={item.id} className="rail-item" data-tab={item.id}
-          style={{ top: layout.positions[idx], height: layout.itemHeight }}
-          aria-label={`${String(idx + 1).padStart(2, "0")} ${item.label}`}
-          aria-current={item.page === state.page ? "page" : undefined}
-          onClick={() => activate(item)}>
-          <span className="icon" dangerouslySetInnerHTML={{ __html: item.icon }} />
-          <span>{item.label}</span>
-        </button>
-      ))}
+      {layout.scrollable ? <div className="rail-scroll">{buttons}</div> : buttons}
     </nav>
   );
-}
+});

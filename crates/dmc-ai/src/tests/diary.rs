@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Seek, SeekFrom, Write};
 
 use dmc_core::security::Redactor;
 use dmc_core::storage::FsPaths;
@@ -80,6 +80,7 @@ fn diary_persists_all_ten_event_types_and_redacts_tv_01_through_04() {
             base_rev: 1,
             last_rev: 2,
             interrupted_by_external_write: false,
+            undone: false,
             target_fingerprints: BTreeMap::from([(secret.into(), None)]),
         }),
         DiaryEvent::Compaction {
@@ -312,12 +313,13 @@ fn active_turn_rejects_truncation_and_validates_mismatched_history() {
     diary.append(&user("turn", "original")).unwrap();
     drop(diary);
     let mut resumed = resume_session(&path, &redactor).unwrap();
-    let mut file = OpenOptions::new().append(true).open(path).unwrap();
+    let mut file = OpenOptions::new().write(true).open(path).unwrap();
     file.set_len(cover_len).unwrap();
     assert_eq!(
         resumed.refresh_events().unwrap_err().code,
         dmc_core::ErrorCode::Conflict
     );
+    file.seek(SeekFrom::End(0)).unwrap();
     file.write_all(b"bad\n").unwrap();
     assert_eq!(
         resumed.refresh_events().unwrap_err().code,
@@ -341,3 +343,22 @@ fn fork_rejects_invalid_redacted_cover_before_publication() {
         1
     );
 }
+
+#[test]
+fn create_diary_publishes_cover_atomically_and_allows_retry_after_failed_cover() {
+    let (_dir, paths) = paths();
+    let scope = SessionScope::Global;
+    let poison_redactor = Redactor::with_home("");
+    poison_redactor.register_batch(&[("secret", "atomic_new")]);
+    assert!(SessionDiary::create(&paths, "atomic_new", scope.clone(), &poison_redactor).is_err());
+    let target = session_path(&paths, &scope, "atomic_new").unwrap();
+    assert!(!target.exists());
+    assert_eq!(fs::read_dir(target.parent().unwrap()).unwrap().count(), 0);
+
+    let clean_redactor = Redactor::with_home("");
+    let created = SessionDiary::create(&paths, "atomic_new", scope, &clean_redactor).unwrap();
+    assert_eq!(read_session(created.path()).unwrap().len(), 1);
+}
+
+mod history;
+mod workbench;

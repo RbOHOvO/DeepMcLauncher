@@ -4,20 +4,23 @@
 //! `reqwest::Client` 构建与参数校验走完；待 `config.toml` 原子落盘成功后，再调用无失败的 `apply_network_rebuild`
 //! 一次性替换内部 `RwLock` 句柄，彻底根除「磁盘已存新配置、内存仍跑旧代理」的脑裂问题。
 
+mod proxy_transport;
+use proxy_transport::{configure_base_builder, resolve_active_proxy, ActiveProxy};
+
 use std::fmt;
 use std::net::Ipv4Addr;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use bytes::Bytes;
-use reqwest::{Client, ClientBuilder, Proxy};
+use reqwest::Client;
 use serde::de::DeserializeOwned;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{DmcError, DmcResult};
 use crate::net::doh::{proxy_bypass_host, DohResolverState};
-use crate::net::proxy::{build_reqwest_proxy, redact_url_for_diagnostics};
-use crate::types::{NetworkSettings, ProxyKind};
+use crate::net::proxy::redact_url_for_diagnostics;
+use crate::types::NetworkSettings;
 
 /// DNS-over-HTTPS 配置与默认端点。
 pub use crate::net::doh::{DohConfig, DEFAULT_DOH_JSON_ENDPOINT};
@@ -37,7 +40,7 @@ pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// `config.toml` 写盘前预先构建并校验完毕的传输层热替换包，交由 `NetClient::apply_network_rebuild` 无失败提交。
 pub struct PreparedNetworkRebuild {
-    http: Client,
+    http: HttpClients,
     bootstrap_http: Client,
     proxy: ActiveProxy,
     user_agent: String,
@@ -46,18 +49,37 @@ pub struct PreparedNetworkRebuild {
     speed_limit_bps: Option<u64>,
 }
 
-#[derive(Clone)]
-enum ActiveProxy {
-    Direct,
-    System,
-    Custom(Box<Proxy>),
+/// Normal clients follow redirects. Downloads schedule each redirect under its provider's token.
+struct HttpClients {
+    normal: Client,
+    download: Client,
+}
+
+impl HttpClients {
+    fn new(
+        ua: &str,
+        timeout: Duration,
+        proxy: &ActiveProxy,
+        doh: &DohResolverState,
+    ) -> DmcResult<Self> {
+        let builder =
+            || configure_base_builder(ua, timeout, proxy).dns_resolver(Arc::new(doh.clone()));
+        let normal = builder()
+            .build()
+            .map_err(|err| sanitize_reqwest_error("Failed to initialize HTTP client", &err))?;
+        let download = builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|err| sanitize_reqwest_error("Failed to initialize download client", &err))?;
+        Ok(Self { normal, download })
+    }
 }
 
 /// 下载器、加载器清单解析与外围工具共享的统一 HTTP 传输客户端。
 #[derive(Clone)]
 pub struct NetClient {
     initial_http: Client,
-    active_http: Arc<RwLock<Client>>,
+    active_http: Arc<RwLock<HttpClients>>,
     active_proxy: Arc<RwLock<ActiveProxy>>,
     user_agent: Arc<RwLock<String>>,
     connect_timeout: Duration,
@@ -76,43 +98,6 @@ impl fmt::Debug for NetClient {
             .field("speed_limit_bps", &self.limiter.limit_bytes_per_sec())
             .finish()
     }
-}
-
-fn resolve_active_proxy(
-    settings: &NetworkSettings,
-    proxy_creds: Option<&ProxyCredentials>,
-) -> DmcResult<ActiveProxy> {
-    match settings.proxy_kind {
-        ProxyKind::Direct => Ok(ActiveProxy::Direct),
-        ProxyKind::System => Ok(ActiveProxy::System),
-        ProxyKind::Http | ProxyKind::Socks5 => {
-            Ok(ActiveProxy::Custom(Box::new(build_reqwest_proxy(
-                settings.proxy_kind,
-                settings.proxy_host.as_deref(),
-                settings.proxy_port,
-                proxy_creds,
-            )?)))
-        }
-    }
-}
-
-fn apply_active_proxy(builder: ClientBuilder, proxy: &ActiveProxy) -> ClientBuilder {
-    match proxy {
-        ActiveProxy::Direct => builder.no_proxy(),
-        ActiveProxy::System => builder,
-        ActiveProxy::Custom(proxy) => builder.proxy((**proxy).clone()),
-    }
-}
-
-fn configure_base_builder(ua: &str, timeout: Duration, proxy: &ActiveProxy) -> ClientBuilder {
-    let builder = Client::builder()
-        .user_agent(ua)
-        .connect_timeout(timeout)
-        .tcp_nodelay(true)
-        .tcp_keepalive(Duration::from_secs(30))
-        .pool_max_idle_per_host(16)
-        .pool_idle_timeout(Duration::from_secs(90));
-    apply_active_proxy(builder, proxy)
 }
 
 impl NetClient {
@@ -150,13 +135,10 @@ impl NetClient {
             proxy_bypass_host(settings),
         );
 
-        let http = configure_base_builder(&user_agent, connect_timeout, &proxy)
-            .dns_resolver(Arc::new(doh.clone()))
-            .build()
-            .map_err(|err| sanitize_reqwest_error("Failed to initialize HTTP client", &err))?;
+        let http = HttpClients::new(&user_agent, connect_timeout, &proxy, &doh)?;
 
         Ok(Self {
-            initial_http: http.clone(),
+            initial_http: http.normal.clone(),
             active_http: Arc::new(RwLock::new(http)),
             active_proxy: Arc::new(RwLock::new(proxy)),
             user_agent: Arc::new(RwLock::new(user_agent)),
@@ -183,10 +165,7 @@ impl NetClient {
                 sanitize_reqwest_error("Failed to rebuild DoH bootstrap client", &err)
             })?;
 
-        let http = configure_base_builder(&user_agent, self.connect_timeout, &proxy)
-            .dns_resolver(Arc::new(self.doh.clone()))
-            .build()
-            .map_err(|err| sanitize_reqwest_error("Failed to rebuild HTTP client", &err))?;
+        let http = HttpClients::new(&user_agent, self.connect_timeout, &proxy, &self.doh)?;
 
         Ok(PreparedNetworkRebuild {
             http,
@@ -213,81 +192,6 @@ impl NetClient {
             .set_limit_bytes_per_sec(prepared.speed_limit_bps);
     }
 
-    /// 从完整代理 URL（`http://...` 或 `socks5://...`）直接构建 `NetClient`；任何报错均先遮蔽内嵌账密。
-    pub fn from_proxy_url(proxy_url: &str, user_agent: Option<&str>) -> DmcResult<Self> {
-        let masked = redact_url_userinfo(proxy_url);
-        let parsed = url::Url::parse(proxy_url)
-            .map_err(|_| DmcError::invalid_params(format!("Invalid proxy URL: {masked}")))?;
-        if !matches!(parsed.scheme(), "http" | "https" | "socks5" | "socks5h") {
-            return Err(DmcError::invalid_params(format!(
-                "Unsupported proxy scheme in URL: {masked}"
-            )));
-        }
-        let Some(host_str) = parsed.host_str() else {
-            return Err(DmcError::invalid_params(format!(
-                "Missing proxy host in URL: {masked}"
-            )));
-        };
-        let bypass = Some(host_str.trim_matches(['[', ']']).to_ascii_lowercase());
-        let proxy = Proxy::all(proxy_url).map_err(|_| {
-            DmcError::invalid_params(format!("Failed to configure proxy URL: {masked}"))
-        })?;
-        let ua = normalize_polite_user_agent(user_agent.unwrap_or(""));
-        let bootstrap_http = Client::builder()
-            .user_agent(&ua)
-            .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
-            .proxy(proxy.clone())
-            .build()
-            .map_err(|err| sanitize_reqwest_error("Failed to build proxied HTTP client", &err))?;
-        let doh = DohResolverState::new(DohConfig::default(), bootstrap_http, bypass);
-        let http = Client::builder()
-            .user_agent(&ua)
-            .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
-            .proxy(proxy.clone())
-            .dns_resolver(Arc::new(doh.clone()))
-            .build()
-            .map_err(|err| sanitize_reqwest_error("Failed to build proxied HTTP client", &err))?;
-
-        Ok(Self {
-            initial_http: http.clone(),
-            active_http: Arc::new(RwLock::new(http)),
-            active_proxy: Arc::new(RwLock::new(ActiveProxy::Custom(Box::new(proxy)))),
-            user_agent: Arc::new(RwLock::new(ua)),
-            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
-            request_timeout: DEFAULT_REQUEST_TIMEOUT,
-            doh,
-            limiter: Arc::new(BandwidthLimiter::default()),
-        })
-    }
-
-    /// 按当前热生效的代理、DoH 解析器与礼貌 `User-Agent` 派生带自定义读超时和重定向策略的 `reqwest::Client`。
-    pub fn build_http_client_with(
-        &self,
-        read_timeout: Option<Duration>,
-        redirect_policy: reqwest::redirect::Policy,
-    ) -> DmcResult<Client> {
-        let ua = self.user_agent();
-        let proxy = self
-            .active_proxy
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let mut builder = apply_active_proxy(
-            Client::builder()
-                .user_agent(&ua)
-                .connect_timeout(self.connect_timeout)
-                .redirect(redirect_policy)
-                .dns_resolver(Arc::new(self.doh.clone())),
-            &proxy,
-        );
-        if let Some(timeout) = read_timeout {
-            builder = builder.read_timeout(timeout);
-        }
-        builder
-            .build()
-            .map_err(|err| sanitize_reqwest_error("Failed to build derived HTTP client", &err))
-    }
-
     /// 返回初始 `reqwest::Client` 借用（供无需跨生命周期热切换的短调用兼容使用）；长生命周期热切换请用 `current_http`。
     pub fn http(&self) -> &Client {
         &self.initial_http
@@ -298,6 +202,16 @@ impl NetClient {
         self.active_http
             .read()
             .unwrap_or_else(|e| e.into_inner())
+            .normal
+            .clone()
+    }
+
+    /// Shared single-hop transport: inspect the next host before opening a redirected connection.
+    pub(crate) fn download_http(&self) -> Client {
+        self.active_http
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .download
             .clone()
     }
 

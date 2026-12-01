@@ -1,5 +1,7 @@
 //! AI 流式消息、步骤用量、工具结账与撤回状态的统一事件载荷。
 
+use std::borrow::Cow;
+
 use dmc_core::security::RedactionExit;
 use dmc_core::{AppCore, TOPIC_AI_STREAM_DELTA};
 use serde::{Deserialize, Serialize};
@@ -84,6 +86,9 @@ impl AiStreamDeltaEvent {
 
     /// 通过工具出口脱敏后广播结构化事件。
     pub(crate) fn publish(mut self, core: &AppCore) {
+        if core.events().receiver_count() == 0 {
+            return;
+        }
         let text = match &mut self.delta {
             AiStreamDelta::Text { delta } | AiStreamDelta::Reasoning { delta } => Some(delta),
             AiStreamDelta::ToolCall { tool_name, .. }
@@ -91,9 +96,12 @@ impl AiStreamDeltaEvent {
             _ => None,
         };
         if let Some(text) = text {
-            *text = core
+            if let Cow::Owned(masked) = core
                 .redactor()
-                .redact_for_exit(RedactionExit::ToolResult, text);
+                .redact_for_exit_cow(RedactionExit::ToolResult, text)
+            {
+                *text = masked;
+            }
         }
         core.events().publish_typed(TOPIC_AI_STREAM_DELTA, &self);
     }
@@ -118,16 +126,20 @@ pub(crate) fn publish_undo_anchor(
     anchor: &TurnSnapshotRefRecord,
     can_undo: bool,
 ) {
+    if core.events().receiver_count() == 0 {
+        return;
+    }
+    let redactor = core.redactor();
     let mut safe_anchor = anchor.clone();
-    // 路径来自玩家工作区，在构造事件前先清洗路径文本。
-    safe_anchor.target_fingerprints = anchor
-        .target_fingerprints
-        .iter()
+    // 路径来自玩家工作区，在构造事件前先清洗路径文本，移动指纹避免重复克隆。
+    safe_anchor.target_fingerprints = std::mem::take(&mut safe_anchor.target_fingerprints)
+        .into_iter()
         .map(|(path, fingerprint)| {
-            let safe_path = core
-                .redactor()
-                .redact_for_exit(RedactionExit::ToolResult, path);
-            (safe_path, fingerprint.clone())
+            let safe_path = match redactor.redact_for_exit_cow(RedactionExit::ToolResult, &path) {
+                Cow::Borrowed(_) => path,
+                Cow::Owned(masked) => masked,
+            };
+            (safe_path, fingerprint)
         })
         .collect();
     AiStreamDeltaEvent::new(

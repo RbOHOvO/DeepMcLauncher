@@ -156,7 +156,7 @@ pub(super) fn parse_profile(
             .filter(|url| !url.is_empty())
             .unwrap_or(QUILT_MAVEN_BASE_URL)
             .trim_end_matches('/');
-        let url = format!("{base}/{rel}");
+        let url = super::canonical_maven_url(&format!("{base}/{rel}"), QUILT_MAVEN_BASE_URL, &rel);
         let parsed = url::Url::parse(&url).map_err(|_| invalid())?;
         if !matches!(parsed.scheme(), "http" | "https")
             || !parsed.username().is_empty()

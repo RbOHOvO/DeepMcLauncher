@@ -14,11 +14,50 @@ impl AppCore {
         snapshot_id: &str,
         skip_missing: bool,
     ) -> DmcResult<()> {
-        self.rollback_instance_snapshot_guarded(instance_id, snapshot_id, skip_missing, |_| {
-            Ok(true)
-        })
-        .await
-        .map(|_| ())
+        self.rollback_instance_snapshot_checked(instance_id, snapshot_id, skip_missing, None)
+            .await
+    }
+
+    /// Restore a formal instance only while its revision still matches the caller's receipt.
+    pub async fn rollback_instance_snapshot_checked(
+        &self,
+        instance_id: &str,
+        snapshot_id: &str,
+        skip_missing: bool,
+        expected_rev: Option<u64>,
+    ) -> DmcResult<()> {
+        self.snapshot_manager()
+            .rollback_snapshot_checked(
+                &self.m2_root(instance_id)?,
+                instance_id,
+                snapshot_id,
+                &self.trash_store()?,
+                skip_missing,
+                expected_rev,
+            )
+            .await
+    }
+
+    /// Restore a snapshot and report skipped paths while honoring request cancellation.
+    pub async fn rollback_instance_snapshot_cancellable(
+        &self,
+        instance_id: &str,
+        snapshot_id: &str,
+        skip_missing: bool,
+        expected_rev: Option<u64>,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> DmcResult<Vec<String>> {
+        self.snapshot_manager()
+            .rollback_cancellable(
+                &self.m2_root(instance_id)?,
+                instance_id,
+                snapshot_id,
+                &self.trash_store()?,
+                skip_missing,
+                expected_rev,
+                cancel,
+            )
+            .await
     }
 
     /// 持正式实例写锁复核调用方条件并回滚快照。

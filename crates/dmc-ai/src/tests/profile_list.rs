@@ -16,15 +16,18 @@ fn entry(url: &str, key: &str) -> AiProfileMeta {
 }
 
 #[test]
-fn profile_list_batches_vault_reads_and_fails_closed() {
+fn profile_list_batches_vault_reads_and_propagates_vault_failure() {
     let url = "https://model.example/v1";
     let empty = entry(url, " ");
     let malformed = entry("file:///model", "ignored");
-    assert!(key_presence(&[], |_| panic!("empty list opened vault")).is_empty());
+    assert!(key_presence(&[], |_| panic!("empty list opened vault"))
+        .unwrap()
+        .is_empty());
     assert_eq!(
         key_presence(&[empty.clone(), malformed.clone()], |_| panic!(
             "no valid keys"
-        )),
+        ))
+        .unwrap(),
         [false, false],
     );
 
@@ -51,7 +54,8 @@ fn profile_list_batches_vault_reads_and_fails_closed() {
         key_presence(std::slice::from_ref(&valid), |keys| {
             assert_eq!(keys.len(), 2);
             vault.get_many(keys)
-        }),
+        })
+        .unwrap(),
         [true]
     );
 
@@ -70,7 +74,8 @@ fn profile_list_batches_vault_reads_and_fails_closed() {
         reads += 1;
         assert_eq!(keys.len(), 8);
         vault.get_many(keys)
-    });
+    })
+    .unwrap();
     assert_eq!(reads, 1);
     assert_eq!(
         actual,
@@ -78,8 +83,5 @@ fn profile_list_batches_vault_reads_and_fails_closed() {
     );
 
     std::fs::write(temp.path().join("credentials.enc"), b"broken").unwrap();
-    assert_eq!(
-        key_presence(&profiles, |keys| vault.get_many(keys)),
-        [false; 8]
-    );
+    assert!(key_presence(&profiles, |keys| vault.get_many(keys)).is_err());
 }

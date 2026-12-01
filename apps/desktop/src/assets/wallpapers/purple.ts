@@ -1,27 +1,22 @@
 /** v26 purple 首页壁纸的原始 SVG 图层。 */
 export default `
     <defs>
-      <pattern id="hero-hatch-purple" width="7.49" height="7.49" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
-        <line x1="0" y1="0" x2="0" y2="7.49" stroke="var(--sculpt-edge)" stroke-width="1.77" opacity="0.86"/>
+      <pattern id="hero-hatch-purple" width="12" height="12" patternUnits="userSpaceOnUse">
+        <path d="M-1 1 1 -1 M-1 13 13 -1 M11 13 13 11" fill="none" stroke="var(--sculpt-hatch)" stroke-width="1.15"/>
       </pattern>
     </defs>
     <g class="sc-layer" data-axis="x" data-depth="1">
-      <line x1="215.6" y1="47.8" x2="630.3" y2="47.8" stroke="var(--sculpt-edge)" stroke-width="1.59" opacity="0.82"/>
-      <line x1="325.0" y1="23.8" x2="325.0" y2="67.0" stroke="var(--sculpt-edge)" stroke-width="1.59" opacity="0.82"/>
-      <rect x="240.5" y="251.4" width="82.6" height="277.4" fill="url(#hero-hatch-purple)"/>
-      <line x1="326.0" y1="251.4" x2="326.0" y2="528.8" stroke="var(--sculpt-edge)" stroke-width="1.59" opacity="0.82"/>
-      <path d="M198.3 529.8 L240.5 486.6 L240.5 529.8 Z" fill="var(--sculpt-wedge)" stroke="var(--wp-rim)" stroke-width="0.88"/>
-      <path d="M447.9 154.4 L630.3 47.8 L630.3 211.0 L447.9 211.0 Z" fill="var(--sculpt-wedge)" stroke="var(--wp-rim)" stroke-width="0.88"/>
-      <path d="M326.0 303.2 L401.8 260.0 L401.8 368.5 L326.0 411.7 Z" fill="var(--sculpt-wedge)" stroke="var(--wp-rim)" stroke-width="0.88"/>
-      <path d="M326.0 508.6 L401.8 464.5 L486.3 513.4 L451.7 529.8 L326.0 529.8 Z" fill="var(--sculpt-wedge)" stroke="var(--wp-rim)" stroke-width="0.88"/>
-      <path d="M705.2 317.6 L780.0 277.3 L780.0 342.6 L678.3 400.2 Z" fill="var(--sculpt-wedge)" stroke="var(--wp-rim)" stroke-width="0.88"/>
+      <path d="M35 34 H520 M172 7 V56 M168 256 V650" fill="none" stroke="var(--sculpt-draft)" stroke-width="1.35"/>
+      <path d="M68 256 H156 V508 L68 558 Z" fill="url(#hero-hatch-purple)"/>
+      <path d="M168 422 L616 170 V302 L168 554 Z" fill="var(--sculpt-wedge)"/>
     </g>
     <g class="sc-layer" data-axis="diag" data-depth="2">
-      <path d="M374.9 575.8 L780.0 341.6 L780.0 420.3 L374.9 656.5 Z" fill="var(--sculpt-slab)" stroke="var(--sculpt-edge)" stroke-width="1.94" stroke-linejoin="miter"/>
-      <path d="M601.5 528.8 L851.1 383.8 L851.1 473.1 L601.5 620.0 Z" fill="var(--sculpt-wedge)" stroke="var(--wp-rim)" stroke-width="0.97"/>
-      <path d="M717.6 619.0 L779.1 557.6 L779.1 619.0 Z" fill="var(--sig)" stroke="var(--sculpt-edge)" stroke-width="1.94" stroke-linejoin="miter"/>
+      <path d="M348 650 L844 371 V447 L483 650 Z" fill="var(--sculpt-slab)" stroke="var(--sculpt-edge)" stroke-width="1.75" stroke-linejoin="round"/>
+      <path d="M704 650 L844 571 V650 Z" fill="none" stroke="var(--sig)" stroke-width="2.2" stroke-linejoin="miter"/>
+      <rect x="830" y="636" width="14" height="14" fill="var(--sig)"/>
     </g>
     <g class="sc-layer" data-axis="y" data-depth="3">
+      <g transform="translate(-98 -10) scale(1.14)">
       <path d="M401.8 316.6 L707.1 316.6 L707.1 463.5 L553.5 549.9 L401.8 463.5 Z" fill="var(--sculpt-wedge)"/>
       <path d="M444.0 353.1 L464.2 342.6 L470.0 346.4 L449.8 357.0 Z" fill="var(--sig)"/>
       <path d="M442.1 355.0 L449.8 358.9 L449.8 390.6 L442.1 390.6 Z" fill="var(--sig)"/>
@@ -43,18 +38,33 @@ export default `
       <path d="M672.5 400.2 L707.1 419.4 L672.5 438.6 L672.5 429.0 L690.8 419.4 L672.5 408.8 Z" fill="var(--sig)" stroke="var(--sculpt-edge)" stroke-width="1.32" stroke-linejoin="round"/>
       <path d="M400.8 420.3 L438.3 441.4 L438.3 398.2 L514.1 440.5 L514.1 485.6 L553.5 508.6 L553.5 549.9 L400.8 463.5 Z" fill="var(--sig)" stroke="var(--sculpt-edge)" stroke-width="1.77" stroke-linejoin="round"/>
       <path d="M553.5 508.6 L592.8 485.6 L592.8 440.5 L668.7 397.3 L668.7 441.4 L707.1 419.4 L707.1 463.5 L553.5 549.9 Z" fill="var(--wp-dark)" stroke="var(--sculpt-edge)" stroke-width="1.77" stroke-linejoin="round"/>
+      </g>
     </g>
-    <g class="sc-layer" data-depth="4" data-axis="y"><g class="amb amb-shulker-lid">
+    <g class="sc-layer" data-depth="4" data-axis="y"><g transform="translate(-98 -10) scale(1.14)"><g class="amb amb-shulker-lid">
       <path d="M554.4 147.7 L707.1 223.5 L553.5 309.9 L400.8 223.5 Z" fill="var(--sig)" stroke="var(--sculpt-edge)" stroke-width="1.77" stroke-linejoin="round"/>
       <path d="M400.8 223.5 L553.5 309.9 L553.5 438.6 L524.7 422.2 L524.7 374.2 L429.6 321.4 L429.6 370.4 L400.8 355.0 Z" fill="var(--sig)" stroke="var(--sculpt-edge)" stroke-width="1.77" stroke-linejoin="round"/>
-      <path d="M553.5 309.9 L707.1 223.5 L707.1 355.0 L678.3 370.4 L678.3 322.4 L583.2 375.2 L583.2 422.2 L553.5 438.6 Z" fill="var(--wp-dark)" stroke="var(--sculpt-edge)" stroke-width="1.77" stroke-linejoin="round"/></g>
+      <path d="M553.5 309.9 L707.1 223.5 L707.1 355.0 L678.3 370.4 L678.3 322.4 L583.2 375.2 L583.2 422.2 L553.5 438.6 Z" fill="var(--wp-dark)" stroke="var(--sculpt-edge)" stroke-width="1.77" stroke-linejoin="round"/></g></g>
     </g>
     <g class="sc-layer" data-axis="diag" data-depth="5">
-      <g class="amb amb-disc-diag"><line x1="663.9" y1="200.5" x2="818.4" y2="45.9" stroke="var(--sig)" stroke-width="4.24" stroke-linecap="butt"/>
-      <circle cx="734.4" cy="129.4" r="78.0" fill="var(--sig)"/>
-      <line x1="679.0" y1="184.9" x2="789.9" y2="74.0" stroke="var(--paper)" stroke-width="8.13" stroke-linecap="butt"/></g>
-      <g class="amb amb-shulker-bullet"><path d="M792.5 162.1 L822.3 178.4 L792.5 194.7 L761.8 178.4 Z" fill="var(--wp-light)" stroke="var(--sculpt-edge)" stroke-width="1.94" stroke-linejoin="round"/>
-      <path d="M761.8 178.4 L792.5 194.7 L792.5 230.2 L761.8 213.9 Z" fill="var(--wp-light)" stroke="var(--sculpt-edge)" stroke-width="1.94" stroke-linejoin="round"/>
-      <path d="M792.5 194.7 L822.3 178.4 L822.3 213.9 L792.5 230.2 Z" fill="var(--sig)" stroke="var(--sculpt-edge)" stroke-width="1.94" stroke-linejoin="round"/></g>
+      <g class="amb amb-crystal-frame">
+        <path d="M672 124 L736 60 L800 124 M672 164 L736 228 L800 164" fill="none" stroke="var(--sig)" stroke-width="5.8" stroke-linecap="square" stroke-linejoin="miter"/>
+        <path d="M626 144 H654 M818 144 H844 M736 39 V49 M736 239 V249" fill="none" stroke="var(--sculpt-draft)" stroke-width="1.65"/>
+      </g>
+      <g class="amb amb-crystal-core">
+        <polygon points="736,92 788,144 736,196 684,144" fill="var(--sig)"/>
+        <polygon points="736,92 788,144 736,196" fill="var(--wp-violet-fold)"/>
+        <polygon points="736,119 761,144 736,169 711,144" fill="var(--paper)"/>
+        <polygon points="736,132 748,144 736,156 724,144" fill="var(--ink)"/>
+      </g>
+      <g opacity="0.84">
+        <path d="M714 364 H816 V304" fill="none" stroke="var(--sig)" stroke-width="1.9" stroke-dasharray="5 5"/>
+        <rect x="812" y="360" width="8" height="8" fill="var(--sig)"/>
+        <rect x="760" y="361" width="6" height="6" fill="var(--ink)"/>
+      </g>
+      <g transform="translate(816 218) scale(1.18)"><g class="amb amb-shulker-bullet">
+        <path d="M0 0 L30 16.3 L0 32.6 L-30 16.3 Z" fill="var(--wp-light)" stroke="var(--sculpt-edge)" stroke-width="1.65" stroke-linejoin="round"/>
+        <path d="M-30 16.3 L0 32.6 L0 68.1 L-30 51.8 Z" fill="var(--wp-light)" stroke="var(--sculpt-edge)" stroke-width="1.65" stroke-linejoin="round"/>
+        <path d="M0 32.6 L30 16.3 L30 51.8 L0 68.1 Z" fill="var(--sig)" stroke="var(--sculpt-edge)" stroke-width="1.65" stroke-linejoin="round"/>
+      </g></g>
     </g>
   `;

@@ -137,7 +137,7 @@ async fn e2e_1_launch_lock_write_redaction_stop_and_resume_write() {
         {
             if env.topic == TOPIC_MC_LOG_BATCH {
                 let batch: McLogBatch =
-                    serde_json::from_value(env.payload).expect("parse McLogBatch");
+                    serde_json::from_value(env.payload.clone()).expect("parse McLogBatch");
                 for line in &batch.lines {
                     assert!(
                         !line.contains(vault_custom_secret),
@@ -545,8 +545,8 @@ async fn e2e_4_hot_disable_bmclapi_updates_config_broadcasts_capabilities_and_re
         if let Ok(Ok(env)) = tokio::time::timeout(Duration::from_millis(200), event_rx.recv()).await
         {
             if env.topic == TOPIC_APP_CAPABILITIES {
-                let caps: AppCapabilitiesEvent =
-                    serde_json::from_value(env.payload).expect("parse AppCapabilitiesEvent");
+                let caps: AppCapabilitiesEvent = serde_json::from_value(env.payload.clone())
+                    .expect("parse AppCapabilitiesEvent");
                 if caps.features.get("bmclapi_mirror") == Some(&false) {
                     saw_caps_false = true;
                 }

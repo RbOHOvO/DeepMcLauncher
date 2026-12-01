@@ -135,7 +135,7 @@ async fn whitelist_quota_and_hooks_are_enforced_before_publication() {
     for rel in kept.into_iter().chain(excluded) {
         write(&f.formal, rel, "source");
     }
-    let err = create_with_quota(&f.data, "source", Some(0)).unwrap_err();
+    let err = create_with_quota(&f.data, "source", Some(0), &CancellationToken::new()).unwrap_err();
     assert_eq!(err.code, ErrorCode::DiskFull);
     assert_eq!(fs::read_dir(f.data.join("clones")).unwrap().count(), 0);
 
@@ -1010,5 +1010,60 @@ async fn buffered_clone_manifest_fallback_and_corruption() {
     assert_eq!(
         inspect_request(&pool, &clone, config).unwrap_err().code,
         ErrorCode::InvalidParams
+    );
+}
+
+#[tokio::test]
+async fn cancelled_clone_discards_staging_and_never_publishes() {
+    let f = Fixture::new().await;
+    let token = CancellationToken::new();
+    token.cancel();
+    let err = create_with_quota(&f.data, "source", None, &token).unwrap_err();
+    assert_eq!(err.code, ErrorCode::Cancelled);
+    assert_eq!(fs::read_dir(f.data.join("clones")).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn interrupted_discard_can_be_retried_and_swept_on_open() {
+    let f = Fixture::new().await;
+    let parent = f.data.join("clones");
+    let (m, clone) = f.clone().await;
+    fs::rename(&clone, parent.join(format!(".discarding-{}", m.clone_id))).unwrap();
+    f.core().discard_instance_clone(&m.clone_id).await.unwrap();
+    f.core().discard_instance_clone(&m.clone_id).await.unwrap();
+    let (m, clone) = f.clone().await;
+    let retired = parent.join(format!(".discarding-{}", m.clone_id));
+    fs::rename(clone, &retired).unwrap();
+    fs::create_dir(parent.join(".discarding-other")).unwrap();
+    let (wrong, wrong_root) = f.clone().await;
+    let wrong_name = parent.join(format!(".discarding-clone_{}", Ulid::new()));
+    fs::rename(wrong_root, &wrong_name).unwrap();
+    let unknown = parent.join(format!(".discarding-clone_{}", Ulid::new()));
+    fs::create_dir(&unknown).unwrap();
+    fs::write(unknown.join("unrelated"), b"preserve").unwrap();
+    let paths = f.core().paths().unwrap().clone();
+    drop(f.dispatcher);
+    let _reopened = AppCore::open(paths).unwrap();
+    assert!(!retired.exists());
+    assert!(parent.join(".discarding-other").is_dir());
+    assert!(unknown.join("unrelated").is_file());
+    assert!(wrong_name.join(META).is_file());
+    let state: CloneState =
+        serde_json::from_slice(&fs::read(wrong_name.join(META)).unwrap()).unwrap();
+    assert_eq!(state.meta.clone_id, wrong.clone_id);
+}
+
+#[test]
+fn markerless_tombstone_rmdir_preserves_late_entry() {
+    use crate::storage::dir_handle::BoundDir;
+    let tmp = tempfile::tempdir().unwrap();
+    let parent = BoundDir::open_trusted_root(tmp.path()).unwrap();
+    let dir = parent.create_child("tombstone").unwrap();
+    assert!(dir.sorted_entry_names().unwrap().is_empty());
+    fs::write(dir.path().join("appeared"), b"keep").unwrap();
+    assert!(parent.remove_empty_child("tombstone", dir).is_err());
+    assert_eq!(
+        fs::read(tmp.path().join("tombstone/appeared")).unwrap(),
+        b"keep"
     );
 }

@@ -1,25 +1,20 @@
 //! 隔离副本加载器准备与受桌面批准的 JVM 启动命令。
 
-use std::path::{Path, PathBuf};
+mod loader;
+
+use loader::validate_version_segment;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use dmc_core::commands::{DispatchChannel, L3ApprovalRequest, L3Decision};
 use dmc_core::java::{detect_rosetta_status, ensure_rosetta_ready, HostPlatform};
 use dmc_core::mc::clones::clone_root_for_instance;
-use dmc_core::mc::loaders::{
-    FabricLoader, ForgeLoader, NeoForgeLoader, QuiltLoader, FABRIC_META_BASE_URL,
-    FORGE_MAVEN_BASE_URL, NEOFORGE_MAVEN_BASE_URL, QUILT_META_BASE_URL,
-};
 use dmc_core::mc::{SharedPool, VersionJson};
-use dmc_core::net::BmclapiMirror;
 use dmc_core::storage::InstanceStore;
 use dmc_core::{
-    AssetKind, CallRequest, DmcError, DmcResult, DownloadMirror, ErrorCode, GameSpec,
-    InstanceConfig, JavaMode, LaunchRequest, LoaderInstallRequest, LoaderKind, LoaderProfilePatch,
-    ModLoader, RuntimeSpec,
+    CallRequest, DmcError, DmcResult, InstanceConfig, JavaMode, LaunchRequest, RuntimeSpec,
 };
 use serde_json::json;
-use tokio_util::sync::CancellationToken;
 use ulid::Ulid;
 
 use super::{
@@ -42,67 +37,6 @@ fn format_clone_l3_target(core: &dmc_core::AppCore, clone: &str, runtime: &Runti
     safe_target(core, &raw)
 }
 
-fn validate_version_segment(value: &str) -> DmcResult<()> {
-    let trimmed = value.trim();
-    if trimmed.is_empty()
-        || matches!(trimmed, "." | "..")
-        || trimmed.starts_with('.')
-        || trimmed.ends_with('.')
-        || !trimmed
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+'))
-    {
-        return Err(DmcError::invalid_params("无效的 Minecraft 或加载器版本号"));
-    }
-    Ok(())
-}
-
-fn loader_base_url(kind: LoaderKind, use_bmclapi: bool) -> Option<String> {
-    let official = match kind {
-        LoaderKind::Vanilla => return None,
-        LoaderKind::Fabric => FABRIC_META_BASE_URL,
-        LoaderKind::Forge => FORGE_MAVEN_BASE_URL,
-        LoaderKind::NeoForge => NEOFORGE_MAVEN_BASE_URL,
-        LoaderKind::Quilt => QUILT_META_BASE_URL,
-    };
-    if use_bmclapi {
-        BmclapiMirror::default().rewrite_url(official, AssetKind::LoaderMeta)
-    } else {
-        Some(official.to_owned())
-    }
-}
-
-fn build_loader(http: reqwest::Client, kind: LoaderKind, base: String) -> Box<dyn ModLoader> {
-    match kind {
-        LoaderKind::Vanilla => unreachable!(),
-        LoaderKind::Fabric => Box::new(FabricLoader::with_base_url(http, base, false)),
-        LoaderKind::Forge => Box::new(ForgeLoader::with_base_url(http, base)),
-        LoaderKind::NeoForge => Box::new(NeoForgeLoader::with_base_url(http, base)),
-        LoaderKind::Quilt => Box::new(QuiltLoader::with_base_url(http, base)),
-    }
-}
-
-/// 在读取正式实例前校验排错启动的副本绑定。
-pub(super) fn check_workflow_launch(
-    turn: &BatchContext<'_>,
-    instance: &str,
-    clone: Option<&str>,
-) -> DmcResult<()> {
-    if let Some(repair) = turn.repair {
-        let id = clone.ok_or_else(|| {
-            DmcError::sandbox_violation(
-                "崩溃排错流程禁止直接试启动正式实例，必须先创建隔离副本并传入 clone_id。",
-            )
-        })?;
-        if repair.instance_id.as_deref() != Some(instance) || !repair.clone_ids.contains(id) {
-            return Err(DmcError::sandbox_violation(
-                "排错启动仅允许使用本轮绑定到源实例的副本。",
-            ));
-        }
-    }
-    Ok(())
-}
-
 impl ToolBatchScheduler {
     /// 启动按实际 JVM 配置通过审批的游戏。
     pub(super) async fn launch(
@@ -123,25 +57,18 @@ impl ToolBatchScheduler {
                     turn.cancel.clone(),
                 )
                 .await?;
-            return Executed::new(result, None);
+            return Ok(Executed::from_value(result, None));
         };
         let paths = self.core.paths()?;
-        let _ = clone_root_for_instance(&paths.data_root, instance, clone)?;
-        let store = InstanceStore::new(paths.clone(), Arc::clone(self.core.db()?))?;
-        let (config, fingerprint) = store.load_clone_with_fingerprint(clone)?;
+        let (config, fingerprint) = self.load_launch_config(instance, clone).await?;
         if config.runtime.java_mode == JavaMode::Custom || !config.runtime.extra_jvm_args.is_empty()
         {
             let summary = format_clone_l3_target(&self.core, clone, &config.runtime);
             self.approve_clone_launch(turn, summary).await?;
         }
         let game = &config.game;
-        validate_version_segment(&game.mc_version)?;
         let pool = SharedPool::from_data_root(&paths.data_root);
-        let metadata = tokio::fs::read(pool.version_json_path(&game.mc_version)?).await?;
-        let version: VersionJson = serde_json::from_slice(&metadata)?;
-        if version.id != game.mc_version || !pool.client_jar_path(&game.mc_version)?.is_file() {
-            return Err(DmcError::not_found("共享池缺少匹配的版本清单或客户端 JAR"));
-        }
+        let version = shared_version(&pool, &game.mc_version).await?;
         let java_path = self.clone_java(&config, &version, turn).await?;
         let patch = self
             .resolve_clone_loader_patch(game, &pool, &java_path, &turn.cancel)
@@ -151,6 +78,7 @@ impl ToolBatchScheduler {
             clone_id: Some(clone.to_owned()),
             account_id_override: None,
             quick_play_server: None,
+            quick_play_singleplayer: None,
             force_multi_launch: false,
         };
         let handle = self
@@ -166,63 +94,21 @@ impl ToolBatchScheduler {
         Executed::new(handle, None)
     }
 
-    async fn resolve_clone_loader_patch(
+    async fn load_launch_config(
         &self,
-        game: &GameSpec,
-        pool: &SharedPool,
-        java_path: &Path,
-        cancel: &CancellationToken,
-    ) -> DmcResult<Option<LoaderProfilePatch>> {
-        if game.loader == LoaderKind::Vanilla {
-            return Ok(None);
-        }
-        validate_version_segment(&game.loader_version)?;
-        let req = LoaderInstallRequest {
-            mc_version: game.mc_version.clone(),
-            loader_version: game.loader_version.clone(),
-            pool_dir: pool.pool_root().to_owned(),
-            java_path: Some(java_path.to_owned()),
-        };
-        let mirrors = self.core.mirrors();
-        let http = self.core.net_client().current_http();
-        let mut last_error = None;
-        let sources = [("bmclapi", true), ("mojang", false)];
-        for (id, bmclapi) in sources {
-            let Some(mirror_cancel) = mirrors
-                .mirror_cancel_token(id)
-                .filter(|token| !token.is_cancelled())
-            else {
-                continue;
-            };
-            let Some(base) = loader_base_url(game.loader, bmclapi) else {
-                continue;
-            };
-            let loader = build_loader(http.clone(), game.loader, base);
-            let attempt = cancel.child_token();
-            let _cancel_attempt = attempt.clone().drop_guard();
-            let result = tokio::select! {
-                biased;
-                () = cancel.cancelled() => return Err(DmcError::cancelled("已取消副本加载器准备")),
-                () = mirror_cancel.cancelled() => continue,
-                result = loader.install_profile(&req, attempt) => result,
-            };
-            match result {
-                Ok(patch) => return Ok(Some(patch)),
-                Err(error) if error.code == ErrorCode::Cancelled => return Err(error),
-                Err(error) => last_error = Some(error),
-            }
-        }
-        if cancel.is_cancelled() {
-            return Err(DmcError::cancelled("已取消副本加载器准备"));
-        }
-        if !sources.iter().any(|(id, bmclapi)| {
-            mirrors.is_mirror_enabled(id) && loader_base_url(game.loader, *bmclapi).is_some()
-        }) {
-            return Err(DmcError::paused_no_mirror(
-                "没有可为当前加载器提供元数据的已启用下载源。",
-            ));
-        }
-        Err(last_error.unwrap_or_else(|| DmcError::network("当前下载源暂不可用，请重试。")))
+        instance: &str,
+        clone: &str,
+    ) -> DmcResult<(InstanceConfig, String)> {
+        let core = Arc::clone(&self.core);
+        let instance_id = instance.to_owned();
+        let clone_id = clone.to_owned();
+        crate::blocking::run(move || {
+            let paths = core.paths()?;
+            let _ = clone_root_for_instance(&paths.data_root, &instance_id, &clone_id)?;
+            let store = InstanceStore::new(paths.clone(), Arc::clone(core.db()?))?;
+            store.load_clone_with_fingerprint(&clone_id)
+        })
+        .await
     }
 
     async fn clone_java(
@@ -243,7 +129,10 @@ impl ToolBatchScheduler {
                 version.required_java_major(), version.java_component()) => plan?,
         };
         if plan.requires_rosetta {
-            ensure_rosetta_ready(&plan, &detect_rosetta_status(HostPlatform::current()))?;
+            let status =
+                crate::blocking::run(move || Ok(detect_rosetta_status(HostPlatform::current())))
+                    .await?;
+            ensure_rosetta_ready(&plan, &status)?;
         }
         plan.existing_match
             .map(|runtime| runtime.path)
@@ -260,7 +149,10 @@ impl ToolBatchScheduler {
         })?;
         let request_id = format!("l3_{}", Ulid::new());
         let request = L3ApprovalRequest {
-            channel: DispatchChannel::DesktopUi,
+            channel: DispatchChannel::AiAgent,
+            origin_session_id: Some(safe_target(&self.core, turn.session)),
+            origin_turn_id: Some(safe_target(&self.core, turn.turn)),
+            require_typed_confirmation: false,
             command: "mc.launch".into(),
             target_summary,
             risk_summary: "使用自定义 Java 或 JVM 参数启动隔离副本".into(),
@@ -301,4 +193,17 @@ impl ToolBatchScheduler {
             })?;
         super::feedback::require_approval(result?)
     }
+}
+
+async fn shared_version(pool: &SharedPool, mc_version: &str) -> DmcResult<VersionJson> {
+    validate_version_segment(mc_version)?;
+    let metadata = tokio::fs::read(pool.version_json_path(mc_version)?).await?;
+    let version: VersionJson = serde_json::from_slice(&metadata)?;
+    let jar_ok = tokio::fs::metadata(pool.client_jar_path(mc_version)?)
+        .await
+        .is_ok_and(|meta| meta.is_file());
+    if version.id != mc_version || !jar_ok {
+        return Err(DmcError::not_found("共享池缺少匹配的版本清单或客户端 JAR"));
+    }
+    Ok(version)
 }

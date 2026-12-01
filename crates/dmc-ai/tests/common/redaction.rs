@@ -79,7 +79,7 @@ pub(super) async fn verify() {
         loop {
             let event = logs.recv().await.unwrap();
             if event.topic == "mc.log_batch" && event.payload["run_id"] == handle.run_id {
-                break event.payload;
+                break event.payload.clone();
             }
         }
     })
@@ -102,6 +102,8 @@ pub(super) async fn verify() {
             turn_id: "scan".into(),
             text: secrets.clone(),
             attached_run_id: None,
+            mode: None,
+            images: Vec::new(),
             created_at: 1,
         })
         .unwrap();

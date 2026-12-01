@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
@@ -109,10 +109,39 @@ struct CachedDohEntry {
 /// Shared stateful DoH configuration, hot-swappable bootstrap client, proxy bypass host, and TTL cache.
 #[derive(Clone)]
 pub(crate) struct DohResolverState {
-    bootstrap_http: Arc<RwLock<Client>>,
-    config: Arc<RwLock<DohConfig>>,
-    bypass_host: Arc<RwLock<Option<String>>>,
-    cache: Arc<Mutex<HashMap<String, CachedDohEntry>>>,
+    state: Arc<Mutex<Resolver>>,
+}
+
+struct Resolver {
+    bootstrap_http: Client,
+    config: DohConfig,
+    bypass_host: Option<String>,
+    generation: u64,
+    cache: HashMap<String, CachedDohEntry>,
+}
+
+impl Resolver {
+    fn cache_answer(&mut self, generation: u64, domain: &str, entry: CachedDohEntry) {
+        if self.generation == generation {
+            let cache = &mut self.cache;
+            if cache.len() >= MAX_DOH_CACHE_ENTRIES && !cache.contains_key(domain) {
+                // The earliest expiry also evicts a stale record first.
+                if let Some(oldest_key) = cache
+                    .iter()
+                    .min_by_key(|(_, v)| v.expires_at)
+                    .map(|(k, _)| k.clone())
+                {
+                    cache.remove(&oldest_key);
+                }
+            }
+            cache.insert(domain.to_string(), entry);
+        }
+    }
+
+    fn invalidate(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.cache.clear();
+    }
 }
 
 impl Default for DohResolverState {
@@ -128,29 +157,29 @@ impl DohResolverState {
         bypass_host: Option<String>,
     ) -> Self {
         Self {
-            bootstrap_http: Arc::new(RwLock::new(bootstrap_http)),
-            config: Arc::new(RwLock::new(config)),
-            bypass_host: Arc::new(RwLock::new(
-                bypass_host.map(|h| h.trim().to_ascii_lowercase()),
-            )),
-            cache: Arc::new(Mutex::new(HashMap::new())),
+            state: Arc::new(Mutex::new(Resolver {
+                config,
+                bootstrap_http,
+                bypass_host: bypass_host.map(|h| h.trim().to_ascii_lowercase()),
+                generation: 0,
+                cache: HashMap::new(),
+            })),
         }
     }
 
+    fn lock(&self) -> MutexGuard<'_, Resolver> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub(crate) fn config(&self) -> DohConfig {
-        self.config.read().map(|g| g.clone()).unwrap_or_default()
+        self.lock().config.clone()
     }
 
     pub(crate) fn set_config(&self, config: DohConfig) {
-        let changed = if let Ok(mut guard) = self.config.write() {
-            let diff = *guard != config;
-            *guard = config;
-            diff
-        } else {
-            true
-        };
-        if changed {
-            self.clear_cache();
+        let mut state = self.lock();
+        if state.config != config {
+            state.config = config;
+            state.invalidate();
         }
     }
 
@@ -160,38 +189,17 @@ impl DohResolverState {
         bootstrap_http: Client,
         bypass_host: Option<String>,
     ) {
-        *self
-            .bootstrap_http
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = bootstrap_http;
-        *self.bypass_host.write().unwrap_or_else(|e| e.into_inner()) =
-            bypass_host.map(|h| h.trim().to_ascii_lowercase());
-        *self.config.write().unwrap_or_else(|e| e.into_inner()) = config;
-        self.clear_cache();
-    }
-
-    pub(crate) fn is_bypass_host(&self, domain: &str) -> bool {
-        if domain.eq_ignore_ascii_case("localhost") {
-            return true;
-        }
-        self.bypass_host
-            .read()
-            .ok()
-            .and_then(|g| g.as_deref().map(|b| b.eq_ignore_ascii_case(domain)))
-            .unwrap_or(false)
-    }
-
-    pub(crate) fn clear_cache(&self) {
-        if let Ok(mut cache) = self.cache.lock() {
-            cache.clear();
-        }
+        let mut state = self.lock();
+        state.config = config;
+        state.bootstrap_http = bootstrap_http;
+        state.bypass_host = bypass_host.map(|h| h.trim().to_ascii_lowercase());
+        state.invalidate();
     }
 
     pub(crate) async fn switch_to_system_dns(&self) {
-        if let Ok(mut guard) = self.config.write() {
-            guard.enabled = false;
-        }
-        self.clear_cache();
+        let mut state = self.lock();
+        state.config.enabled = false;
+        state.invalidate();
     }
 
     pub(crate) async fn resolve_ipv4(
@@ -199,26 +207,32 @@ impl DohResolverState {
         domain: &str,
         cancel: &CancellationToken,
     ) -> DmcResult<Vec<Ipv4Addr>> {
-        let cfg = self.config();
-        // 未启用 DoH，或目标域名正是本机回环 / 用户代理主机本身时，直接交由系统 DNS 解析，防死锁与泄露。
-        if !cfg.enabled || self.is_bypass_host(domain) {
-            return Ok(Vec::new());
-        }
-        if let Ok(ip) = domain.parse::<Ipv4Addr>() {
-            return Ok(vec![ip]);
-        }
-
-        {
-            let now = Instant::now();
-            if let Ok(mut cache) = self.cache.lock() {
-                if let Some(entry) = cache.get(domain) {
-                    if now < entry.expires_at {
-                        return Ok(entry.addrs.clone());
-                    }
-                    cache.remove(domain);
-                }
+        let (cfg, bootstrap, generation) = {
+            let mut state = self.lock();
+            if !state.config.enabled
+                || domain.eq_ignore_ascii_case("localhost")
+                || state
+                    .bypass_host
+                    .as_ref()
+                    .is_some_and(|h| h.eq_ignore_ascii_case(domain))
+            {
+                return Ok(Vec::new());
             }
-        }
+            if let Ok(ip) = domain.parse::<Ipv4Addr>() {
+                return Ok(vec![ip]);
+            }
+            if let Some(entry) = state.cache.get(domain) {
+                if Instant::now() < entry.expires_at {
+                    return Ok(entry.addrs.clone());
+                }
+                state.cache.remove(domain);
+            }
+            (
+                state.config.clone(),
+                state.bootstrap_http.clone(),
+                state.generation,
+            )
+        };
 
         let mut endpoint = match url::Url::parse(&cfg.endpoint_url) {
             Ok(u) => u,
@@ -237,11 +251,6 @@ impl DohResolverState {
             .append_pair("name", domain)
             .append_pair("type", "A");
 
-        let bootstrap = self
-            .bootstrap_http
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
         let req_fut = bootstrap
             .get(endpoint)
             .header(reqwest::header::ACCEPT, "application/dns-json")
@@ -330,27 +339,14 @@ impl DohResolverState {
             )));
         }
 
-        let now = Instant::now();
-        if let Ok(mut cache) = self.cache.lock() {
-            cache.retain(|_, v| now < v.expires_at);
-            if cache.len() >= MAX_DOH_CACHE_ENTRIES && !cache.contains_key(domain) {
-                if let Some(oldest_key) = cache
-                    .iter()
-                    .min_by_key(|(_, v)| v.expires_at)
-                    .map(|(k, _)| k.clone())
-                {
-                    cache.remove(&oldest_key);
-                }
-            }
-            cache.insert(
-                domain.to_string(),
-                CachedDohEntry {
-                    addrs: addrs.clone(),
-                    expires_at: now + Duration::from_secs(min_ttl),
-                },
-            );
-        }
-
+        self.lock().cache_answer(
+            generation,
+            domain,
+            CachedDohEntry {
+                addrs: addrs.clone(),
+                expires_at: Instant::now() + Duration::from_secs(min_ttl),
+            },
+        );
         Ok(addrs)
     }
 }
@@ -358,16 +354,13 @@ impl DohResolverState {
 impl Resolve for DohResolverState {
     fn resolve(&self, name: Name) -> Resolving {
         let state = self.clone();
-        let domain = name.as_str().to_string();
         Box::pin(async move {
-            if !state.is_bypass_host(&domain) && state.config().enabled {
-                match state.resolve_ipv4(&domain, &CancellationToken::new()).await {
+            let domain = name.as_str();
+            if state.config().enabled {
+                match state.resolve_ipv4(domain, &CancellationToken::new()).await {
                     Ok(ips) if !ips.is_empty() => {
-                        let addrs: Vec<SocketAddr> = ips
-                            .into_iter()
-                            .map(|ip| SocketAddr::new(IpAddr::V4(ip), 0))
-                            .collect();
-                        return Ok(Box::new(addrs.into_iter()) as Addrs);
+                        let addrs = ips.into_iter().map(|ip| SocketAddr::new(IpAddr::V4(ip), 0));
+                        return Ok(Box::new(addrs) as Addrs);
                     }
                     Ok(_) => {}
                     Err(err) => {
@@ -377,11 +370,14 @@ impl Resolve for DohResolverState {
                 }
             }
 
-            let resolved: Vec<SocketAddr> = tokio::net::lookup_host((domain.as_str(), 0))
+            let resolved = tokio::net::lookup_host((domain.to_owned(), 0))
                 .await
-                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
-                .collect();
-            Ok(Box::new(resolved.into_iter()) as Addrs)
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
+            Ok(Box::new(resolved) as Addrs)
         })
     }
 }
+
+#[cfg(test)]
+#[path = "doh_tests.rs"]
+mod tests;

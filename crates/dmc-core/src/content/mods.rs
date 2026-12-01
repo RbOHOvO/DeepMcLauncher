@@ -1,20 +1,20 @@
 //! 本地模组清单和实例写事务，统一保留前置快照及中断恢复依据。
 
 use std::collections::{BTreeMap, HashSet};
-use std::fs::{self, File};
-use std::io::{Seek, SeekFrom};
+use std::fs;
 use std::path::Path;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use sha1::Sha1;
-use sha2::{Digest, Sha512};
 
 use super::{
     bind_mutation_root, checked_path, existing_sha, is_link, Change, Mutation, Replacement,
 };
 use crate::error::{DmcError, DmcResult};
 use crate::storage::{sha256_file_sync, AppDb, SnapshotManager, TrashStore};
+
+#[path = "mods_cache.rs"]
+mod cache;
 
 #[path = "mods_digest.rs"]
 mod digest;
@@ -35,7 +35,8 @@ mod batch;
 pub use super::{mods_resolver::*, search::plan_batch_mod_updates_zero_ai};
 /// 批量更新计划、条目和执行入口。
 pub use batch::{
-    apply_batch_mod_updates_zero_ai, compute_batch_update_plan, BatchUpdatePlan, ModUpdateItem,
+    apply_batch_mod_updates_zero_ai, apply_batch_mod_updates_zero_ai_with_call_id,
+    compute_batch_update_plan, BatchUpdatePlan, ModUpdateItem,
 };
 
 /// 模组文件状态及用于远端识别和本地恢复的流式指纹。
@@ -72,9 +73,12 @@ pub struct InstalledModEntry {
     /// 模组作者列表（最多前 3 位）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub authors: Vec<String>,
-    /// 从 JAR 内嵌图片提取的 Base64 Data URL（`image/png` 等，上限 128 KiB）。
+    /// 从 JAR 内嵌图片提取的 Base64 Data URL（`image/png` 等，上限 1 MiB）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon_data_url: Option<String>,
+    /// 从远端市场（Modrinth / CurseForge）反查并缓存的公开图标地址（仅当 JAR 无内嵌图标时补全）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_url: Option<String>,
     /// 关联的 MC 百科页面链接（命中本地中文词典时自动附带）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcmod_url: Option<String>,
@@ -88,6 +92,9 @@ pub struct InstalledModEntry {
 pub struct ModMutationResult {
     /// 成功提交后的修订号。
     pub mutation_rev: u64,
+    /// Non-fatal maintenance warnings after a successful commit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     /// 前置快照 ID，无变更时为空。
     pub pre_snapshot_id: Option<String>,
     /// 发生变更的玩家文件路径。
@@ -95,11 +102,21 @@ pub struct ModMutationResult {
     /// 实例写锁内核验的变更前指纹，空值表示原文件不存在。
     #[serde(default)]
     pub before_fingerprints: BTreeMap<String, Option<String>>,
+    /// 实例写锁内核验的提交后指纹，空值表示文件已移除。
+    #[serde(default)]
+    pub after_fingerprints: BTreeMap<String, Option<String>>,
 }
 
 /// 按文件名列出启用与禁用的普通 JAR，跳过链接及非模组文件。
 pub fn list_installed_mods(instance_root: &Path) -> DmcResult<Vec<InstalledModEntry>> {
-    let mut entries = read_installed_mods(instance_root, None)?;
+    list_installed_mods_with_cache(instance_root, cache::global_mod_file_cache())
+}
+
+fn list_installed_mods_with_cache(
+    instance_root: &Path,
+    file_cache: &cache::ModFileCache,
+) -> DmcResult<Vec<InstalledModEntry>> {
+    let mut entries = read_installed_mods_inner(instance_root, None, Some(file_cache))?;
     entries.sort_unstable_by(|a, b| a.file_name.cmp(&b.file_name));
     Ok(entries)
 }
@@ -107,6 +124,16 @@ pub fn list_installed_mods(instance_root: &Path) -> DmcResult<Vec<InstalledModEn
 fn read_installed_mods(
     instance_root: &Path,
     selected: Option<&HashSet<&str>>,
+) -> DmcResult<Vec<InstalledModEntry>> {
+    // 锁内按需复核选中目标时绕过元信息缓存，强制基于当前磁盘字节重算校验指纹。
+    let file_cache = selected.is_none().then(cache::global_mod_file_cache);
+    read_installed_mods_inner(instance_root, selected, file_cache)
+}
+
+fn read_installed_mods_inner(
+    instance_root: &Path,
+    selected: Option<&HashSet<&str>>,
+    file_cache: Option<&cache::ModFileCache>,
 ) -> DmcResult<Vec<InstalledModEntry>> {
     if selected.is_some_and(HashSet::is_empty) {
         return Ok(Vec::new());
@@ -116,8 +143,15 @@ fn read_installed_mods(
         return Ok(Vec::new());
     }
     let bound = crate::storage::dir_handle::BoundDir::open(&instance_root.canonicalize()?)?;
+    let bound_mods = match bound.child("mods", false) {
+        Ok(dir) => dir,
+        Err(err) if err.code == crate::ErrorCode::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err),
+    };
+    let canon_mods_dir = bound_mods.path().to_path_buf();
     let mut entries = Vec::new();
-    for entry in fs::read_dir(directory)? {
+    let mut misses: Vec<(String, String)> = Vec::new();
+    for entry in fs::read_dir(&directory)? {
         let entry = entry?;
         let Ok(file_name) = entry.file_name().into_string() else {
             continue;
@@ -132,58 +166,33 @@ fn read_installed_mods(
         let Ok(rel) = mod_rel(&file_name) else {
             continue;
         };
-        // 保留跨平台的沙盒名称检查，再从绑定目录打开普通文件。
+        // 保留跨平台的沙盒名称检查，再从绑定目录打开普通文件或复用未变更单文件缓存。
         checked_path(instance_root, &rel)?;
-        let (file, _) = bound
-            .target(Path::new(&rel), false)?
-            .open()?
-            .ok_or_else(|| DmcError::not_found("Mod file does not exist"))?;
-        entries.push(installed_entry(file, file_name, rel)?);
+        if let Some(hit) =
+            cache::try_get_cached_entry(file_cache, &canon_mods_dir, &file_name, &rel, &meta)
+        {
+            entries.push(hit);
+            continue;
+        }
+        misses.push((file_name, rel));
+    }
+    if !misses.is_empty() {
+        let computed = cache::scan_missing_mods(&misses, |(file_name, rel)| {
+            let (file, _) = bound_mods
+                .target(Path::new(file_name), false)?
+                .open()?
+                .ok_or_else(|| DmcError::not_found("Mod file does not exist"))?;
+            digest::compute_and_cache_entry(
+                file,
+                file_name.clone(),
+                rel.clone(),
+                &canon_mods_dir,
+                file_cache,
+            )
+        })?;
+        entries.extend(computed);
     }
     Ok(entries)
-}
-
-fn installed_entry(
-    mut file: File,
-    file_name: String,
-    rel_path: String,
-) -> DmcResult<InstalledModEntry> {
-    #[cfg(test)]
-    tests::record_installed_hash();
-    let modified_at = file
-        .metadata()?
-        .modified()
-        .ok()
-        .map(chrono::DateTime::<chrono::Utc>::from)
-        .map(|t| t.timestamp());
-    let (mut sha1, mut sha512) = (Sha1::new(), Sha512::new());
-    let (sha256, size_bytes) = hash_mod_stream(&mut file, |chunk| {
-        sha1.update(chunk);
-        sha512.update(chunk);
-    })?;
-    let meta = if file.seek(SeekFrom::Start(0)).is_ok() {
-        super::mod_meta::extract_mod_display_meta(file)
-    } else {
-        super::mod_meta::ModDisplayMeta::default()
-    };
-    Ok(InstalledModEntry {
-        enabled: !file_name.to_ascii_lowercase().ends_with(".disabled"),
-        file_name,
-        rel_path,
-        size_bytes,
-        sha1: hex::encode(sha1.finalize()),
-        sha256,
-        sha512: hex::encode(sha512.finalize()),
-        modified_at,
-        mod_id: meta.mod_id,
-        display_name: meta.display_name,
-        version: meta.version,
-        description: meta.description,
-        authors: meta.authors,
-        icon_data_url: meta.icon_data_url,
-        mcmod_url: None,
-        modrinth_url: None,
-    })
 }
 
 /// 在调用方持实例锁时原子切换一个模组的启用状态。

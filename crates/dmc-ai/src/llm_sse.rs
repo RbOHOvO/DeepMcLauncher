@@ -1,65 +1,31 @@
 //! 增量解析 OpenAI 兼容 SSE、思考标签和分段工具调用。
 
+mod content;
 mod nesting;
+mod response;
 #[cfg(test)]
 mod tests;
 mod usage;
 
+use crate::sse_lines::SseLines;
 use nesting::JsonNesting;
 use std::collections::BTreeMap;
-use usage::ProviderUsage;
+use usage::{extract_non_sse_json_error, finalize_tool_calls, CallParts, Frame};
 
 use dmc_core::{DmcError, DmcResult};
-use serde::Deserialize;
-use serde_json::Value;
 use tokio_util::sync::CancellationToken;
-
-use crate::llm::UsageStats;
 
 const MAX_FRAME_BYTES: usize = 2 * 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_RAW_PREFIX_BYTES: usize = 2 * 1024;
 
-/// 解析后的原始内容增量。经脱敏后才可对外发布。
-#[derive(Debug, PartialEq, Eq)]
-pub enum StreamDelta {
-    /// 正文片段。
-    Text(String),
-    /// 思考片段。
-    Reasoning(String),
-}
-
-/// 可供下一步校验的完整工具调用。
-#[derive(Debug, PartialEq, Eq)]
-pub struct StreamToolCall {
-    /// 供应商提供的原批次下标。
-    pub index: usize,
-    /// 供应商调用 ID。
-    pub id: String,
-    /// OpenAI 编码后的工具名。
-    pub name: String,
-    /// 解析为 JSON 对象的参数。
-    pub arguments: Value,
-}
-
-/// 完整的单候选流式回复。工具参数在执行前仍需校验。
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct StreamResponse {
-    /// 回复正文。
-    pub text: String,
-    /// 结构化或标签形式的思考。
-    pub reasoning_content: String,
-    /// 按原下标排列的工具调用。
-    pub tool_calls: Vec<StreamToolCall>,
-    /// 最后一帧提供的完整用量。
-    pub usage: Option<UsageStats>,
-    /// 供应商结束原因。
-    pub finish_reason: Option<String>,
-}
+pub use response::{StreamDelta, StreamResponse, StreamToolCall};
 
 /// 对任意字节切分增量解析的 SSE 状态机。
+#[derive(Default)]
 pub struct SseParser {
     cancel: CancellationToken,
-    line: Vec<u8>,
+    lines: SseLines,
     event: Vec<u8>,
     nesting: JsonNesting,
     pending_tag: String,
@@ -67,6 +33,8 @@ pub struct SseParser {
     calls: BTreeMap<usize, CallParts>,
     response: StreamResponse,
     done: bool,
+    saw_data_line: bool,
+    raw_prefix: Vec<u8>,
     consumed: usize,
     #[cfg(test)]
     parse_attempts: usize,
@@ -77,54 +45,43 @@ impl SseParser {
     pub fn new(cancel: CancellationToken) -> Self {
         Self {
             cancel,
-            line: Vec::new(),
-            event: Vec::new(),
-            nesting: JsonNesting::default(),
-            pending_tag: String::new(),
-            tagged_reasoning: false,
-            calls: BTreeMap::new(),
-            response: StreamResponse::default(),
-            done: false,
-            consumed: 0,
-            #[cfg(test)]
-            parse_attempts: 0,
+            ..Self::default()
         }
     }
 
     /// 接收任意字节分片并返回新增正文或思考段。
     pub fn feed(&mut self, bytes: &[u8]) -> DmcResult<Vec<StreamDelta>> {
-        self.check_cancel()?;
         let mut deltas = Vec::new();
+        self.feed_into(bytes, &mut deltas)?;
+        Ok(deltas)
+    }
+
+    /// 将新增正文或思考段写入调用方复用的缓冲区，降低流式分片分配频次。
+    pub(crate) fn feed_into(
+        &mut self,
+        bytes: &[u8],
+        deltas: &mut Vec<StreamDelta>,
+    ) -> DmcResult<()> {
+        self.check_cancel()?;
         if self.done {
-            return Ok(deltas);
+            return Ok(());
         }
         self.consumed = self.consumed.saturating_add(bytes.len());
         if self.consumed > MAX_RESPONSE_BYTES {
             return Err(DmcError::network("模型流式响应超过体积上限"));
         }
-        let mut remaining = bytes;
-        for part in bytes.split_inclusive(|byte| *byte == b'\n') {
-            if self.line.len() + part.len() > MAX_FRAME_BYTES {
-                return Err(DmcError::network("模型流式响应单行超过体积上限"));
-            }
-            remaining = &remaining[part.len()..];
-            self.line.extend_from_slice(part);
-            if part.ends_with(b"\n") {
-                let mut line = std::mem::take(&mut self.line);
-                line.pop();
-                if line.ends_with(b"\r") {
-                    line.pop();
-                }
-                let boundary = remaining.starts_with(b"\n") || remaining.starts_with(b"\r\n");
-                self.accept_line(&line, boundary, &mut deltas)?;
-                line.clear();
-                self.line = line;
-            }
-            if self.done {
-                break;
-            }
+        if !self.saw_data_line && self.raw_prefix.len() < MAX_RAW_PREFIX_BYTES {
+            let take = (MAX_RAW_PREFIX_BYTES - self.raw_prefix.len()).min(bytes.len());
+            self.raw_prefix.extend_from_slice(&bytes[..take]);
         }
-        Ok(deltas)
+        let mut remaining = bytes;
+        while !remaining.is_empty() && !self.done {
+            let Some(line) = self.lines.next(&mut remaining, MAX_FRAME_BYTES)? else {
+                break;
+            };
+            self.accept_line(&line, self.lines.blank_follows(remaining), deltas)?;
+        }
+        Ok(())
     }
 
     /// 是否收到显式的流式结束标记。
@@ -136,12 +93,17 @@ impl SseParser {
     pub fn finish(mut self) -> DmcResult<(StreamResponse, Vec<StreamDelta>)> {
         self.check_cancel()?;
         let mut tail = Vec::new();
-        if !self.line.is_empty() {
-            let line = std::mem::take(&mut self.line);
+        let line = std::mem::take(&mut self.lines).tail();
+        if !line.is_empty() {
             self.accept_line(&line, true, &mut tail)?;
         }
         self.dispatch(&mut tail)?;
         if !self.done && self.response.finish_reason.is_none() {
+            if !self.saw_data_line {
+                if let Some(detail) = extract_non_sse_json_error(&self.raw_prefix) {
+                    return Err(DmcError::network(detail));
+                }
+            }
             return Err(DmcError::network("模型流式响应提前断开"));
         }
         let text = std::mem::take(&mut self.pending_tag);
@@ -149,35 +111,15 @@ impl SseParser {
         if !self.calls.is_empty()
             && matches!(
                 self.response.finish_reason.as_deref(),
-                Some(reason) if !matches!(reason, "tool_calls" | "stop")
+                Some(reason) if !matches!(reason, "tool_calls" | "stop" | "tool_use" | "function_call")
             )
         {
             return Err(DmcError::network("模型在完成工具调用前停止"));
         }
-        let mut ids = std::collections::BTreeSet::new();
-        for (index, call) in self.calls {
-            if index != self.response.tool_calls.len()
-                || call.id.is_empty()
-                || !ids.insert(call.id.clone())
-                || call.name.is_empty()
-                || !call
-                    .name
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
-            {
-                return Err(DmcError::network("模型返回重复或不完整的工具调用"));
-            }
-            let arguments: Value = serde_json::from_str(&call.arguments)
-                .map_err(|_| DmcError::network("模型工具参数不是完整的 JSON"))?;
-            if !arguments.is_object() {
-                return Err(DmcError::network("模型工具参数必须为 JSON 对象"));
-            }
-            self.response.tool_calls.push(StreamToolCall {
-                index,
-                id: call.id,
-                name: call.name,
-                arguments,
-            });
+        self.response.tool_calls = finalize_tool_calls(self.calls)?;
+        if let Some((_, marker)) = self.response.incomplete_text() {
+            self.response.text.push_str(marker);
+            tail.push(StreamDelta::Text(marker.into()));
         }
         Ok((self.response, tail))
     }
@@ -194,6 +136,10 @@ impl SseParser {
         let Some(data) = line.strip_prefix(b"data:") else {
             return Ok(());
         };
+        if !self.saw_data_line {
+            self.saw_data_line = true;
+            self.raw_prefix.clear();
+        }
         let data = data.strip_prefix(b" ").unwrap_or(data);
         if self.event.len() + data.len() + 1 > MAX_FRAME_BYTES {
             return Err(DmcError::network("模型流式事件超过体积上限"));
@@ -203,12 +149,12 @@ impl SseParser {
             self.done = true;
             return Ok(());
         }
-        if !self.event.is_empty() {
-            self.event.push(b'\n');
-            self.nesting.scan(b"\n");
+        if self.event.is_empty() {
+            return self.start_frame(data, boundary, out);
         }
+        self.event.push(b'\n');
+        self.nesting.scan(b"\n");
         self.event.extend_from_slice(data);
-        // 已看到帧分隔空行时，单行 JSON 仍直接解析；否则仅扫描新字节。
         if boundary {
             return self.dispatch(out);
         }
@@ -219,6 +165,33 @@ impl SseParser {
                 self.apply(frame, out)?;
             }
         }
+        Ok(())
+    }
+
+    fn start_frame(
+        &mut self,
+        data: &[u8],
+        boundary: bool,
+        out: &mut Vec<StreamDelta>,
+    ) -> DmcResult<()> {
+        if boundary {
+            if !data.trim_ascii().is_empty() {
+                let frame = self
+                    .parse_slice(data)
+                    .map_err(|_| DmcError::network("模型流式事件不是合法的响应 JSON"))?;
+                self.apply(frame, out)?;
+            }
+            self.nesting = JsonNesting::default();
+            return Ok(());
+        }
+        // 无空行边界但单行已闭合 JSON 时直接借用解析，避免拷贝至 `self.event`。
+        if self.nesting.scan(data) {
+            if let Ok(frame) = self.parse_slice(data) {
+                self.nesting = JsonNesting::default();
+                return self.apply(frame, out);
+            }
+        }
+        self.event.extend_from_slice(data);
         Ok(())
     }
 
@@ -242,83 +215,12 @@ impl SseParser {
         serde_json::from_slice(&self.event)
     }
 
-    fn apply(&mut self, frame: Frame, out: &mut Vec<StreamDelta>) -> DmcResult<()> {
-        if frame.error.is_some() {
-            return Err(DmcError::network("模型供应商返回流式错误"));
+    fn parse_slice(&mut self, slice: &[u8]) -> serde_json::Result<Frame> {
+        #[cfg(test)]
+        {
+            self.parse_attempts += 1;
         }
-        if let Some(usage) = frame.usage {
-            self.response.usage = Some(usage.into());
-        }
-        for choice in frame.choices.into_iter().filter(|choice| choice.index == 0) {
-            if choice.finish_reason.is_some() {
-                self.response.finish_reason = choice.finish_reason;
-            }
-            let Delta {
-                content,
-                reasoning_content,
-                tool_calls,
-            } = choice.delta.unwrap_or_default();
-            if let Some(reasoning) = reasoning_content {
-                self.emit(reasoning, true, out);
-            }
-            if let Some(content) = content {
-                self.accept_content(&content, out);
-            }
-            for part in tool_calls.into_iter().flatten() {
-                let call = self.calls.entry(part.index).or_default();
-                if let Some(id) = part.id {
-                    call.id.push_str(&id);
-                }
-                if let Some(function) = part.function {
-                    if let Some(name) = function.name {
-                        call.name.push_str(&name);
-                    }
-                    if let Some(arguments) = function.arguments {
-                        call.arguments.push_str(&arguments);
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn accept_content(&mut self, content: &str, out: &mut Vec<StreamDelta>) {
-        let mut buffer = std::mem::take(&mut self.pending_tag);
-        buffer.push_str(content);
-        let mut rest = buffer.as_str();
-        loop {
-            let tag = if self.tagged_reasoning {
-                "</think>"
-            } else {
-                "<think>"
-            };
-            if let Some((before, after)) = rest.split_once(tag) {
-                self.emit(before.to_owned(), self.tagged_reasoning, out);
-                self.tagged_reasoning = !self.tagged_reasoning;
-                rest = after;
-            } else {
-                let keep = (1..tag.len())
-                    .rev()
-                    .find(|len| rest.ends_with(&tag[..*len]))
-                    .unwrap_or(0);
-                let (complete, pending) = rest.split_at(rest.len() - keep);
-                self.pending_tag.push_str(pending);
-                self.emit(complete.to_owned(), self.tagged_reasoning, out);
-                break;
-            }
-        }
-    }
-
-    fn emit(&mut self, text: String, reasoning: bool, out: &mut Vec<StreamDelta>) {
-        if !text.is_empty() {
-            if reasoning {
-                self.response.reasoning_content.push_str(&text);
-                out.push(StreamDelta::Reasoning(text));
-            } else {
-                self.response.text.push_str(&text);
-                out.push(StreamDelta::Text(text));
-            }
-        }
+        serde_json::from_slice(slice)
     }
 
     fn check_cancel(&self) -> DmcResult<()> {
@@ -327,47 +229,9 @@ impl SseParser {
         }
         Ok(())
     }
-}
 
-#[derive(Default)]
-struct CallParts {
-    id: String,
-    name: String,
-    arguments: String,
-}
-
-#[derive(Deserialize)]
-struct Frame {
-    #[serde(default)]
-    choices: Vec<Choice>,
-    usage: Option<ProviderUsage>,
-    error: Option<Value>,
-}
-
-#[derive(Deserialize)]
-struct Choice {
-    #[serde(default)]
-    index: usize,
-    delta: Option<Delta>,
-    finish_reason: Option<String>,
-}
-
-#[derive(Default, Deserialize)]
-struct Delta {
-    content: Option<String>,
-    reasoning_content: Option<String>,
-    tool_calls: Option<Vec<CallDelta>>,
-}
-
-#[derive(Deserialize)]
-struct CallDelta {
-    index: usize,
-    id: Option<String>,
-    function: Option<FunctionDelta>,
-}
-
-#[derive(Deserialize)]
-struct FunctionDelta {
-    name: Option<String>,
-    arguments: Option<String>,
+    #[cfg(test)]
+    pub(crate) fn event_capacity(&self) -> usize {
+        self.event.capacity()
+    }
 }

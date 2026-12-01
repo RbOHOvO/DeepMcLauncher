@@ -1,12 +1,14 @@
-/** 面向玩家的内置模块与插件状态清单（对齐锁定稿 stPluginView，隐藏底层调试插槽）。 */
+//! 面向玩家的内置模块与插件状态清单（对齐锁定稿 stPluginView，隐藏底层调试插槽）。
+import { memo } from "react";
 import { dmcCall } from "@/api/dmc";
-import { useAppStore } from "@/state/store";
+import { invalidateDownloadMirrorCaches } from "@/pages/downloads/query";
+import { useAppActions, useAppSelector } from "@/state/store";
 import { useSettingsAction } from "./settingsActions";
 
-export function PluginsSection() {
-  const { state, refreshAll } = useAppStore();
+export default memo(function PluginsSection() {
+  const cfg = useAppSelector((s) => s.config);
+  const { refreshAll } = useAppActions();
   const { run, busy, status } = useSettingsAction();
-  const cfg = state.config;
   const aiOn = cfg?.ai_enabled ?? false;
   const bmclOn = cfg?.mirrors.bmclapi.enabled ?? false;
   const dohOn = cfg?.network.doh_enabled ?? false;
@@ -36,6 +38,7 @@ export function PluginsSection() {
       active: bmclOn, locked: false,
       onToggle: () => void run(async () => {
         await dmcCall("config.set_mirror_enabled", { mirror_id: "bmclapi", enabled: !bmclOn });
+        invalidateDownloadMirrorCaches();
         await refreshAll();
       }),
     },
@@ -43,7 +46,8 @@ export function PluginsSection() {
       id: "net.doh", name: "DoH 域名解析", desc: "使用 HTTPS 解析域名，减少网络劫持和连不上登录服的情况。",
       active: dohOn, locked: false,
       onToggle: cfg ? () => void run(async () => {
-        await dmcCall("config.update", { network: { ...cfg.network, doh_enabled: !dohOn } });
+        await dmcCall("config.update", { network: { doh_enabled: !dohOn } });
+        invalidateDownloadMirrorCaches();
         await refreshAll();
       }) : undefined,
     },
@@ -64,4 +68,4 @@ export function PluginsSection() {
     </div>)}
     {status && <p role="status" className="st-status">{status}</p>}
   </>;
-}
+});

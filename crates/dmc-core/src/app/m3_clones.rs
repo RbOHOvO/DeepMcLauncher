@@ -1,6 +1,5 @@
 //! 在应用核心中绑定副本生命周期、定向文件操作和会话产物。
 
-use std::path::Path;
 use std::sync::Arc;
 
 use super::{m2_content::m2_blocking, AppCore};
@@ -11,7 +10,6 @@ use crate::content::inspector::{inspect_instance, InspectionReport};
 use crate::content::mods::{list_installed_mods, mod_rel, InstalledModEntry, ModMutationResult};
 use crate::mc::clones::{self, CloneApplyOutcome, CloneApplyRequest, CloneDiffReport, CloneMeta};
 use crate::mc::SharedPool;
-use crate::security::RedactionExit::ToolResult;
 use crate::storage::{
     clone_io, validate_id, ArtifactPage, ArtifactStore, ArtifactSummary, WorkspaceEntry,
     WorkspaceSearchHit, WorkspaceStore, WorkspaceWriteOutcome,
@@ -61,7 +59,20 @@ impl AppCore {
 
     /// 从正式实例创建物理隔离副本。
     pub async fn create_instance_clone(&self, instance_id: &str) -> DmcResult<CloneMeta> {
-        clones::create_clone(&self.paths()?.data_root, instance_id).await
+        self.create_instance_clone_cancellable(
+            instance_id,
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+    }
+
+    /// 创建可取消的副本，取消后清理暂存目录。
+    pub async fn create_instance_clone_cancellable(
+        &self,
+        instance_id: &str,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> DmcResult<CloneMeta> {
+        clones::create_clone_cancellable(&self.paths()?.data_root, instance_id, cancel).await
     }
 
     /// 对比副本及正式实例的玩家文件（保留进程内副本互斥锁，但不被运行中的副本试跑进程阻断）。
@@ -258,8 +269,10 @@ impl AppCore {
     ) -> DmcResult<String> {
         let redactor = Arc::clone(self.redactor());
         self.with_clone_workspace(instance_id, clone_id, path, false, move |store, path| {
-            let text = store.read_text(path, offset, limit, max_bytes)?;
-            Ok(redactor.redact_for_exit(ToolResult, &text))
+            store
+                .clone()
+                .with_redactor(&redactor)
+                .read_text(path, offset, limit, max_bytes)
         })
         .await
     }
@@ -320,12 +333,14 @@ impl AppCore {
     ) -> DmcResult<Vec<WorkspaceSearchHit>> {
         let (query, redactor) = (query.to_owned(), Arc::clone(self.redactor()));
         self.with_clone_workspace(instance_id, clone_id, path, false, move |store, path| {
-            let mut hits =
-                store.search_text(path, &query, case_insensitive, max_files, max_hits)?;
+            let mut hits = store.clone().with_redactor(&redactor).search_text(
+                path,
+                &query,
+                case_insensitive,
+                max_files,
+                max_hits,
+            )?;
             hits.retain(|hit| clones::is_clone_player_path(&hit.rel_path));
-            for hit in &mut hits {
-                hit.text = redactor.redact_for_exit(ToolResult, &hit.text);
-            }
             Ok(hits)
         })
         .await
@@ -356,45 +371,15 @@ impl AppCore {
         })
         .await
     }
-
-    async fn with_clone_locked<T: Send + 'static>(
-        &self,
-        instance: &str,
-        clone: &str,
-        write: bool,
-        run: impl FnOnce(&Path, InstanceConfig) -> DmcResult<T> + Send + 'static,
-    ) -> DmcResult<T> {
-        clones::validate_clone_id(clone)?;
-        let guard = if write {
-            self.instance_locks
-                .acquire_for_clone(clone, self.db()?)
-                .await?
-        } else {
-            self.instance_locks.acquire_clone_mutex(clone).await?
-        };
-        let persistence = Arc::clone(self.persistent()?);
-        let (instance, clone) = (instance.to_owned(), clone.to_owned());
-        m2_blocking(move || {
-            let _guard = guard;
-            let root =
-                clones::clone_root_for_instance(&persistence.paths.data_root, &instance, &clone)?;
-            let (config, _) = persistence
-                .instance_store
-                .load_clone_with_fingerprint(&clone)?;
-            if config.id != instance {
-                return Err(DmcError::sandbox_violation("副本配置与指定实例不匹配。"));
-            }
-            run(&root, config)
-        })
-        .await
-    }
 }
 
 fn clone_mod_result(config: InstanceConfig, changed_paths: Vec<String>) -> ModMutationResult {
     ModMutationResult {
         mutation_rev: config.mutation_rev,
+        warnings: Vec::new(),
         pre_snapshot_id: None,
         changed_paths,
         before_fingerprints: Default::default(),
+        after_fingerprints: Default::default(),
     }
 }

@@ -32,11 +32,6 @@ pub const MAX_SNAPSHOT_UNCOMPRESSED_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_JOURNAL_JSON_BYTES: u64 = 1024 * 1024;
 const MAX_DELETION_MARKER_BYTES: u64 = 64 * 1024;
 
-#[derive(Deserialize)]
-struct SchemaVersionProbe {
-    schema_version: Option<u32>,
-}
-
 #[derive(Serialize, Deserialize)]
 pub(super) struct Journal {
     pub(super) pre_snapshot_id: String,
@@ -55,6 +50,8 @@ pub(super) struct JournalItem {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) struct PendingInstanceDeletion {
+    #[serde(default)]
+    pub(super) identity: Option<(u64, u64)>,
     pub(super) tomb_dir: String,
     pub(super) original_id: String,
     pub(super) created_at: String,
@@ -63,18 +60,8 @@ pub(super) struct PendingInstanceDeletion {
 pub(super) fn decode(bytes: &[u8], id: &str) -> DmcResult<InstanceConfig> {
     let text = std::str::from_utf8(bytes)
         .map_err(|_| DmcError::invalid_params("Non-UTF8 instance.toml"))?;
-    if let Some(ver) = toml::from_str::<SchemaVersionProbe>(text)
-        .ok()
-        .and_then(|probe| probe.schema_version)
-        .filter(|&ver| ver == 0 || ver > InstanceConfig::CURRENT_SCHEMA_VERSION)
-    {
-        return Err(DmcError::invalid_params(format!(
-            "Unsupported instance.toml schema_version {ver} (supported: 1..={})",
-            InstanceConfig::CURRENT_SCHEMA_VERSION,
-        )));
-    }
     let config: InstanceConfig =
-        toml::from_str(text).map_err(|_| DmcError::invalid_params("Invalid instance.toml"))?;
+        super::super::config::decode_toml(text, CONFIG, InstanceConfig::CURRENT_SCHEMA_VERSION)?;
     config.validate()?;
     if config.id != id {
         return Err(DmcError::invalid_params(
@@ -131,9 +118,12 @@ pub(super) fn snapshot(
     };
     snap.replace(
         "manifest.json",
-        &serde_json::to_vec(&serde_json::json!({
-            "op_kind": KIND, "base_rev": rev, "items": [&item]
-        }))?,
+        &serde_json::to_vec(&crate::storage::snapshots_io::metadata_manifest(
+            &id,
+            rev,
+            chrono::Utc::now().timestamp(),
+            old,
+        ))?,
     )?;
     Ok(Journal {
         pre_snapshot_id: id,
@@ -232,6 +222,7 @@ pub(super) fn cleanup_single_tombstone(
 }
 
 pub(super) fn sweep_pending_deletions(
+    db: &crate::storage::AppDb,
     instances_dir: &Path,
     base: &MetadataDir,
 ) -> DmcResult<usize> {
@@ -266,6 +257,11 @@ pub(super) fn sweep_pending_deletions(
             )));
         }
 
+        let Some(_guard) =
+            crate::storage::InstanceLockManager.try_acquire(&record.original_id, db)?
+        else {
+            continue;
+        };
         let tomb_path = instances_dir.join(&record.tomb_dir);
         match fs::symlink_metadata(&tomb_path) {
             Ok(meta) => {
@@ -274,6 +270,11 @@ pub(super) fn sweep_pending_deletions(
                         "Refusing to clean tampered deletion target '{}'",
                         record.tomb_dir
                     )));
+                }
+                if let Some(expected) = record.identity {
+                    if base.child(&record.tomb_dir)?.identity()? != expected {
+                        return Err(DmcError::conflict("Deletion tombstone identity changed"));
+                    }
                 }
                 cleanup_single_tombstone(
                     instances_dir,

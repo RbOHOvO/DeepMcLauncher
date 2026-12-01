@@ -217,6 +217,7 @@ async fn session_open_persists_external_write_interruption_after_file_revert() {
         base_rev: 0,
         last_rev: 1,
         interrupted_by_external_write: false,
+        undone: false,
         target_fingerprints: [(target.into(), Some(compute_toml_fingerprint(b"value = 1")))].into(),
     };
     session
@@ -393,13 +394,18 @@ async fn artifact_read_is_session_bound_and_forks_copy_only_the_prefix() {
     let artifacts = paths.data_root.join("cache/artifacts");
     let a_filename = format!("{}.txt", a.artifact_id);
     let source_artifact = artifacts.join("artifact_parent").join(&a_filename);
+    // Evicted/missing cache artifacts are skipped gracefully instead of failing fork_session.
     let moved = source_artifact.with_extension("held");
     fs::rename(&source_artifact, &moved).unwrap();
-    assert!(invoke(&bridge, "ai.session_fork", fork.clone())
+    let evicted_fork = json!({
+        "scope": scope, "source_session_id": "artifact_parent",
+        "from_seq": 3, "new_session_id": "artifact_child_evicted",
+    });
+    invoke(&bridge, "ai.session_fork", evicted_fork)
         .await
-        .is_err());
+        .unwrap();
     assert!(
-        !dmc_ai::diary::session_path(paths, &scope, "artifact_child")
+        dmc_ai::diary::session_path(paths, &scope, "artifact_child_evicted")
             .unwrap()
             .exists()
     );
@@ -641,6 +647,7 @@ async fn fork_retry_rejects_a_header_only_child_before_replaying_history() {
     let target = session_path(f.core.paths().unwrap(), &scope, "truncated_child").unwrap();
     let header = DiaryEvent::SessionMeta {
         session_id: "truncated_child".into(),
+        mcp_tools: None,
         scope: scope.clone(),
         forked_from: Some(ForkOrigin {
             session_id: "truncated_parent".into(),
@@ -696,6 +703,7 @@ async fn session_open_persists_corrupt_instance_interruption_after_toml_restore(
             base_rev: 0,
             last_rev: 1,
             interrupted_by_external_write: false,
+            undone: false,
             target_fingerprints: [(
                 target.into(),
                 Some(compute_toml_fingerprint(body.as_bytes())),
@@ -798,4 +806,218 @@ async fn startup_vault_drain_recovers_both_sides_of_profile_config_commit() {
             commit
         );
     }
+}
+
+#[tokio::test]
+async fn session_delete_verifies_scope_preserves_foreign_artifacts_and_defaults_compact_to_four() {
+    let f = Fixture::new();
+    f.instance(INSTANCE).await;
+    let bridge = DesktopBridge::new(Arc::clone(&f.core));
+    let global_scope = SessionScope::Global;
+    let inst_scope = SessionScope::Instance {
+        instance_id: INSTANCE.into(),
+    };
+
+    let mut session = bridge
+        .workbench()
+        .open_or_create_session(&global_scope, "shared_target")
+        .unwrap();
+    let art = f
+        .core
+        .write_redacted_artifact("shared_target", "precious artifact line")
+        .await
+        .unwrap();
+    // Append 5 turns so manual compaction with default keep=4 compacts turn 1 and keeps turns 2..=5.
+    for n in 1..=5 {
+        let tid = format!("t_{n}");
+        session
+            .diary
+            .append(&DiaryEvent::UserInput {
+                turn_id: tid.clone(),
+                text: format!("user turn {n}"),
+                attached_run_id: None,
+                mode: None,
+                images: Vec::new(),
+                created_at: n,
+            })
+            .unwrap();
+        session
+            .diary
+            .append(&DiaryEvent::AssistantText {
+                finish_reason: None,
+                turn_id: tid,
+                text: format!("reply {n}"),
+                usage: None,
+                created_at: n,
+            })
+            .unwrap();
+    }
+    drop(session);
+
+    // 1. P2-2: Manual compaction without keep_recent_turns defaults to KEEP_RECENT_USER_TURNS (4).
+    let compacted = invoke(
+        &bridge,
+        "ai.session_compact",
+        json!({ "scope": global_scope, "session_id": "shared_target" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(compacted["compacted"], true);
+    let reopened = invoke(
+        &bridge,
+        "ai.session_open",
+        json!({ "scope": global_scope, "session_id": "shared_target" }),
+    )
+    .await
+    .unwrap();
+    let last_event = reopened["events"].as_array().unwrap().last().unwrap();
+    // Events: [0]=meta, [1]=context, [2]=u1, [3]=a1, [4]=u2... -> keeping 4 turns keeps from index 4, so compacted_through_seq == 3!
+    assert_eq!(last_event["type"], "compaction");
+    assert_eq!(last_event["compacted_through_seq"], 3);
+
+    // 2. P0-11: Deleting with wrong scope MUST reject and leave Global JSONL, DB owner & artifacts intact!
+    let wrong_del = invoke(
+        &bridge,
+        "ai.session_delete",
+        json!({ "scope": inst_scope, "session_id": "shared_target" }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(wrong_del.code, ErrorCode::SandboxViolation);
+    let page = bridge
+        .invoke_desktop_for_session(
+            call_req(
+                "artifact.read",
+                json!({ "artifact_id": art.artifact_id, "offset_line": 0, "limit_lines": 1 }),
+            ),
+            "shared_target",
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(page["lines"][0], "precious artifact line");
+
+    // Non-existent session delete returns deleted:false without error.
+    let absent = invoke(
+        &bridge,
+        "ai.session_delete",
+        json!({ "scope": inst_scope, "session_id": "never_created" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(absent["deleted"], false);
+
+    // 3. P1-10: While diary writer is held open, session_delete is blocked with InstanceBusy!
+    let held = bridge
+        .workbench()
+        .open_session(&global_scope, "shared_target")
+        .unwrap();
+    let busy_err = invoke(
+        &bridge,
+        "ai.session_delete",
+        json!({ "scope": global_scope, "session_id": "shared_target" }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(busy_err.code, ErrorCode::InstanceBusy);
+    drop(held);
+
+    // 4. Legitimate delete removes JSONL, owner registration, and session-bound artifacts.
+    let ok_del = invoke(
+        &bridge,
+        "ai.session_delete",
+        json!({ "scope": global_scope, "session_id": "shared_target" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ok_del["deleted"], true);
+    assert!(f
+        .core
+        .read_artifact_page("shared_target", &art.artifact_id, 0, 1)
+        .await
+        .is_err());
+
+    // 5. P1-R3: session_compact propagates cancel immediately on slow upstream and releases Maintenance guard cleanly.
+    let hang_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hang_addr = hang_listener.local_addr().unwrap();
+    let hang_srv = tokio::spawn(async move {
+        let app = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(std::future::pending::<axum::http::StatusCode>),
+        );
+        let _ = axum::serve(hang_listener, app).await;
+    });
+    invoke(
+        &bridge,
+        "ai.profile_upsert",
+        model(
+            &format!("http://{hang_addr}/v1"),
+            Some("sk-compact-cancel-key"),
+        ),
+    )
+    .await
+    .unwrap();
+    f.core
+        .mutate_config(|cfg| {
+            cfg.ai_enabled = true;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    {
+        let mut s = bridge
+            .workbench()
+            .open_or_create_session(&global_scope, "cancel_compact")
+            .unwrap();
+        for i in 1..=6 {
+            s.diary
+                .append(&DiaryEvent::UserInput {
+                    turn_id: format!("ct{i}"),
+                    text: format!("q{i}"),
+                    attached_run_id: None,
+                    mode: None,
+                    images: Vec::new(),
+                    created_at: i,
+                })
+                .unwrap();
+            s.diary
+                .append(&DiaryEvent::AssistantText {
+                    finish_reason: None,
+                    turn_id: format!("ct{i}"),
+                    text: format!("a{i}"),
+                    usage: None,
+                    created_at: i,
+                })
+                .unwrap();
+        }
+    }
+    let compact_cancel = CancellationToken::new();
+    let trigger = compact_cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        trigger.cancel();
+    });
+    let compact_err = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        bridge.invoke_desktop(
+            call_req(
+                "ai.session_compact",
+                json!({ "scope": global_scope, "session_id": "cancel_compact" }),
+            ),
+            compact_cancel,
+        ),
+    )
+    .await
+    .expect("session_compact must cancel promptly without waiting 25s")
+    .unwrap_err();
+    assert_eq!(compact_err.code, ErrorCode::Cancelled);
+    let del_after_cancel = invoke(
+        &bridge,
+        "ai.session_delete",
+        json!({ "scope": global_scope, "session_id": "cancel_compact" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(del_after_cancel["deleted"], true);
+    hang_srv.abort();
 }

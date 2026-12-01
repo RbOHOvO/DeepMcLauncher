@@ -1,14 +1,14 @@
 /** 版本库固定栏、局部滚动区与工作区的文字边界。 */
-#versions .v-layout { grid-template-columns:368px 1fr }
-#versions .side { padding:12px 22px 0 0 }
-#versions .editor { padding:8px 0 0 24px }
+#versions .v-layout { grid-template-columns:368px 1fr; margin-right:-18px }
+#versions .side { padding:16px 24px 0 0 }
+#versions .editor { padding:18px 18px 0 24px }
 #versions .section-bar { min-height:54px }
-#versions .version-head { height:auto; min-height:72px; padding:0 0 8px; gap:16px }
+#versions .version-head { height:auto; min-height:76px; padding:0 0 12px; gap:16px; align-items:center }
 #versions .main-actions { gap:10px }
 #versions .main-actions .btn,
-#versions .main-actions .cta { height:44px; min-height:44px; padding:0 20px; border-radius:8px; font-size:16.5px }
+#versions .main-actions .cta { height:44px; min-height:44px; padding:0 20px; border-radius:8px; font-size:var(--fs-lg) }
 #versions .outnum { height:70px; width:auto }
-#versions .version-head-meta { padding-top:2px; gap:3px }
+#versions .version-head-meta { align-self:center; padding-top:0; gap:5px }
 #versions .tabs { min-height:44px; gap:22px }
 #versions .tab { min-height:44px }
 #versions .section-bar .btn,
@@ -32,19 +32,46 @@
 #versions .v-params-grid .v-input-sm { height:36px!important; min-height:36px!important }
 #versions .v-params-grid { column-gap:28px }
 #versions .v-params-col + .v-params-col { padding-left:26px }
-#versions .v-params-grid .settingrow { min-height:50px; padding:6px 0 }
+#versions .v-params-grid .settingrow { min-height:44px; padding:5px 0 }
 #versions .v-params-grid .settingrow > span { white-space:nowrap }
 #versions .v-params-grid .settingrow .sw-select,
 #versions .v-params-grid .v-input-sm { width:256px; max-width:58%; flex:none }
-#versions .version-catalog { display:block; overflow:auto }
-#versions .catalog-entry.sel { box-shadow:none; border-inline-start:3px solid var(--sig); padding-inline-start:9px }
+#versions .v-dir-block { padding:5px 0 7px; gap:5px }
+/* [POLISH:P2-8] 文件夹网格升至 56px 高 / 22px 大图标，维护按钮降为 32px 细框拉开二级层级 */
+#versions .v-dir-grid { gap:7px }
+#versions .v-dir-tile { height:56px; padding:6px 4px; gap:5px }
+#versions .v-dir-tile svg { width:22px; height:22px }
+#versions .v-maint-block { padding:6px 0 7px; border-bottom:1px solid var(--rule-soft); display:flex; flex-direction:column; gap:5px }
+#versions .v-maint-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:6px }
+#versions .v-maint-btn {
+  height:32px; padding:0 10px; border:1px solid var(--rule-soft); border-radius:6px;
+  background:transparent; color:var(--ink); display:inline-flex; align-items:center;
+  justify-content:center; gap:7px; font-size:var(--fs-md); font-weight:650; white-space:nowrap;
+  transition:border-color var(--dur-micro) var(--ease-out),background var(--dur-micro) var(--ease-out),color var(--dur-micro) var(--ease-out);
+}
+/* [/POLISH:P2-8] */
+#versions .v-maint-btn svg { width:16px; height:16px; flex:none; color:var(--ink) }
+#versions .v-maint-btn:hover:not(:disabled) { border-color:var(--ink); background:var(--surface-3) }
+#versions .v-maint-btn:hover:not(:disabled) svg { color:var(--sig-text) }
+#versions .v-maint-btn.sel { border-color:var(--sig); background:var(--paper); color:var(--sig-text) }
+#versions .v-maint-btn.sel svg { color:var(--sig-text) }
+:root[data-theme^="oled"] #versions .v-maint-btn.sel { background:var(--surface-3); color:var(--ink); border-color:var(--sig) }
+#versions .v-maint-btn:disabled { opacity:.45; cursor:not-allowed }
+#versions .v-mem-row { padding:6px 0; gap:5px }
+#versions .v-fold-wrap { gap:6px; margin-top:8px; padding-bottom:0 }
+#versions .v-fold-head { padding:9px 14px }
+#versions .version-catalog { display:block; overflow-y:auto; overflow-x:hidden; margin-left:-10px; padding-left:10px; margin-right:-18px; padding-right:8px; scrollbar-gutter:stable }
+/* [POLISH:P1-5] 列表行选中统一采用实色 ::before 信号条（零 box-shadow，杜绝 WKWebView 切页边框闪烁） */
+#versions .catalog-entry.sel { background:var(--surface-2); box-shadow:none }
+#versions .catalog-entry.sel:focus-visible { outline-offset:-6px }
+/* [/POLISH:P1-5] */
 #versions .version-caption { min-width:0; flex:1 }
 #versions .version-caption b,#versions .version-head-meta h2 { overflow:hidden; white-space:nowrap; text-overflow:ellipsis }
 #versions .version-caption .badge { font-size:11px; text-transform:uppercase }
 #versions .version-head-meta { flex:1 }
-#versions .version-tab { overflow:auto; padding-top:8px; overscroll-behavior:contain }
+#versions .version-tab { overflow:hidden; padding-top:8px; overscroll-behavior:contain; margin-left:-10px; padding-left:10px; margin-right:-18px; padding-right:18px }
 #versions :is(.notice,.mono,.codebox,.settingrow) { overflow-wrap:anywhere }
-#versions .version-tab > .scroll { flex:1; min-height:0 }
+#versions .version-tab > .scroll { flex:1; min-height:0; overflow-y:auto; overflow-x:hidden; margin-left:-10px; padding-left:10px; margin-right:-18px; padding-right:8px; scrollbar-gutter:stable }
 #versions :is(.ver-icon,.proj-icon) :is(svg,img) { display:block; width:100%; height:100%; object-fit:contain }
 #versions .shot-thumb img,#shot-modal .shot-stage img { display:block; width:100%; height:100% }
 #versions .shot-placeholder,#shot-modal .shot-placeholder { display:grid; place-items:center; width:100%; height:100%; color:var(--ink-muted) }
@@ -56,7 +83,122 @@
 #versions .v-icon-row { display:flex; align-items:center; gap:10px }
 #versions .v-icon-pick { cursor:pointer }
 #versions .v-row-last { border-bottom:0 }
-#versions .v-export-drawer { display:flex; align-items:center; gap:8px; padding:8px 0 10px; border-bottom:1px solid var(--rule-soft); flex:none }
+#versions .v-export-drawer { display:flex; align-items:flex-start; gap:8px; padding:8px 0 10px; border-bottom:1px solid var(--rule-soft); flex:none }
 #versions .v-export-drawer input { flex:1; max-width:none; width:auto }
 #versions .v-crash-report { margin-bottom:10px }
-#versions :is(.sw-menu,.v-mem-modes .sel,.sub-pills .sel) { box-shadow:none }
+#versions .sw-menu { box-shadow:none }
+/* 存档页快捷启动按钮与版本设置扩展面板（加载器变更 / 整合包导出） */
+#versions .pcl-btn.pri { border-color:var(--sig); background:var(--sig); color:var(--on-sig); padding:0 12px }
+#versions .pcl-btn.pri:hover:not(:disabled) { opacity:.9; background:var(--sig); border-color:var(--sig); color:var(--on-sig) }
+#versions .pcl-btn.pri:disabled { opacity:.42; background:var(--surface-2); border-color:var(--rule-soft); color:var(--ink-muted); cursor:not-allowed }
+/* [POLISH:P0-4] 扩展面板左侧 3px 色条配直角消除拐角渗色 */
+#versions .v-action-panel {
+  margin-top:12px; padding:14px 16px; border:1.5px solid var(--rule-strong);
+  border-left:3px solid var(--sig); border-radius:0 6px 6px 0; background:var(--surface-1);
+  display:flex; flex-direction:column; gap:12px;
+}
+/* [/POLISH:P0-4] */
+#versions .v-action-head { display:flex; align-items:flex-start; justify-content:space-between; gap:12px; padding-bottom:10px; border-bottom:1px solid var(--rule-soft) }
+#versions .v-action-head h4 { margin:0 0 3px; font-size:15.5px; font-weight:750 }
+#versions .v-action-head .btn { height:30px; min-height:30px; padding:0 11px; font-size:12.5px }
+#versions .v-loader-grid { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:8px }
+#versions .v-loader-pill {
+  height:40px; padding:0 10px; border:1.5px solid var(--rule-soft); border-radius:6px;
+  background:var(--surface-2); color:var(--ink); display:inline-flex; align-items:center;
+  justify-content:center; gap:7px; font-size:13px; font-weight:700; transition:border-color .12s,background .12s;
+}
+#versions .v-loader-pill:hover:not(:disabled) { border-color:var(--ink); background:var(--surface-3) }
+#versions .v-loader-pill.sel { border-color:var(--sig); background:var(--paper); color:var(--sig-text) }
+:root[data-theme^="oled"] #versions .v-loader-pill.sel { background:var(--surface-3); color:var(--ink); border-color:var(--sig) }
+#versions .v-action-row { display:flex; align-items:center; justify-content:space-between; gap:14px }
+#versions .v-action-label small { display:block; color:var(--ink-muted); font-size:12.5px; margin-top:2px }
+#versions .v-action-row .sw-select { width:260px; max-width:52%; flex:none }
+#versions .v-action-hint { margin:0; padding:8px 11px; border-left:3px solid var(--sig); background:var(--surface-2); font-size:12.5px; line-height:1.45; color:var(--ink-muted) }
+#versions .v-action-hint.warn { border-left-color:var(--warn, #D97706); background:var(--warn-bg); color:var(--ink) }
+#versions .v-action-foot { display:flex; align-items:center; justify-content:space-between; gap:12px; padding-top:8px; border-top:1px solid var(--rule-soft) }
+#versions .v-action-foot .btn { height:34px; min-height:34px; padding:0 14px; font-size:13px }
+#versions .v-export-formats { display:grid; grid-template-columns:1fr 1fr; gap:10px }
+#versions .v-export-fmt {
+  padding:10px 12px; border:1.5px solid var(--rule-soft); border-radius:6px; background:var(--surface-2);
+  text-align:left; display:flex; flex-direction:column; gap:3px; transition:border-color .12s,background .12s;
+}
+#versions .v-export-fmt b { font-size:13.5px; color:var(--ink) }
+#versions .v-export-fmt small { font-size:12px; color:var(--ink-muted); line-height:1.35 }
+#versions .v-export-fmt:hover:not(:disabled) { border-color:var(--ink); background:var(--surface-3) }
+#versions .v-export-fmt.sel { border-color:var(--sig); background:var(--paper) }
+:root[data-theme^="oled"] #versions .v-export-fmt.sel { background:var(--surface-3); border-color:var(--sig) }
+#versions .v-export-meta { display:grid; grid-template-columns:1fr 1fr; gap:10px 14px }
+#versions .v-export-meta label,
+#versions .v-export-path { display:flex; flex-direction:column; gap:5px }
+#versions .v-export-meta span,
+#versions .v-export-path span { font-size:12px; font-weight:700; color:var(--ink-muted) }
+#versions .v-export-meta input,
+#versions .v-export-path input { height:34px; min-height:34px; padding:5px 10px; font-size:13px; width:100% }
+#versions .v-export-checks { display:flex; flex-wrap:wrap; align-items:center; gap:10px 20px; padding:4px 0 }
+#versions .v-export-chk { display:inline-flex; align-items:center; gap:7px; font-size:13px; font-weight:600; cursor:pointer; color:var(--ink) }
+/* 世界存档缩略图与微标签（零阴影、4px/2px 精密倒角、浅深主题适配） */
+#versions .save-row { align-items:center; gap:14px; padding:10px 0 }
+#versions .save-main { display:flex; align-items:center; gap:12px; min-width:0; flex:1 }
+#versions .save-thumb {
+  width:48px; height:48px; flex:none; border-radius:4px; overflow:hidden;
+  border:1.5px solid var(--rule-soft); background:var(--surface-2);
+  display:grid; place-items:center; color:var(--ink);
+}
+#versions .save-thumb img { width:100%; height:100%; display:block; object-fit:cover; image-rendering:pixelated }
+#versions .save-thumb svg { width:36px; height:36px; display:block }
+#versions .save-meta { min-width:0; flex:1; display:flex; flex-direction:column; gap:3px }
+#versions .save-title-row { display:flex; align-items:baseline; gap:8px; min-width:0 }
+#versions .save-title-row b { font-size:15.5px; line-height:1.25; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+#versions .save-folder { font-size:12px; color:var(--ink-muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+#versions .save-tags { display:flex; flex-wrap:wrap; align-items:center; gap:5px }
+#versions .save-tag {
+  display:inline-flex; align-items:center; height:20px; padding:0 6px; border-radius:2px;
+  border:1px solid var(--rule-soft); background:var(--surface-2); color:var(--ink-muted);
+  font:700 11px/1 "IBM Plex Mono","PingFang SC",sans-serif; white-space:nowrap;
+}
+#versions .save-tag.danger { border-color:var(--danger); background:var(--danger-bg); color:var(--danger) }
+#versions .save-tag.warn { border-color:var(--warn); background:var(--warn-bg); color:var(--warn) }
+#versions .save-row .tools { flex-wrap:nowrap; gap:7px; flex:none }
+/* 温和内联模组前置胶囊与可展开核验面板（新构成主义细线表面，零突兀橙色通栏、零阴影） */
+#versions .v-deps-chip { gap:6px; border-color:var(--rule-soft); color:var(--ink) }
+#versions .v-deps-chip:hover { border-color:var(--ink); background:var(--surface-2) }
+#versions .v-deps-chip.sel { border-color:var(--ink); background:var(--surface-2); color:var(--ink) }
+/* [POLISH:P1-13][POLISH:P0-4] 前置小方块严格 0px + 前置抽屉左侧 3px 直角消除橙色渗色 */
+#versions .v-deps-dot { width:6px; height:6px; border-radius:0; background:var(--warn, #D97706); flex:none }
+#versions .v-deps-panel {
+  margin:8px 0 4px; padding:10px 14px; border:1.5px solid var(--rule-strong);
+  border-left:3px solid var(--warn, #D97706); border-radius:0 6px 6px 0; background:var(--surface-1);
+  display:flex; flex-direction:column; gap:8px; flex:none;
+}
+/* [/POLISH:P1-13][/POLISH:P0-4] */
+#versions .v-deps-head { display:flex; align-items:center; justify-content:space-between; gap:12px; padding-bottom:8px; border-bottom:1px solid var(--rule-soft) }
+#versions .v-deps-head-copy { display:flex; flex-direction:column; gap:2px; min-width:0; flex:1 }
+#versions .v-deps-head-copy b { font-size:13.5px; font-weight:750; color:var(--ink) }
+#versions .v-deps-head .tools { gap:6px; flex:none }
+#versions .v-deps-head .btn.sm,
+#versions .v-dep-actions .btn.sm { height:28px; min-height:28px; padding:0 10px; font-size:12.5px; border-radius:4px }
+#versions .v-dep-actions .btn.ghost { border-color:transparent; background:transparent; color:var(--ink-muted) }
+#versions .v-dep-actions .btn.ghost:hover:not(:disabled) { border-color:var(--rule-soft); background:var(--surface-2); color:var(--ink) }
+#versions .v-deps-err { margin:0; color:var(--danger); font-weight:700 }
+#versions .v-deps-list { display:flex; flex-direction:column }
+#versions .v-dep-row {
+  display:flex; align-items:center; justify-content:space-between; gap:14px;
+  padding:8px 0; border-bottom:1px solid var(--rule-soft);
+}
+#versions .v-dep-row:last-child { border-bottom:0; padding-bottom:2px }
+#versions .v-dep-info { display:flex; flex-direction:column; gap:3px; min-width:0; flex:1 }
+#versions .v-dep-title { display:flex; align-items:center; gap:7px; flex-wrap:wrap }
+#versions .v-dep-id { font-size:13.5px; font-weight:750; color:var(--ink) }
+#versions .v-dep-tag {
+  display:inline-flex; align-items:center; height:19px; padding:0 6px; border-radius:2px;
+  border:1px solid var(--rule-soft); background:var(--surface-2); color:var(--ink-muted);
+  font-size:11px; font-weight:700; white-space:nowrap;
+}
+#versions .v-dep-tag.ready { border-color:var(--ok); color:var(--ok); background:transparent }
+#versions .v-dep-tag.choice { border-color:var(--sig); color:var(--sig-text); background:transparent }
+#versions .v-dep-actions { display:flex; align-items:center; gap:6px; flex-wrap:wrap; flex:none }
+#versions .v-deps-restore-btn {
+  padding:0 3px; border:0; background:none; color:var(--sig-text); font:inherit; font-weight:700;
+  text-decoration:underline; text-underline-offset:2px; cursor:pointer;
+}
+#versions .v-deps-restore-btn:hover { color:var(--ink) }

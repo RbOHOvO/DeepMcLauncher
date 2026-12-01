@@ -1,115 +1,176 @@
-//! 从宿主附带的运行记录建立崩溃排错副本约束。
-
-use std::collections::BTreeSet;
+//! 从宿主请求与当前分支日记恢复崩溃排错副本约束。
 
 use dmc_core::{AppCore, DmcError, DmcResult};
-use serde_json::Value;
+use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
 
-use super::RunTurnRequest;
-use crate::diary::{DiaryEvent, SessionScope, ToolResultStatus};
+use super::types::RepairAwareTurnRequest;
+use super::AiWorkbench;
+use crate::cards::{AiCard, BlueprintCard, CloneDiffCard, FeedbackReply};
+#[cfg(test)]
+use crate::diary::ToolResultStatus;
+use crate::diary::{DiaryEvent, SessionScope};
+use crate::diary_resume::ResumedSession;
+#[cfg(test)]
 use crate::llm_sse::StreamToolCall;
-use crate::scheduler::CrashRepair;
-use crate::tools::decode_tool_name;
+use crate::scheduler::{feedback, CrashRepair};
+use crate::undo::{execute_turn_undo, TurnSnapshotRefRecord, TurnUndoOutcome};
 
-/// 仅在宿主附带运行 ID 时开启排错模式。
+impl AiWorkbench {
+    /// 持锁复核并撤回一段连续的正式实例写入。
+    pub async fn undo_turn(
+        &self,
+        turn_ref: &mut TurnSnapshotRefRecord,
+    ) -> DmcResult<TurnUndoOutcome> {
+        execute_turn_undo(&self.core, turn_ref).await
+    }
+
+    /// 对比副本并重新评估玩家勾选后的试跑验证状态。
+    pub async fn evaluate_clone_diff_card(
+        &self,
+        clone_id: &str,
+        selected_paths: Option<&[String]>,
+    ) -> DmcResult<CloneDiffCard> {
+        let mut card = CloneDiffCard::new(self.core.diff_instance_clone(clone_id).await?);
+        card.selection = card.evaluate_selection(selected_paths);
+        Ok(card)
+    }
+
+    /// 在打开的会话中请求玩家确认整合包蓝图。
+    pub async fn confirm_blueprint(
+        &self,
+        session: &mut ResumedSession,
+        turn_id: &str,
+        blueprint: BlueprintCard,
+        cancel: CancellationToken,
+    ) -> DmcResult<FeedbackReply> {
+        let Some(DiaryEvent::SessionMeta { session_id, .. }) = session.events.first() else {
+            return Err(DmcError::invalid_params("会话封面缺失"));
+        };
+        let req = feedback::make_request(session_id, turn_id, AiCard::Blueprint(blueprint));
+        let reply = feedback::request(
+            &self.core,
+            &Mutex::new(&mut session.diary),
+            self.feedback.as_ref(),
+            req,
+            &cancel,
+        )
+        .await;
+        session.refresh_events()?;
+        reply
+    }
+}
+
+/// 从本轮意图或当前会话分支的历史恢复持续生效的排错保护。
 pub(super) fn repair_context(
     core: &AppCore,
-    request: &RunTurnRequest,
+    turn: &RepairAwareTurnRequest,
     events: &[DiaryEvent],
 ) -> DmcResult<Option<CrashRepair>> {
-    let Some(run_id) = &request.attached_run_id else {
+    let request = &turn.request;
+    let prior = historical_repair(events);
+    if !turn.repair_mode && request.attached_run_id.is_none() && prior.is_none() {
         return Ok(None);
+    }
+    let lookup_run = |id: &str| -> DmcResult<Option<String>> {
+        dmc_core::storage::validate_id(id)?;
+        Ok(core.db()?.get_run(id)?.map(|run| run.instance_id))
     };
-    dmc_core::storage::validate_id(run_id)?;
-    let run = core.db()?.get_run(run_id)?;
+    let attached = request
+        .attached_run_id
+        .as_deref()
+        .map(lookup_run)
+        .transpose()?
+        .flatten();
     let instance_id = match &request.scope {
         SessionScope::Instance { instance_id } => {
-            if run
-                .as_ref()
-                .is_some_and(|run| run.instance_id != *instance_id)
-            {
+            if attached.as_ref().is_some_and(|id| id != instance_id) {
                 return Err(DmcError::sandbox_violation(
                     "附带的运行记录不属于当前实例。",
                 ));
             }
             Some(instance_id.clone())
         }
-        SessionScope::Global => run.as_ref().map(|run| run.instance_id.clone()),
+        SessionScope::Global => {
+            let target = match (attached, prior) {
+                (Some(instance), _) => Some(instance),
+                (_, Some(RepairTarget::Instance(id))) => Some(id.to_owned()),
+                (_, Some(RepairTarget::Run(id))) => lookup_run(id)?,
+                _ => None,
+            };
+            if turn.repair_mode && target.is_none() {
+                return Err(DmcError::invalid_params(
+                    "全局会话排错需要可识别的目标版本。",
+                ));
+            }
+            target
+        }
     };
-    let clone_ids = run
-        .filter(|run| run.is_clone && Some(&run.instance_id) == instance_id.as_ref())
-        .and_then(|run| run.clone_id)
+    let clone_ids = super::branch_clones(events)
         .into_iter()
+        .filter(|(_, source)| instance_id.as_ref() == Some(source))
+        .map(|(id, _)| id)
         .collect();
-    let mut repair = CrashRepair {
+    Ok(Some(CrashRepair {
         instance_id,
         clone_ids,
-    };
-    bind_session_clones(&mut repair, events);
-    Ok(Some(repair))
+    }))
 }
 
-fn bind_session_clones(repair: &mut CrashRepair, events: &[DiaryEvent]) {
-    let start = match events.first() {
-        Some(DiaryEvent::SessionMeta {
-            forked_from: Some(origin),
-            ..
-        }) => usize::try_from(origin.from_seq)
-            .unwrap_or(usize::MAX)
-            .saturating_add(1),
-        _ => 0,
-    };
-    let mut calls = BTreeSet::new();
-    for event in events.iter().skip(start) {
+enum RepairTarget<'a> {
+    Instance(&'a str),
+    Run(&'a str),
+    Unknown,
+}
+
+/// A retry forks immediately before the user input, so the host marker itself must retain
+/// the guard. Legacy diaries may only have the associated run recorded on the input.
+fn historical_repair(events: &[DiaryEvent]) -> Option<RepairTarget<'_>> {
+    let mut prior = None;
+    let mut marked_turn = None;
+    for event in events {
         match event {
-            DiaryEvent::ToolCall {
+            DiaryEvent::RepairModeEnabled {
+                instance_id,
                 turn_id,
-                call_id,
-                call_index,
-                tool_name,
                 ..
-            } if tool_name == "instance.clone" => {
-                calls.insert((turn_id, call_id, call_index));
+            } => {
+                marked_turn = Some(turn_id);
+                prior = Some(
+                    instance_id
+                        .as_deref()
+                        .map_or(RepairTarget::Unknown, RepairTarget::Instance),
+                );
             }
-            DiaryEvent::ToolResult {
+            DiaryEvent::UserInput {
                 turn_id,
-                call_id,
-                call_index,
+                attached_run_id: Some(run),
                 ..
-            } if calls.remove(&(turn_id, call_id, call_index)) => {
-                bind_clone(repair, event);
+            } if marked_turn != Some(turn_id)
+                || !matches!(prior, Some(RepairTarget::Instance(_))) =>
+            {
+                prior = Some(RepairTarget::Run(run));
             }
             _ => {}
         }
     }
+    prior
 }
 
-/// 仅接受本次排错为源实例创建且成功结账的副本。
-pub(super) fn bind_created_clones(
-    repair: &mut CrashRepair,
-    calls: &[StreamToolCall],
-    results: &[DiaryEvent],
-) {
-    for (call, result) in calls.iter().zip(results) {
-        if decode_tool_name(&call.name).as_deref() == Some("instance.clone") {
-            bind_clone(repair, result);
+/// 构造任务轮数上限或连续无进展熔断交互卡。
+pub(super) fn circuit_breaker_card(
+    reason: crate::compaction::LoopStopReason,
+) -> crate::cards::AiCard {
+    let is_limit = reason == crate::compaction::LoopStopReason::SoftTurnLimit;
+    crate::cards::AiCard::CircuitBreaker(crate::cards::CircuitBreakerCard {
+        message: if is_limit {
+            "本轮工具批次或调用次数已达预算，请选择继续或总结。"
+        } else {
+            "连续四轮出现相同工具错误或二分试跑没有进展，已暂停操作。"
         }
-    }
-}
-
-fn bind_clone(repair: &mut CrashRepair, event: &DiaryEvent) {
-    if let DiaryEvent::ToolResult {
-        status: ToolResultStatus::Ok,
-        content,
-        ..
-    } = event
-    {
-        if let Some(id) = content.get("clone_id").and_then(Value::as_str) {
-            if content["source_instance_id"].as_str() == repair.instance_id.as_deref() {
-                repair.clone_ids.insert(id.to_owned());
-            }
-        }
-    }
+        .into(),
+        extra_turns: is_limit.then_some(30),
+    })
 }
 
 #[cfg(test)]

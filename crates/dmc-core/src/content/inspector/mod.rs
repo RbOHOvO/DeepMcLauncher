@@ -1,18 +1,24 @@
 //! 按根 JAR 扫描在用模组，聚合依赖图、包名索引和面向玩家及 AI 的体检报告。
 
+mod anomalies;
 mod cache;
+pub(crate) mod equivalents;
 mod graph;
 mod parsers;
+mod scan;
 mod version;
 mod zip_index;
 
 #[cfg(test)]
+mod scan_tests;
+#[cfg(test)]
 mod tests;
 
+/// 体检异常与模组位置。
+pub use anomalies::{InspectionAnomaly, ModLocation};
 /// 有界根 JAR 增量缓存。
 pub use cache::InspectorCache;
-/// 体检异常与模组位置。
-pub use graph::{InspectionAnomaly, ModLocation};
+pub use graph::required::{ProviderProof, RequiredEdge, RequiredProvider, RequiredProviderGraph};
 /// 加载器描述文件解析器与解析结果。
 pub use parsers::{
     parse_jar_for_instance_loader, FabricMetaParser, ForgeMetaParser, JarParseOutcome,
@@ -28,20 +34,21 @@ pub use zip_index::{
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
-use std::fs::{self, File};
-use std::io::{BufReader, Cursor};
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::fs;
+use std::path::PathBuf;
 use std::sync::LazyLock;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::error::{DmcError, DmcResult};
+use crate::error::{DmcError, DmcResult, ErrorCode};
 use crate::security::{RedactionExit, Redactor};
-use crate::traits::ReadOnlyZipIndex;
+use crate::storage::dir_handle::{BoundChildKind, BoundDir};
 use crate::types::{LoaderKind, ParsedModInfo};
 
-use parsers::parse_with_aliases;
+use scan::scan_root;
+pub use scan::JarIntegrityIssue;
 
 /// 待体检版本的模组目录、运行环境和每棵 JAR 树的扫描上限。
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -120,6 +127,15 @@ pub struct InspectedJar {
     pub nested_mods: Vec<InspectedJar>,
     /// 本层及已扫描的内嵌 JAR 的 Java 包名前缀。
     pub top_level_packages: Vec<String>,
+    /// Exact markers recognized in the already bounded central directory.
+    #[serde(default)]
+    pub optifine_marker: bool,
+    /// Detailed scan failure, supplementary to the legacy classification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integrity_issue: Option<JarIntegrityIssue>,
+    /// Version ranges for Quilt OR alternatives, keyed by dependency index.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub alternative_ranges: BTreeMap<usize, BTreeMap<String, String>>,
     /// 损坏或扫描超限的原因。
     pub error: Option<String>,
 }
@@ -207,47 +223,60 @@ impl InspectionReport {
 impl InspectorCache {
     /// 复用该缓存体检一个版本。
     pub fn inspect(&self, request: &InspectInstanceRequest) -> DmcResult<InspectionReport> {
-        let directory = match request.mods_dir.canonicalize() {
-            Ok(path) => path,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+        let directory = match BoundDir::open(&request.mods_dir) {
+            Ok(dir) => dir,
+            Err(err) if err.code == ErrorCode::NotFound => {
                 return Ok(build_report(request, Vec::new(), Vec::new()))
             }
-            Err(err) => return Err(err.into()),
+            Err(err) => return Err(err),
         };
-        let entries = fs::read_dir(&directory)?;
-        let loader = request.loader;
-        let budget = request.budget;
         let (mut active, mut disabled) = (Vec::new(), Vec::new());
-        for entry in entries {
-            let entry = entry?;
-            let name = entry.file_name().to_string_lossy().into_owned();
+        for name in directory.sorted_entry_names()? {
             let lower = name.to_ascii_lowercase();
-            let disabled_jar = lower.ends_with(".jar.disabled");
-            if !(lower.ends_with(".jar") || disabled_jar) || !entry.file_type()?.is_file() {
-                continue;
-            }
-            if disabled_jar {
+            if lower.ends_with(".jar") {
+                active.push(name);
+            } else if lower.ends_with(".jar.disabled")
+                && matches!(
+                    directory.open_child_entry(&name)?,
+                    BoundChildKind::File(_, _)
+                )
+            {
                 disabled.push(name);
-            } else {
-                active.push((name, entry.path()));
             }
         }
-        active.sort_unstable();
-        disabled.sort_unstable();
         let workers = std::thread::available_parallelism()
             .map_or(1, usize::from)
-            .min(4);
+            .min(8);
         let chunk_size = active.len().div_ceil(workers).max(1);
-        let scan = |(name, path): &(String, PathBuf)| self.scan_cached(loader, budget, name, path);
-        let roots = std::thread::scope(|threads| {
+        let scan = |name: &String| {
+            let open = directory.open_child_entry(name);
+            match open {
+                Ok(BoundChildKind::File(file, _)) => Some(self.scan_file(
+                    request.loader,
+                    request.budget,
+                    name,
+                    &directory.child_path(name),
+                    file,
+                )),
+                Ok(_) => None,
+                Err(error) => Some(scan::unreadable_jar(name, error)),
+            }
+        };
+        let roots = std::thread::scope(|threads| -> DmcResult<Vec<InspectedJar>> {
             let jobs: Vec<_> = active
                 .chunks(chunk_size)
-                .map(|chunk| threads.spawn(|| chunk.iter().map(scan).collect::<Vec<_>>()))
+                .map(|chunk| threads.spawn(|| chunk.iter().filter_map(scan).collect::<Vec<_>>()))
                 .collect();
-            jobs.into_iter()
-                .flat_map(|job| job.join().expect("JAR 扫描线程异常结束"))
-                .collect()
-        });
+            let mut roots = Vec::with_capacity(active.len());
+            for job in jobs {
+                roots.extend(
+                    job.join()
+                        .map_err(|_| DmcError::internal("JAR 扫描线程异常结束"))?,
+                );
+            }
+            Ok(roots)
+        })?;
+        directory.verify()?;
         Ok(build_report(request, roots, disabled))
     }
 }
@@ -267,69 +296,6 @@ fn empty_jar(source: JarSource) -> InspectedJar {
         parent_jar,
         ..InspectedJar::default()
     }
-}
-
-fn scan_root(
-    path: &Path,
-    loader: LoaderKind,
-    config: JarScanBudgetConfig,
-    source: JarSource,
-) -> DmcResult<InspectedJar> {
-    if !fs::symlink_metadata(path)?.is_file() {
-        return Err(DmcError::invalid_params("模组文件必须是实体文件"));
-    }
-    let file = File::open(path).map_err(|_| DmcError::invalid_params("无法打开模组文件"))?;
-    let budget = JarScanBudget::new(config);
-    let zip = BudgetedZipIndex::new(BufReader::new(file), budget.clone())?;
-    scan_jar(&zip, loader, &budget, source)
-}
-
-fn scan_jar<R: std::io::Read + std::io::Seek + Send>(
-    zip: &BudgetedZipIndex<R>,
-    loader: LoaderKind,
-    budget: &JarScanBudget,
-    source: JarSource,
-) -> DmcResult<InspectedJar> {
-    let (outcome, provided_versions) = parse_with_aliases(zip, loader)?;
-    let (classification, meta) = match outcome {
-        JarParseOutcome::Unknown => {
-            return Ok(InspectedJar {
-                top_level_packages: zip.collect_top_level_packages(),
-                ..empty_jar(source)
-            })
-        }
-        JarParseOutcome::CorruptedJar(error) => return Err(error),
-        JarParseOutcome::Parsed(meta) => (JarClassification::Parsed, meta),
-        JarParseOutcome::WrongLoader { meta, .. } => (JarClassification::WrongLoader, meta),
-    };
-    let mut jar = InspectedJar {
-        classification,
-        loader: Some(meta.loader),
-        mods: meta.mods,
-        provided_versions,
-        top_level_packages: meta.top_level_packages,
-        ..empty_jar(source)
-    };
-    for entry in meta.nested_jar_paths.into_iter().collect::<BTreeSet<_>>() {
-        let mut child = jar.source.clone();
-        child.nested_entries.push(entry.clone());
-        let result = (|| {
-            budget.check_depth(child.nested_entries.len())?;
-            let bytes = zip.read_nested_jar_bytes(&entry)?;
-            let nested = BudgetedZipIndex::new(Cursor::new(bytes), budget.clone())?;
-            scan_jar(&nested, loader, budget, child)
-        })();
-        let nested = result.map_err(|mut err| {
-            err.message = format!("{entry} 中的 {}", err.message);
-            err
-        })?;
-        jar.top_level_packages
-            .extend(nested.top_level_packages.iter().cloned());
-        jar.nested_mods.push(nested);
-    }
-    jar.top_level_packages.sort_unstable();
-    jar.top_level_packages.dedup();
-    Ok(jar)
 }
 
 fn build_report(

@@ -8,6 +8,7 @@ use dmc_core::{DmcError, DmcResult};
 
 use super::ResumedSession;
 use crate::diary::{DiaryEvent, DISCARDED_TAIL};
+use crate::file_identity::identity;
 
 /// 校验完整行并立即交付事件，返回已提交字节数与末尾半行标记。
 pub(super) fn scan(
@@ -27,7 +28,7 @@ pub(super) fn scan(
             break true;
         }
         committed += bytes.len() as u64;
-        if !bytes.ends_with(DISCARDED_TAIL) {
+        if !bytes.ends_with(DISCARDED_TAIL) && !bytes.ends_with(b"\x1e\r\n") {
             let event = serde_json::from_slice(&bytes)
                 .map_err(|_| DmcError::invalid_params("已提交的会话日记行损坏"))?;
             if matches!(event, DiaryEvent::SessionMeta { .. }) != (seq == 0) {
@@ -44,7 +45,7 @@ pub(super) fn scan(
 }
 
 /// 还原全部已提交事件及尾部半行状态。
-pub(super) fn read(input: impl Read) -> DmcResult<(Vec<DiaryEvent>, bool)> {
+pub(crate) fn read(input: impl Read) -> DmcResult<(Vec<DiaryEvent>, bool)> {
     let mut events = Vec::new();
     let (_, torn) = scan(input, 0, |event| events.push(event))?;
     Ok((events, torn))
@@ -57,21 +58,32 @@ impl ResumedSession {
         let actual_len = file.metadata()?.len();
         let (offset, expected_len) = self.diary.offsets();
         let same_file = identity(&file)? == identity(self.diary.file())?;
-        if !same_file || actual_len != expected_len || actual_len < offset {
+        if !same_file
+            || actual_len != expected_len
+            || actual_len < offset
+            || !self.diary.stamp_matches(&file)
+        {
+            let before = crate::presets::FileStamp::read(&file);
             let (verified, torn) = read((&file).take(actual_len))?;
             // 只有相同句柄、已消费的完整前缀及闭合的追加批次可以接续。
             let checkpoint = verified
                 .iter()
                 .rposition(|e| matches!(e, DiaryEvent::Compaction { .. }));
+            let same_length_edit =
+                actual_len == expected_len && verified.first() == self.events.first() && !torn;
+            let closed_append =
+                offset == expected_len && actual_len > offset && verified.starts_with(&self.events);
             if same_file
-                && offset == expected_len
-                && actual_len > offset
+                && (same_length_edit || closed_append)
                 && file.metadata()?.len() == actual_len
-                && verified.starts_with(&self.events)
+                && before == crate::presets::FileStamp::read(&file)
                 && super::interruptions(&verified[checkpoint.map_or(0, |i| i + 1)..])?.is_empty()
             {
                 self.diary
                     .accept_verified_append(actual_len, verified.len(), torn)?;
+                if !verified.starts_with(&self.events) {
+                    self.diary.history_revision += 1;
+                }
                 self.events = verified;
                 self.compaction_index = checkpoint;
                 return Ok(actual_len);
@@ -140,42 +152,17 @@ pub(super) fn open_regular(path: &Path) -> DmcResult<File> {
     Ok(file)
 }
 
-/// 获取打开句柄在卷上的唯一身份。
-#[cfg(unix)]
-pub(super) fn identity(file: &File) -> DmcResult<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt;
-    let meta = file.metadata()?;
-    Ok((meta.dev(), meta.ino()))
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// 获取 Windows 卷序列号与文件索引，识别同名等长替换。
-#[cfg(windows)]
-pub(super) fn identity(file: &File) -> DmcResult<(u64, u64)> {
-    use std::ffi::c_void;
-    use std::os::windows::io::AsRawHandle;
-
-    #[repr(C)]
-    #[derive(Default)]
-    struct HandleInfo {
-        attributes: u32,
-        times: [[u32; 2]; 3],
-        volume: u32,
-        size: [u32; 2],
-        links: u32,
-        index_high: u32,
-        index_low: u32,
+    #[test]
+    fn discarded_crlf_tail_counts_its_physical_bytes_without_adding_an_event() {
+        let input = b"broken\x1e\r\n{\"type\":\"user_input\",\"text\":\"ok\",\"turn_id\":\"t\",\"created_at\":1}\r\nunfinished";
+        let mut events = Vec::new();
+        let (committed, torn) = scan(input.as_slice(), 1, |e| events.push(e)).unwrap();
+        assert_eq!(committed, (input.len() - b"unfinished".len()) as u64);
+        assert!(torn);
+        assert!(matches!(events.as_slice(), [DiaryEvent::UserInput { text, .. }] if text == "ok"));
     }
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetFileInformationByHandle(handle: *mut c_void, info: *mut HandleInfo) -> i32;
-    }
-    let mut info = HandleInfo::default();
-    // SAFETY: 句柄在调用期间存活，输出缓冲区的 C 布局对应 BY_HANDLE_FILE_INFORMATION。
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    Ok((
-        info.volume.into(),
-        (u64::from(info.index_high) << 32) | u64::from(info.index_low),
-    ))
 }

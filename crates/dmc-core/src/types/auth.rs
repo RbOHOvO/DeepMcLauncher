@@ -59,6 +59,10 @@ pub struct LaunchAuthTokens {
     pub access_token: String,
     /// 传给游戏进程的账号类型。
     pub user_type: String,
+    /// 可选 Xbox User ID（微软正版填入 `${auth_xuid}`）。
+    pub xuid: Option<String>,
+    /// 可选应用客户端标识（微软正版填入 `${clientid}`）。
+    pub client_id: Option<String>,
     /// 认证提供方要求附加的 JVM 参数。
     pub extra_jvm_args: Vec<String>,
 }
@@ -70,6 +74,8 @@ impl fmt::Debug for LaunchAuthTokens {
             .field("uuid", &self.uuid)
             .field("access_token", &"<REDACTED:mc_token>")
             .field("user_type", &self.user_type)
+            .field("has_xuid", &self.xuid.is_some())
+            .field("has_client_id", &self.client_id.is_some())
             .field("extra_jvm_args_count", &self.extra_jvm_args.len())
             .finish()
     }

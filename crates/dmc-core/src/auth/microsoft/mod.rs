@@ -7,35 +7,29 @@
 
 use std::sync::{Arc, RwLock};
 
-use async_trait::async_trait;
-use chrono::Utc;
 use reqwest::{Client, ClientBuilder};
-use tokio_util::sync::CancellationToken;
 use url::Url;
 use uuid::Uuid;
 
 use super::{
-    account_uuid, auth_client, cancellable, credential_key, load_credentials_compat,
-    secure_endpoint, AuthClientBuilderFactory, AuthCredentialStore, AuthCredentials,
+    auth_client, secure_endpoint, AuthClientBuilderFactory, AuthCredentialStore, AuthCredentials,
     KeyedRefreshLocks,
 };
 use crate::error::{DmcError, DmcResult};
-use crate::traits::AuthProvider;
-use crate::types::{AccountKind, AccountRecord, LaunchAuthTokens, RedactedSecret};
+use crate::types::{AccountRecord, LaunchAuthTokens, RedactedSecret};
 
 mod browser;
 mod device_code;
+mod refresh;
 mod token_chain;
+mod token_errors;
 
 /// 微软浏览器授权会话。
 pub use browser::MicrosoftBrowserLogin;
 /// 微软设备描述与设备码授权会话。
 pub use device_code::{MicrosoftDeviceCode, MicrosoftDeviceLogin};
-use token_chain::OAuthError;
 
 const SCOPE: &str = "XboxLive.signin offline_access";
-/// 令牌到期前提前 30 秒触发静默刷新，防止卡在过期临界点启动游戏后进服立刻报会话无效。
-const REFRESH_SKEW_SECONDS: i64 = 30;
 
 /// 微软 OAuth、Xbox Live、XSTS 与 Minecraft 官方鉴权接口地址集合（默认正式环境，测试可指向本机回环模拟服）。
 #[derive(Debug, Clone)]
@@ -222,100 +216,19 @@ impl MicrosoftAuthProvider {
         })
     }
 
-    /// 使用已保存的 `refresh_token` 在后台静默续期微软与 Minecraft 登录令牌（无需弹出浏览器）。
-    pub async fn refresh(
-        &self,
-        account: &AccountRecord,
-        refresh_token: &RedactedSecret,
-        cancel: CancellationToken,
-    ) -> DmcResult<MicrosoftLoginOutcome> {
-        cancellable(&cancel, async {
-            credential_key(account, self.kind())?;
-            let oauth = self
-                .exchange_oauth(&[
-                    ("client_id", self.client_id()?),
-                    ("grant_type", "refresh_token"),
-                    ("refresh_token", refresh_token.expose_secret()),
-                    ("scope", SCOPE),
-                ])
-                .await
-                .map_err(OAuthError::into_error)?;
-            self.minecraft_login(oauth, Some((account, refresh_token)))
-                .await
-        })
-        .await
-    }
-}
-
-#[async_trait]
-impl AuthProvider for MicrosoftAuthProvider {
-    fn kind(&self) -> AccountKind {
-        AccountKind::Microsoft
-    }
-
-    async fn refresh_or_prepare_launch(
-        &self,
-        account: &AccountRecord,
-        cancel: CancellationToken,
-    ) -> DmcResult<LaunchAuthTokens> {
-        let key = credential_key(account, self.kind())?;
-        let uuid = account_uuid(&account.uuid)?;
-        let (_guard, username, access_token, refresh_token, expires_at) =
-            cancellable(&cancel, async {
-                let guard = self.refresh_locks.lock(key).await;
-                let Some(AuthCredentials::Microsoft {
-                    profile_id,
-                    username,
-                    access_token,
-                    refresh_token,
-                    expires_at,
-                }) = load_credentials_compat(self.credentials.as_ref(), account, key).await?
-                else {
-                    return Err(DmcError::auth_failed("找不到微软登录凭据，请重新登录。"));
-                };
-                if profile_id != uuid
-                    || username.trim().is_empty()
-                    || username.chars().any(char::is_control)
-                {
-                    return Err(DmcError::auth_failed(
-                        "微软登录凭据与角色不匹配，请重新登录。",
-                    ));
-                }
-                Ok((guard, username, access_token, refresh_token, expires_at))
-            })
-            .await?;
-
-        if !access_token.expose_secret().is_empty()
-            && expires_at > Utc::now().timestamp() + REFRESH_SKEW_SECONDS
-        {
-            return Ok(launch_tokens(
-                username,
-                uuid,
-                access_token.expose_secret().to_owned(),
-            ));
-        }
-        let outcome = self.refresh(account, &refresh_token, cancel).await?;
-        self.credentials.save(key, &outcome.credentials()).await?;
-        Ok(outcome.tokens)
-    }
-}
-
-fn launch_tokens(username: String, uuid: Uuid, access_token: String) -> LaunchAuthTokens {
-    LaunchAuthTokens {
-        username,
-        uuid: uuid.simple().to_string(),
-        access_token,
-        user_type: "msa".to_owned(),
-        extra_jvm_args: Vec::new(),
+    /// 返回当前提供方是否已配置可用 Client ID（不泄露值）。
+    pub fn has_client_id(&self) -> bool {
+        self.client_id.is_some()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::token_chain::xbox_error_message;
+    use super::token_errors::xbox_error_message;
     use super::*;
     use crate::auth::tests::MockCredentials;
     use crate::error::ErrorCode;
+    use tokio_util::sync::CancellationToken;
 
     #[tokio::test]
     async fn missing_client_id_reports_configuration_guidance_before_network() {

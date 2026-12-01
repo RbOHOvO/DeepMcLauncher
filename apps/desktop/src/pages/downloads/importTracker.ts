@@ -63,7 +63,9 @@ let state: PackImportSnapshot = {
   outcome: null,
 };
 
+const freshDropMessage = "请重新拖入或选择整合包，重新读取后再导入。";
 let cancelRequested = false;
+let opGen = 0;
 const listeners = new Set<() => void>();
 
 function update(patch: Partial<PackImportSnapshot>) {
@@ -91,6 +93,8 @@ export function stemFromPath(filePath: string): string {
 }
 
 export function setManualPackPath(nextPath: string) {
+  if (state.active || state.inspecting) return;
+  ++opGen;
   update({
     path: nextPath,
     fromOsDrop: false,
@@ -102,6 +106,7 @@ export function setManualPackPath(nextPath: string) {
 }
 
 export function setCustomPackName(name: string) {
+  if (state.active || state.inspecting) return;
   update({ customName: name });
 }
 
@@ -109,25 +114,34 @@ export function clearPackOutcome() {
   if (state.outcome) update({ outcome: null });
 }
 
-export function cancelModpackImport() {
-  if (!state.active || state.active.cancelling) return;
+export function cancelModpackImport(): Promise<boolean> {
+  if (!state.active || state.active.cancelling) return Promise.resolve(false);
   cancelRequested = true;
   const { callId } = state.active;
   update({ active: { ...state.active, cancelling: true } });
-  void cancelDmcCall(callId).catch(() => false);
+  return cancelDmcCall(callId).catch(() => false);
 }
 
-/** 处理系统拖放到启动器任意界面的整合包：先预检清单展示详情，随后立即拉起导入流程。 */
+interface ExplicitImportTarget {
+  archivePath: string;
+  packName: string;
+  fromOsDrop: boolean;
+  expectedGen: number;
+}
+
+/** 处理系统拖放到启动器任意界面的整合包：预检与导入全程互斥并绑定代次，防止连续拖放串包。 */
 export async function handleDroppedModpack(filePath: string, hooks: ImportHooks): Promise<void> {
   const trimmed = filePath.trim();
   if (!trimmed || !isSupportedPackFile(trimmed)) {
     hooks.onToast("error", "仅支持拖入 .mrpack 或 .zip 格式的整合包文件。");
     return;
   }
-  if (state.active) {
-    hooks.onToast("info", `正在导入「${state.active.packName}」，请稍候完成后再拖入新的整合包。`);
+  if (state.active || state.inspecting) {
+    const busyName = state.active?.packName || state.customName || stemFromPath(state.path) || "当前整合包";
+    hooks.onToast("info", `正在处理「${busyName}」，请稍候完成后再拖入新的整合包。`);
     return;
   }
+  const gen = ++opGen;
   const fallbackName = stemFromPath(trimmed) || "导入整合包";
   update({
     path: trimmed,
@@ -139,29 +153,48 @@ export async function handleDroppedModpack(filePath: string, hooks: ImportHooks)
     outcome: null,
   });
 
+  let resolvedName = fallbackName;
   try {
     const preview = await inspectDroppedModpack(trimmed);
+    if (gen !== opGen) return;
+    resolvedName = preview.name || fallbackName;
     update({
       preview,
-      customName: preview.name || fallbackName,
+      customName: resolvedName,
       inspecting: false,
       inspectError: "",
     });
   } catch (failure) {
+    if (gen !== opGen) return;
     const msg = failure instanceof Error ? failure.message : toDmcError(failure).message;
     update({ inspecting: false, inspectError: msg });
     hooks.onToast("error", `无法识别整合包：${msg}`);
     return;
   }
 
-  await startModpackImport(hooks);
+  await startModpackImport(hooks, {
+    archivePath: trimmed,
+    packName: resolvedName,
+    fromOsDrop: true,
+    expectedGen: gen,
+  });
 }
 
-/** 启动或重试当前所选整合包的完整导入（L3 审批 → 解包覆盖 → 并发下载校验 → 安装核心）。 */
-export async function startModpackImport(hooks: ImportHooks): Promise<void> {
-  const archivePath = state.path.trim();
-  if (!archivePath || !isSupportedPackFile(archivePath) || state.active) return;
-  const packName = state.customName.trim() || state.preview?.name || stemFromPath(archivePath) || "导入整合包";
+/** 启动或重试整合包完整导入（L3 审批 → 解包覆盖 → 并发下载校验 → 安装核心）。 */
+export async function startModpackImport(hooks: ImportHooks, explicit?: ExplicitImportTarget): Promise<void> {
+  if (state.active || state.inspecting) return;
+  if (explicit && explicit.expectedGen !== opGen) return;
+  const archivePath = (explicit?.archivePath ?? state.path).trim();
+  if (!archivePath || !isSupportedPackFile(archivePath)) return;
+  const fromOsDrop = explicit?.fromOsDrop ?? state.fromOsDrop;
+  if (fromOsDrop && !state.preview) {
+    update({ inspectError: freshDropMessage });
+    return;
+  }
+  const packName = (explicit?.packName ?? state.customName).trim()
+    || state.preview?.name
+    || stemFromPath(archivePath)
+    || "导入整合包";
   const callId = `modpack_import_${crypto.randomUUID()}`;
   cancelRequested = false;
   update({
@@ -171,7 +204,7 @@ export async function startModpackImport(hooks: ImportHooks): Promise<void> {
   });
 
   try {
-    const report = state.fromOsDrop
+    const report = fromOsDrop
       ? await importDroppedModpack<ModpackImportReport>(archivePath, packName, callId)
       : await dmcCall<ModpackImportReport>(
         "instance.import",
@@ -193,8 +226,9 @@ export async function startModpackImport(hooks: ImportHooks): Promise<void> {
       update({ outcome: { status: "cancelled", message } });
       hooks.onToast("info", message);
     } else if (err.code === "APPROVAL_DENIED" || err.code === "APPROVAL_TIMEOUT") {
-      // 用户在 L3 弹窗暂缓确认时，保留已预检好的整合包卡片，可改名后随时手动点导入。
-      hooks.onToast("info", "已暂缓导入，可在页面修改版本名后重新点击「开始导入整合包」。");
+      hooks.onToast("info", fromOsDrop
+        ? `已暂缓导入。${freshDropMessage}`
+        : "已暂缓导入，可在页面修改版本名后重新点击「开始导入整合包」。");
     } else {
       const message = err.message || "整合包导入失败。";
       update({ outcome: { status: "error", message } });
@@ -202,6 +236,9 @@ export async function startModpackImport(hooks: ImportHooks): Promise<void> {
     }
   } finally {
     cancelRequested = false;
-    update({ active: null });
+    update({
+      active: null,
+      ...(fromOsDrop && { preview: null, inspectError: state.outcome?.status === "done" ? "" : freshDropMessage }),
+    });
   }
 }

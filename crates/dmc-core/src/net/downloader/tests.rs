@@ -387,6 +387,15 @@ async fn part_file_resumes_with_http_206_partial_content() {
 
 #[tokio::test]
 async fn hot_disabling_bmclapi_mid_download_switches_to_official_without_dropping_task() {
+    check_hot_disable(false).await;
+}
+
+#[tokio::test]
+async fn hot_disabling_explicit_pack_url_cancels_the_stream_and_resumes_on_official_url() {
+    check_hot_disable(true).await;
+}
+
+async fn check_hot_disable(explicit_pack_urls: bool) {
     let chunk_size = 8 * 1024;
     let total_chunks = 8;
     let full_data: Arc<Vec<u8>> = Arc::new(
@@ -453,19 +462,40 @@ async fn hot_disabling_bmclapi_mid_download_switches_to_official_without_droppin
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let dest = tmp.path().join("stream.jar");
+    let official_url = format!("{off_base}/stream.jar");
     let item = DownloadItem {
-        url: format!("{off_base}/stream.jar"),
-        asset_kind: AssetKind::Library,
+        url: if explicit_pack_urls {
+            format!("{bmcl_base}/stream.jar")
+        } else {
+            official_url.clone()
+        },
+        asset_kind: AssetKind::Mod,
         dest_path: dest.clone(),
         hash: Some(HashSpec::Sha256(sha256_hex(&full_data))),
         expected_size: Some(full_data.len() as u64),
-        allow_mirrors: true,
+        allow_mirrors: !explicit_pack_urls,
+    };
+    let plan = DownloadPlan {
+        item,
+        fallback_urls: if explicit_pack_urls {
+            vec![official_url]
+        } else {
+            Vec::new()
+        },
+        sha512: explicit_pack_urls.then(|| hex::encode(sha2::Sha512::digest(&full_data[..]))),
     };
 
     let dl_clone = downloader.clone();
     let dl_task = tokio::spawn(async move {
         dl_clone
-            .download_one("task_hot_switch", item, CancellationToken::new())
+            .download_plans(
+                "task_hot_switch".into(),
+                "mod.jar".into(),
+                None,
+                None,
+                vec![plan],
+                CancellationToken::new(),
+            )
             .await
     });
 
@@ -639,7 +669,7 @@ async fn progress_events_are_throttled_at_100ms_intervals_without_chunk_flooding
     while let Ok(env) = rx.try_recv() {
         if env.topic == TOPIC_TASK_PROGRESS_BATCH {
             let parsed: TaskProgressBatch =
-                serde_json::from_value(env.payload).expect("valid TaskProgressBatch");
+                serde_json::from_value(env.payload.clone()).expect("valid TaskProgressBatch");
             received_batches.push(parsed);
         }
     }
@@ -808,6 +838,71 @@ async fn allow_mirrors_false_never_uses_bmclapi_even_when_official_fails() {
     off_srv.abort();
 }
 
+#[tokio::test]
+async fn download_one_with_call_id_uses_canonical_label_and_unique_task_ids() {
+    let payload = b"mod-jar-bytes".to_vec();
+    let app = Router::new().route(
+        "/mod.jar",
+        get({
+            let body = payload.clone();
+            move || {
+                let body = body.clone();
+                async move { body }
+            }
+        }),
+    );
+    let (addr, srv) = spawn_router(app).await;
+    let registry = Arc::new(MirrorRegistry::empty());
+    registry.register(Arc::new(MojangOfficialMirror::new(10, 4)), true);
+    let bus = EventBus::default();
+    let mut rx = bus.subscribe();
+    let downloader =
+        MultiSourceDownloader::with_defaults(NetClient::default(), registry, Some(bus));
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    for (idx, cid) in [(1_u8, "call-mod-1"), (2_u8, "call-mod-2")] {
+        let item = DownloadItem {
+            url: format!("http://{addr}/mod.jar"),
+            asset_kind: AssetKind::Mod,
+            dest_path: tmp.path().join(format!("mod_01TEMP{idx}.jar")),
+            hash: None,
+            expected_size: Some(payload.len() as u64),
+            allow_mirrors: false,
+        };
+        downloader
+            .download_one_with_call_id(
+                "mod.install",
+                Some(cid.to_string()),
+                item,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("download_one_with_call_id");
+    }
+
+    let mut seen_ids = std::collections::BTreeSet::new();
+    let mut seen_calls = std::collections::BTreeSet::new();
+    while let Ok(Ok(env)) = tokio::time::timeout(Duration::from_millis(50), rx.recv()).await {
+        if env.topic == TOPIC_TASK_PROGRESS_BATCH {
+            let batch: TaskProgressBatch = serde_json::from_value(env.payload.clone()).unwrap();
+            for t in batch.tasks {
+                assert_eq!(t.label, "mod.install", "must never expose temp filename");
+                seen_ids.insert(t.task_id);
+                if let Some(c) = t.call_id {
+                    seen_calls.insert(c);
+                }
+            }
+        }
+    }
+    assert_eq!(
+        seen_ids.len(),
+        2,
+        "concurrent mod.install tasks must have distinct task_ids"
+    );
+    assert!(seen_calls.contains("call-mod-1") && seen_calls.contains("call-mod-2"));
+    srv.abort();
+}
+
 async fn wait_for_part_bytes(destination: &Path, min_bytes: u64) {
     let checkpoint = part_path_for(destination);
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -865,4 +960,174 @@ fn async_stream_chunks(
             ))
         }
     })
+}
+
+#[tokio::test]
+async fn pack_redirect_to_disabled_provider_advances_without_opening_mirror_connection() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let mirror_hits = Arc::clone(&hits);
+    let mirror = Router::new().route(
+        "/mod.jar",
+        get(move || {
+            mirror_hits.fetch_add(1, Ordering::Relaxed);
+            async { "same bytes" }
+        }),
+    );
+    let (bmcl_addr, mirror_server) = spawn_router(mirror).await;
+    let bmcl = format!("http://{bmcl_addr}");
+    let location = format!("{bmcl}/mod.jar");
+    let official = Router::new()
+        .route(
+            "/redirect",
+            get(move || {
+                let location = location.clone();
+                async move { (AxumStatus::FOUND, [(header::LOCATION, location)]) }
+            }),
+        )
+        .route("/fallback", get(|| async { "same bytes" }));
+    let (official_addr, official_server) = spawn_router(official).await;
+    let registry = Arc::new(MirrorRegistry::empty());
+    registry.register(
+        Arc::new(BmclapiMirror::default().with_base_url(bmcl)),
+        false,
+    );
+    registry.register(Arc::new(MojangOfficialMirror::default()), true);
+    let downloader = MultiSourceDownloader::with_defaults(NetClient::default(), registry, None);
+    let temp = tempfile::tempdir().unwrap();
+    for (i, enabled) in [false, true].into_iter().enumerate() {
+        downloader.set_mirror_enabled("bmclapi", enabled);
+        let dest = temp.path().join(format!("{i}.jar"));
+        let plan = DownloadPlan {
+            item: DownloadItem {
+                url: format!("http://{official_addr}/redirect"),
+                dest_path: dest.clone(),
+                asset_kind: AssetKind::Mod,
+                hash: None,
+                expected_size: Some(10),
+                allow_mirrors: false,
+            },
+            fallback_urls: vec![format!("http://{official_addr}/fallback")],
+            sha512: Some(hex::encode(sha2::Sha512::digest(b"same bytes"))),
+        };
+        downloader
+            .download_plans(
+                "pack".into(),
+                "pack".into(),
+                None,
+                None,
+                vec![plan],
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fs::read(&dest).await.unwrap(), b"same bytes");
+        assert_eq!(hits.load(Ordering::Relaxed), i);
+    }
+    mirror_server.abort();
+    official_server.abort();
+}
+
+#[tokio::test]
+async fn bad_resumed_digest_retries_once_without_range_on_same_mirror() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let seen = requests.clone();
+    let router = Router::new().route(
+        "/file",
+        get(move |headers: HeaderMap| {
+            let seen = seen.clone();
+            async move {
+                seen.lock().await.push(headers.get(header::RANGE).cloned());
+                serve_range_bytes(b"fresh-file", &headers)
+            }
+        }),
+    );
+    let (addr, server) = spawn_router(router).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let dest = tmp.path().join("file.jar");
+    let part = part_path_for(&dest);
+    fs::create_dir(part.parent().unwrap()).await.unwrap();
+    fs::write(&part, b"bad").await.unwrap();
+    let registry = Arc::new(MirrorRegistry::empty());
+    registry.register(Arc::new(MojangOfficialMirror::default()), true);
+    let downloader = MultiSourceDownloader::with_defaults(NetClient::default(), registry, None);
+    let item = DownloadItem {
+        url: format!("http://{addr}/file"),
+        asset_kind: AssetKind::Library,
+        dest_path: dest.clone(),
+        hash: Some(HashSpec::Sha256(sha256_hex(b"fresh-file"))),
+        expected_size: Some(10),
+        allow_mirrors: true,
+    };
+    downloader
+        .download_one("recover", item, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        *requests.lock().await,
+        [Some("bytes=3-".parse().unwrap()), None]
+    );
+    assert_eq!(fs::read(dest).await.unwrap(), b"fresh-file");
+    assert!(!part.exists());
+    server.abort();
+}
+
+#[tokio::test]
+async fn resizing_gate_keeps_outstanding_permits_charged() {
+    use futures_util::FutureExt;
+    let gate = super::gate::TransferGate::new(2);
+    let first = gate.acquire().await;
+    let second = gate.acquire().await;
+    gate.set_limit(2);
+    assert!(gate.acquire().now_or_never().is_none());
+    gate.set_limit(1);
+    drop(second);
+    assert!(gate.acquire().now_or_never().is_none());
+    gate.set_limit(3);
+    let third = gate.acquire().await;
+    let fourth = gate.acquire().await;
+    assert!(gate.acquire().now_or_never().is_none());
+    drop((first, third, fourth));
+}
+
+#[tokio::test]
+async fn dropping_a_blocked_download_stops_progress_broadcast() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dest = tmp.path().join("blocked.jar");
+    let target = staging::bind_destination(&dest).await.unwrap();
+    let cancel = CancellationToken::new();
+    let _held = staging::lock_destination(&target, &cancel, &cancel)
+        .await
+        .unwrap();
+    let bus = EventBus::new(16);
+    let mut events = bus.subscribe();
+    let downloader = MultiSourceDownloader::new(
+        NetClient::default(),
+        Arc::new(MirrorRegistry::empty()),
+        Some(bus),
+        DownloaderConfig {
+            progress_interval: Duration::from_millis(10),
+            ..Default::default()
+        },
+    );
+    let item = DownloadItem {
+        url: "https://example.org/file".into(),
+        asset_kind: AssetKind::Library,
+        dest_path: dest,
+        hash: None,
+        expected_size: None,
+        allow_mirrors: true,
+    };
+    let task = tokio::spawn(async move { downloader.download_one("blocked", item, cancel).await });
+    tokio::time::timeout(Duration::from_secs(2), events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    while events.try_recv().is_ok() {}
+    // The ticker either releases its last sender or stops sending frames.
+    assert!(!matches!(
+        tokio::time::timeout(Duration::from_millis(80), events.recv()).await,
+        Ok(Ok(_))
+    ));
 }

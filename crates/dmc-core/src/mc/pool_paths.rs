@@ -1,5 +1,6 @@
 //! 共享池路径校验，统一约束远端清单、缓存及加载器生成的文件路径。
 
+use std::borrow::Cow;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
@@ -144,7 +145,8 @@ impl SharedPool {
     }
 }
 
-fn valid_segment(part: &str) -> bool {
+/// Whether a single file name is portable and safe to append on Windows.
+pub(crate) fn valid_segment(part: &str) -> bool {
     let stem = part.split('.').next().unwrap_or_default().trim_end();
     let upper = stem.to_ascii_uppercase();
     let numbered_device = upper
@@ -192,11 +194,15 @@ fn check_entry(path: &Path, directory: bool) -> DmcResult<()> {
 }
 
 /// 校验资源对象 SHA-1，并返回规范的小写表示。
-pub(super) fn normalize_asset_hash(sha1_hash: &str) -> DmcResult<String> {
+pub(super) fn normalize_asset_hash(sha1_hash: &str) -> DmcResult<Cow<'_, str>> {
     if sha1_hash.len() != 40 || !sha1_hash.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(DmcError::invalid_params(
             "资源 SHA-1 必须为 40 位十六进制。",
         ));
     }
-    Ok(sha1_hash.to_ascii_lowercase())
+    if sha1_hash.bytes().any(|b| b.is_ascii_uppercase()) {
+        Ok(Cow::Owned(sha1_hash.to_ascii_lowercase()))
+    } else {
+        Ok(Cow::Borrowed(sha1_hash))
+    }
 }

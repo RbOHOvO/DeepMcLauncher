@@ -688,3 +688,44 @@ async fn mod_install_executes_5_step_transaction_on_formal_instance_and_isolates
     );
     server.abort();
 }
+
+#[tokio::test]
+async fn curseforge_api_key_commands_encrypt_redact_and_never_echo_plaintext() {
+    let (_tmp, dispatcher) = fixture(DispatchChannel::DesktopUi);
+    let initial = call(&dispatcher, "content.curseforge_key_status", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(initial, json!({ "has_api_key": false }));
+
+    let fake_key = "$2a$10$FakeUnitTestCurseForgeKeyValueForRedactionCheck000";
+    let saved = call(
+        &dispatcher,
+        "content.set_curseforge_api_key",
+        json!({ "api_key": fake_key }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(saved, json!({ "has_api_key": true }));
+    assert!(!saved.to_string().contains(fake_key));
+
+    let status = call(&dispatcher, "content.curseforge_key_status", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(status, json!({ "has_api_key": true }));
+    assert!(!status.to_string().contains(fake_key));
+
+    // 密钥已登记至 Redactor（标签 api_key），任何出口错误都不会泄露明文。
+    let probe = call(&dispatcher, fake_key, json!({})).await.unwrap_err();
+    assert!(!probe.message.contains(fake_key));
+    assert!(probe.message.contains("<REDACTED:api_key>"));
+
+    // 清除密钥后恢复未配置状态。
+    let cleared = call(
+        &dispatcher,
+        "content.set_curseforge_api_key",
+        json!({ "api_key": null }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(cleared, json!({ "has_api_key": false }));
+}

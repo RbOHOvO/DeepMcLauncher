@@ -136,6 +136,8 @@ impl AuthProvider for MarkerProvider {
             uuid: account.uuid.clone(),
             access_token: self.1.to_owned(),
             user_type: self.1.to_owned(),
+            xuid: None,
+            client_id: None,
             extra_jvm_args: Vec::new(),
         })
     }

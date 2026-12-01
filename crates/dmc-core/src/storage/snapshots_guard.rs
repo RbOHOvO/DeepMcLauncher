@@ -5,11 +5,13 @@ use std::path::Path;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
 
 use super::{
     current_sha, inspect_sources, instance_config, instance_id_at, load_snapshot, require_idle,
     scan_files, target, DownloadStage, InstanceLockManager, SnapshotManager, SnapshotManifest,
-    TrashStore, CONFIG_DIRS, CONFIG_FILES, INSTANCE, MAX_CONFIG_BYTES, PACK_DIRS,
+    TrashStore, CONFIG_DIRS, CONFIG_FILES, INSTANCE, MAX_CONFIG_BYTES, METADATA_ONLY_SCHEMA,
+    PACK_DIRS,
 };
 use crate::{DmcError, DmcResult};
 
@@ -76,7 +78,9 @@ impl SnapshotManager {
         }) {
             return Ok(false);
         }
-        let present = if manifest.schema_version == 1 {
+        let present = if manifest.schema_version == METADATA_ONLY_SCHEMA {
+            vec![INSTANCE.to_owned()]
+        } else if manifest.schema_version == 1 {
             scan_files(
                 root,
                 &["mods", "config", "defaultconfigs"],
@@ -110,6 +114,55 @@ impl SnapshotManager {
         Ok(true)
     }
 
+    /// Reject stale undo requests under the same write lock used to restore the snapshot.
+    pub async fn rollback_snapshot_checked(
+        &self,
+        root: &Path,
+        instance_id: &str,
+        snapshot_id: &str,
+        trash: &TrashStore,
+        skip_missing: bool,
+        expected_rev: Option<u64>,
+    ) -> DmcResult<()> {
+        self.rollback_cancellable(
+            root,
+            instance_id,
+            snapshot_id,
+            trash,
+            skip_missing,
+            expected_rev,
+            CancellationToken::new(),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// Return the exact paths omitted from a committed rollback.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn rollback_cancellable(
+        &self,
+        root: &Path,
+        instance_id: &str,
+        snapshot_id: &str,
+        trash: &TrashStore,
+        skip_missing: bool,
+        expected_rev: Option<u64>,
+        cancel: CancellationToken,
+    ) -> DmcResult<Vec<String>> {
+        self.rollback_with_conditions(
+            root,
+            instance_id,
+            snapshot_id,
+            trash,
+            skip_missing,
+            expected_rev,
+            cancel,
+            |_| Ok(true),
+        )
+        .await
+        .map(|(_, skipped)| skipped)
+    }
+
     /// 在同一写锁内检查前置条件，在提交前复核，并推进实例修订号。
     ///
     /// 守卫必须为只读操作，且不得尝试重新获取同一实例写锁。
@@ -122,9 +175,37 @@ impl SnapshotManager {
         skip_missing: bool,
         verify_under_lock: impl Fn(&Path) -> DmcResult<bool> + Send + 'static,
     ) -> DmcResult<GuardedRollbackOutcome> {
-        let guard = InstanceLockManager
-            .acquire_for_write(instance_id, trash.db())
-            .await?;
+        self.rollback_with_conditions(
+            root,
+            instance_id,
+            snapshot_id,
+            trash,
+            skip_missing,
+            None,
+            CancellationToken::new(),
+            verify_under_lock,
+        )
+        .await
+        .map(|(outcome, _)| outcome)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn rollback_with_conditions(
+        &self,
+        root: &Path,
+        instance_id: &str,
+        snapshot_id: &str,
+        trash: &TrashStore,
+        skip_missing: bool,
+        expected_rev: Option<u64>,
+        cancel: CancellationToken,
+        verify_under_lock: impl Fn(&Path) -> DmcResult<bool> + Send + 'static,
+    ) -> DmcResult<(GuardedRollbackOutcome, Vec<String>)> {
+        let guard = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(DmcError::cancelled("Snapshot rollback cancelled")),
+            result = InstanceLockManager.acquire_for_write(instance_id, trash.db()) => result?,
+        };
         let root = root.to_owned();
         let id = instance_id.to_owned();
         let snapshot_id = snapshot_id.to_owned();
@@ -135,6 +216,10 @@ impl SnapshotManager {
             require_idle(&check_root)?;
             if check_id != instance_id_at(&check_root)? {
                 return Err(DmcError::invalid_params("Instance id mismatch"));
+            }
+            if expected_rev.is_some() {
+                let current = target(&check_root, INSTANCE, false)?.read(MAX_CONFIG_BYTES)?;
+                require_revision(instance_config(&current, &check_id)?.0, expected_rev)?;
             }
             if !verify_under_lock(&check_root)? {
                 return Ok(None);
@@ -163,7 +248,7 @@ impl SnapshotManager {
         .await
         .map_err(join_error)??;
         let Some((guard, lease, verify_under_lock, manifest, configs, preflight)) = prepared else {
-            return Ok(GuardedRollbackOutcome::GuardRejected);
+            return Ok((GuardedRollbackOutcome::GuardRejected, vec![]));
         };
         let staged = DownloadStage::download_sources(
             self.downloader.as_ref(),
@@ -171,6 +256,7 @@ impl SnapshotManager {
             &root,
             &manifest,
             &preflight,
+            cancel.clone(),
         )
         .await?;
         let manager = self.clone();
@@ -180,7 +266,7 @@ impl SnapshotManager {
             require_idle(&root)?;
             let preflight = inspect_sources(&root, &manifest, &trash, manager.db.as_deref())?;
             if !verify_under_lock(&root)? {
-                return Ok(GuardedRollbackOutcome::GuardRejected);
+                return Ok((GuardedRollbackOutcome::GuardRejected, vec![]));
             }
             preflight.require_sources(skip_missing)?;
             manager.commit_rollback(
@@ -191,18 +277,36 @@ impl SnapshotManager {
                 &preflight,
                 &trash,
                 staged.as_ref(),
+                expected_rev,
+                &cancel,
             )?;
-            Ok(GuardedRollbackOutcome::RolledBack)
+            Ok((
+                GuardedRollbackOutcome::RolledBack,
+                preflight.missing_local_files,
+            ))
         })
         .await
         .map_err(join_error)?
     }
 }
 
+pub(super) fn require_revision(current: u64, expected: Option<u64>) -> DmcResult<()> {
+    if expected.is_some_and(|rev| rev != current) {
+        return Err(DmcError::new(
+            crate::ErrorCode::CloneBaseConflict,
+            "Instance revision changed before rollback",
+        ));
+    }
+    Ok(())
+}
+
 /// 判断该版本的清单是否能证明指定路径原本不存在。
 pub(super) fn tracks_absence(schema_version: u32, rel: &str) -> bool {
     use super::{mod_path, pack_path};
     use crate::storage::snapshot_budget::config_path;
+    if schema_version == METADATA_ONLY_SCHEMA {
+        return false;
+    }
     mod_path(rel)
         || (config_path(rel)
             && (schema_version >= 2 || (rel != ".dmc/PROJECT.md" && !rel.starts_with("kubejs/"))))

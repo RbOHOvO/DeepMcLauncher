@@ -425,6 +425,44 @@ fn pool_fast_path_rejects_replaced_intermediate_library_directory() {
         true
     ));
     assert!(!verify_file_integrity(&dest, Some(3), Some(&digest), true));
+    assert!(!pool.verify_file(&dest, Some(3), Some(&digest), true));
+
+    // Red-team `#140`: Maven coordinate containing a `"pool"` segment (`org_link/pool/1.0/a.jar`)
+    // beneath an intermediate symlink `org_link -> outside` MUST return `false` for both `pool.verify_file` and `verify_file_integrity`!
+    let outside_nested_pool = moved.join("pool/1.0");
+    fs::create_dir_all(&outside_nested_pool).unwrap();
+    fs::write(outside_nested_pool.join("a.jar"), b"jar").unwrap();
+    let tricky_dest = pool.library_path("org_link/pool/1.0/a.jar").unwrap();
+    symlink(&moved, pool.libraries_dir().join("org_link")).unwrap();
+    assert_eq!(
+        pool.library_path("org_link/pool/1.0/a.jar")
+            .unwrap_err()
+            .code,
+        crate::ErrorCode::SandboxViolation
+    );
+    assert!(!pool.verify_file(&tricky_dest, Some(3), Some(&digest), true));
+    assert!(!verify_file_integrity(
+        &tricky_dest,
+        Some(3),
+        Some(&digest),
+        true
+    ));
+
+    // Also verify `#137-2` compatibility: when `<DataRoot>` itself sits behind a symlinked mount,
+    // `mounted_pool.verify_file` accepts genuine pool files and still rejects `org_link/pool/1.0/a.jar`.
+    let real_jar = pool.library_path("com/valid/pool/1.0/ok.jar").unwrap();
+    fs::create_dir_all(real_jar.parent().unwrap()).unwrap();
+    fs::write(&real_jar, b"jar").unwrap();
+    let mount_holder = tempfile::tempdir().unwrap();
+    let mounted_data_root = mount_holder.path().join("mounted_data");
+    symlink(temp.path(), &mounted_data_root).unwrap();
+    let mounted_pool = super::SharedPool::from_data_root(&mounted_data_root);
+    let mounted_ok = mounted_pool
+        .library_path("com/valid/pool/1.0/ok.jar")
+        .unwrap();
+    assert!(mounted_pool.verify_file(&mounted_ok, Some(3), Some(&digest), true));
+    let mounted_tricky = mounted_pool.libraries_dir().join("org_link/pool/1.0/a.jar");
+    assert!(!mounted_pool.verify_file(&mounted_tricky, Some(3), Some(&digest), true));
 }
 
 #[test]
@@ -459,6 +497,14 @@ fn large_fast_pool_scan_matches_sequential_order_and_rejects_symlinks() {
         );
         index.objects.extend(small.objects);
     }
+    // An alias of asset-15 must reuse its lowercase digest and retain its first size.
+    index.objects.insert(
+        "duplicate".into(),
+        AssetObject {
+            hash: format!("{:040X}", 15),
+            size: 2,
+        },
+    );
     let scanned = pool
         .collect_missing_files(&version, &[], Some(&index), &ctx, false)
         .unwrap();

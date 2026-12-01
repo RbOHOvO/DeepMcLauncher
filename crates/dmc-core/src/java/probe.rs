@@ -1,5 +1,12 @@
-//! 本机与 `<DataRoot>/pool/runtimes/` 公共池 64 位 Java 并发扫描、Homebrew 关键词预滤及版本解析。
-//! 磁盘遍历走 `spawn_blocking`，探测限流 4 并发 + 5 秒超时 + `.kill_on_drop(true)`，自动丢弃 32 位 JVM。
+//! 本机与 `<DataRoot>/pool/runtimes/` 公共池 64 位 Java 并发扫描、Homebrew 关键词预滤。
+//! 磁盘遍历走 `spawn_blocking`，探测限流 4 并发 + 15 秒超时 + `.kill_on_drop(true)`，自动丢弃 32 位 JVM。
+
+mod version_output;
+
+/// JVM 探测输出的解析接口。
+pub use version_output::{
+    parse_java_major_from_version_str, parse_java_version_output, ParsedJavaVersion,
+};
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -12,12 +19,16 @@ use tokio::process::Command;
 use crate::error::{DmcError, DmcResult};
 use crate::java::archive::collect_java_binaries_under;
 use crate::java::matcher::compare_java_version_strings;
-use crate::types::{JavaRuntimeInfo, TargetArch};
+use crate::types::JavaRuntimeInfo;
 
 /// 兼容运行时探测模块的宿主平台入口。
 pub use super::platform::{
     detect_rosetta_status, HostOs, HostPlatform, RosettaStatus, ROSETTA_INSTALL_CMD,
 };
+
+#[cfg(windows)]
+#[path = "windows_roots.rs"]
+mod windows_roots;
 
 const PROBE_CONCURRENCY: usize = 4;
 
@@ -38,179 +49,7 @@ const HOMEBREW_JAVA_KEYWORDS: &[&str] = &[
     "sapmachine",
 ];
 
-/// 从 `java -version` / `-XshowSettings:properties` 解析出的主版本、完整版本、64 位架构与发行商。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParsedJavaVersion {
-    /// 解析得到的 Java 主版本。
-    pub major_version: u32,
-    /// 完整的 Java 版本字符串。
-    pub full_version: String,
-    /// 探测到的 JVM 架构。
-    pub arch: Option<TargetArch>,
-    /// Java 运行时厂商。
-    pub vendor: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ArchClassification {
-    Supported(TargetArch),
-    Unsupported32Bit,
-    Unknown,
-}
-
-/// 从 Java 版本字符串提取主版本号（兼容旧式 `"1.8.0_412"` 与 JEP 223/322 `"17.0.12"`、`"25.0.1"`）。
-pub fn parse_java_major_from_version_str(version: &str) -> Option<u32> {
-    let trimmed = version.trim().trim_matches('"');
-    if trimmed.is_empty() {
-        return None;
-    }
-
-    // Java 8 及更早采用 `1.x` 编号（例如 `"1.8.0_412"` -> `8`）。
-    if let Some(rest) = trimmed.strip_prefix("1.") {
-        let minor_part = rest.split(['.', '_', '-', '+']).next()?;
-        return minor_part.parse::<u32>().ok().filter(|&v| v > 0);
-    }
-
-    // Java 9+ 采用现代 JEP 223/322 主版本前缀（例如 `"21.0.5"`、`"25-ea"`、`"29.0.1"`）。
-    let major_part = trimmed.split(['.', '_', '-', '+']).next()?;
-    major_part.parse::<u32>().ok().filter(|&v| v > 0)
-}
-
-/// 解析 `java -version` / `-XshowSettings:properties` 输出：显式丢弃 32 位 JVM 防大内存崩溃，
-/// 并优先识别具体发行商（如 `Temurin`/`Zulu`）而非首行笼统的 `OpenJDK`。
-pub fn parse_java_version_output(output: &str) -> Option<ParsedJavaVersion> {
-    let mut full_version: Option<String> = None;
-    let mut arch: Option<TargetArch> = None;
-    let mut saw_32bit = false;
-    let mut prop_vendor: Option<String> = None;
-    let mut specific_vendor: Option<&'static str> = None;
-    let mut generic_openjdk = false;
-
-    for raw_line in output.lines() {
-        let line = raw_line.trim();
-        let lower = line.to_ascii_lowercase();
-
-        if let Some(val) = line.strip_prefix("java.version =") {
-            let v = val.trim().to_string();
-            if !v.is_empty() {
-                full_version = Some(v);
-            }
-            continue;
-        }
-        if let Some(val) = line.strip_prefix("os.arch =") {
-            match classify_arch_token(val.trim()) {
-                ArchClassification::Supported(a) => arch = Some(a),
-                ArchClassification::Unsupported32Bit => saw_32bit = true,
-                ArchClassification::Unknown => {}
-            }
-            continue;
-        }
-        if let Some(val) = line.strip_prefix("sun.arch.data.model =") {
-            if val.trim() == "32" {
-                saw_32bit = true;
-            }
-            continue;
-        }
-        if let Some(val) = line.strip_prefix("java.vendor =") {
-            let v = val.trim().to_string();
-            if !v.is_empty() {
-                prop_vendor = Some(v);
-            }
-            continue;
-        }
-
-        if full_version.is_none() && lower.contains("version \"") {
-            if let Some(start) = line.find('"') {
-                let after = &line[start + 1..];
-                if let Some(end) = after.find('"') {
-                    let candidate = &after[..end];
-                    if parse_java_major_from_version_str(candidate).is_some() {
-                        full_version = Some(candidate.to_string());
-                    }
-                }
-            }
-        }
-
-        if lower.contains("32-bit") {
-            saw_32bit = true;
-        }
-        if arch.is_none() {
-            if lower.contains("aarch64") || lower.contains("arm64") {
-                arch = Some(TargetArch::Arm64);
-            } else if lower.contains("x86_64") || lower.contains("amd64") || lower.contains("x64") {
-                arch = Some(TargetArch::X86_64);
-            }
-        }
-
-        if specific_vendor.is_none() {
-            specific_vendor = detect_specific_vendor(&lower);
-        }
-        if lower.contains("openjdk") {
-            generic_openjdk = true;
-        }
-    }
-
-    if saw_32bit {
-        return None;
-    }
-
-    let full_version = full_version?;
-    let major_version = parse_java_major_from_version_str(&full_version)?;
-
-    let vendor = match prop_vendor {
-        Some(v) if !v.eq_ignore_ascii_case("openjdk") && !v.eq_ignore_ascii_case("n/a") => v,
-        _ => specific_vendor
-            .map(str::to_string)
-            .or_else(|| generic_openjdk.then(|| "OpenJDK".to_string()))
-            .or(prop_vendor)
-            .unwrap_or_else(|| "Unknown".to_string()),
-    };
-
-    Some(ParsedJavaVersion {
-        major_version,
-        full_version,
-        arch,
-        vendor,
-    })
-}
-
-fn detect_specific_vendor(lower: &str) -> Option<&'static str> {
-    if lower.contains("temurin") || lower.contains("adoptium") {
-        Some("Eclipse Adoptium")
-    } else if lower.contains("zulu") || lower.contains("azul") {
-        Some("Azul Zulu")
-    } else if lower.contains("liberica") || lower.contains("bellsoft") {
-        Some("BellSoft Liberica")
-    } else if lower.contains("microsoft") {
-        Some("Microsoft")
-    } else if lower.contains("graalvm") {
-        Some("GraalVM")
-    } else if lower.contains("corretto") {
-        Some("Amazon Corretto")
-    } else if lower.contains("jetbrains") {
-        Some("JetBrains")
-    } else if lower.contains("dragonwell") {
-        Some("Alibaba Dragonwell")
-    } else if lower.contains("sapmachine") {
-        Some("SAP SapMachine")
-    } else if lower.contains("java(tm)") || lower.contains("oracle") {
-        Some("Oracle")
-    } else {
-        None
-    }
-}
-
-fn classify_arch_token(token: &str) -> ArchClassification {
-    match token.trim().to_ascii_lowercase().as_str() {
-        "aarch64" | "arm64" => ArchClassification::Supported(TargetArch::Arm64),
-        "x86_64" | "amd64" | "x64" => ArchClassification::Supported(TargetArch::X86_64),
-        "x86" | "i386" | "i486" | "i586" | "i686" | "x86_32" | "arm" | "armv7" | "armv7l"
-        | "ppc" => ArchClassification::Unsupported32Bit,
-        _ => ArchClassification::Unknown,
-    }
-}
-
-/// 探测单个 Java 可执行文件（5 秒超时 + `.kill_on_drop(true)` 防僵尸进程，Windows 附 `CREATE_NO_WINDOW` 防黑框闪现）。
+/// 探测单个 Java 可执行文件（15 秒超时兼容 Rosetta 2 首次转译 + `.kill_on_drop(true)` 防僵尸进程，Windows 附 `CREATE_NO_WINDOW` 防黑框闪现）。
 pub async fn probe_java_binary(
     java_path: &Path,
     managed_by_dmc: bool,
@@ -232,7 +71,7 @@ pub async fn probe_java_binary(
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    let output = tokio::time::timeout(Duration::from_secs(5), cmd.output())
+    let output = tokio::time::timeout(Duration::from_secs(15), cmd.output())
         .await
         .map_err(|_| {
             DmcError::internal(format!(
@@ -347,15 +186,8 @@ pub fn discover_java_candidates(data_root: Option<&Path>) -> Vec<(PathBuf, bool)
 
     #[cfg(target_os = "windows")]
     {
-        let roots = [
-            PathBuf::from(r"C:\Program Files\Java"),
-            PathBuf::from(r"C:\Program Files\Eclipse Adoptium"),
-            PathBuf::from(r"C:\Program Files\Microsoft"),
-            PathBuf::from(r"C:\Program Files\Zulu"),
-            PathBuf::from(r"C:\Program Files\BellSoft"),
-        ];
-        for root in roots {
-            for found in collect_java_binaries_under(&root, exe_name, 3, false) {
+        for (root, depth) in windows_roots::install_roots() {
+            for found in collect_java_binaries_under(&root, exe_name, depth, false) {
                 push_candidate(found, false);
             }
         }

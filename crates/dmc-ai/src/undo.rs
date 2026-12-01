@@ -31,6 +31,9 @@ pub struct TurnSnapshotRefRecord {
     pub last_rev: u64,
     /// 检测到外部写入后永久停用。
     pub interrupted_by_external_write: bool,
+    /// 该轮连续写入已成功通过一键撤回回滚。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub undone: bool,
     /// 目标相对路径的写后 SHA-256。空值表示写后不存在。
     pub target_fingerprints: BTreeMap<String, Option<String>>,
 }
@@ -72,6 +75,7 @@ impl TurnUndoTracker {
                 base_rev: before_rev,
                 last_rev: after_rev,
                 interrupted_by_external_write: before_rev.checked_add(1) != Some(after_rev),
+                undone: false,
                 target_fingerprints: fingerprints,
             }),
             Entry::Occupied(entry) => {
@@ -113,7 +117,8 @@ pub fn can_undo_turn(
     instance_busy: bool,
     has_pending_op: bool,
 ) -> bool {
-    !turn_ref.interrupted_by_external_write
+    !turn_ref.undone
+        && !turn_ref.interrupted_by_external_write
         && turn_ref.last_rev == instance_mutation_rev
         && !instance_busy
         && !has_pending_op
@@ -137,6 +142,9 @@ pub async fn execute_turn_undo(
     core: &AppCore,
     turn_ref: &mut TurnSnapshotRefRecord,
 ) -> DmcResult<TurnUndoOutcome> {
+    if turn_ref.undone {
+        return Err(DmcError::conflict("该轮改动已撤回，无需重复操作。"));
+    }
     if !check_eligibility(core, turn_ref, false).await? {
         return Ok(interrupted(turn_ref));
     }
@@ -152,7 +160,10 @@ pub async fn execute_turn_undo(
         )
         .await?;
     Ok(match outcome {
-        GuardedRollbackOutcome::RolledBack => TurnUndoOutcome::RolledBack,
+        GuardedRollbackOutcome::RolledBack => {
+            turn_ref.undone = true;
+            TurnUndoOutcome::RolledBack
+        }
         GuardedRollbackOutcome::GuardRejected => interrupted(turn_ref),
     })
 }
@@ -167,7 +178,7 @@ async fn check_eligibility(
     anchor: &TurnSnapshotRef,
     verify_files: bool,
 ) -> DmcResult<bool> {
-    if anchor.interrupted_by_external_write {
+    if anchor.undone || anchor.interrupted_by_external_write {
         return Ok(false);
     }
     let (core, anchor) = (core.clone(), anchor.clone());
@@ -224,8 +235,9 @@ fn interrupted(turn_ref: &mut TurnSnapshotRef) -> TurnUndoOutcome {
 }
 
 fn fingerprints_match(root: &Path, anchor: &TurnSnapshotRef) -> DmcResult<bool> {
+    let canonical_root = root.canonicalize()?;
     for (relative, expected) in &anchor.target_fingerprints {
-        let actual = match actual_fingerprint(root, relative) {
+        let actual = match actual_fingerprint_in(root, &canonical_root, relative) {
             Ok(actual) => actual,
             Err(err) if err.code == ErrorCode::SandboxViolation => return Ok(false),
             Err(err) => return Err(err),
@@ -245,13 +257,21 @@ fn fingerprints_match(root: &Path, anchor: &TurnSnapshotRef) -> DmcResult<bool> 
 
 /// 读取受沙盒约束的文件指纹，区分缺失与不可操作的路径。
 pub(crate) fn actual_fingerprint(root: &Path, relative: &str) -> DmcResult<Option<String>> {
+    actual_fingerprint_in(root, &root.canonicalize()?, relative)
+}
+
+fn actual_fingerprint_in(
+    root: &Path,
+    canonical_root: &Path,
+    relative: &str,
+) -> DmcResult<Option<String>> {
     let mode = if relative == "instance.toml" {
         SandboxAccessMode::CoreInternal
     } else {
         SandboxAccessMode::PlayerContent
     };
     let path = resolve_in_sandbox(root, relative, mode)?;
-    if root.canonicalize()?.join(relative) != path {
+    if canonical_root.join(relative) != path {
         return Err(DmcError::sandbox_violation("撤回目标包含链接别名"));
     }
     match fs::symlink_metadata(&path) {

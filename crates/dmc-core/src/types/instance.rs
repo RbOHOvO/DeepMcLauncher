@@ -45,10 +45,11 @@ pub enum JavaMode {
     Custom,
 }
 
-/// 实例级 JVM 内存分配模式（`Auto` 自适应系统内存，`Fixed` 固定上限）。
+/// 实例级 JVM 内存分配模式（`Global` 跟随全局默认内存，`Auto` 自适应系统内存，`Fixed` 固定上限）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum MemoryMode {
+    Global,
     #[default]
     Auto,
     Fixed,

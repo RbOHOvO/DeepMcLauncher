@@ -65,8 +65,10 @@ fn read_only(command: &str) -> bool {
             | "config.get"
             | "config.schema"
             | "mod.list"
+            | "mod.resolve_icons"
             | "content.search"
             | "content.get"
+            | "mc.preflight"
             | "jar.inspect"
             | "crash.analyze"
             | "log.read"
@@ -160,6 +162,10 @@ pub fn evaluate_risk(command: &str, target: RiskTarget<'_>) -> DmcResult<RiskLev
                         | "config.switch_data_root"
                         | "instance.import"
                         | "instance.export"
+                        | "instance.scan_external_mc"
+                        | "instance.import_external_mc"
+                        | "instance.create_shortcut"
+                        | "content.import_local"
                 )
             {
                 Ok(Critical)

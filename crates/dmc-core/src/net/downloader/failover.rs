@@ -5,32 +5,30 @@
 use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 
-use tokio::fs::File;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{DmcError, DmcResult};
 use crate::net::downloader::progress::SharedBatchMetrics;
 use crate::net::downloader::staging::{bind_destination, lock_destination, StagedDownload};
-use crate::net::downloader::transfer::AttemptOutcome;
-use crate::net::downloader::verify::{matching_destination_size, verify_staged_file};
-use crate::net::downloader::MultiSourceDownloader;
-use crate::net::mirrors::ActiveMirrorSnapshot;
+use crate::net::downloader::transfer::{AttemptError, FileProgress, MirrorAttempt};
+use crate::net::downloader::verify::{checkpoint_matches_digest, matching_destination_size};
+use crate::net::downloader::{DownloadPlan, MultiSourceDownloader};
 use crate::net::redact_url_for_diagnostics;
-use crate::types::DownloadItem;
 
 impl MultiSourceDownloader {
     /// 在目标锁内复用成品或分配唯一暂存文件，再完成多镜像下载。
     pub(crate) async fn process_single_item(
         &self,
-        item: &DownloadItem,
+        plan: &DownloadPlan,
         metrics: &SharedBatchMetrics,
         global_cancel: &CancellationToken,
         batch_stop: &CancellationToken,
     ) -> DmcResult<()> {
+        let item = &plan.item;
         let destination = bind_destination(&item.dest_path).await?;
         let _guard = lock_destination(&destination, global_cancel, batch_stop).await?;
 
-        if let Some(len) = matching_destination_size(destination.clone(), item).await? {
+        if let Some(len) = matching_destination_size(destination.clone(), plan).await? {
             if item.expected_size.is_none() {
                 metrics.total_bytes.fetch_add(len, Ordering::Relaxed);
             }
@@ -43,12 +41,7 @@ impl MultiSourceDownloader {
         let mut staged = StagedDownload::begin(destination.clone(), item.expected_size).await?;
         let resumed = staged.file.metadata().await?.len();
         metrics.add_completed_bytes(resumed);
-        if resumed > 0
-            && item.hash.is_some()
-            && verify_staged_file(item, &staged.file, resumed, None)
-                .await
-                .unwrap_or(false)
-        {
+        if resumed > 0 && checkpoint_matches_digest(plan, &staged.file, resumed).await {
             staged.finish(Some(destination), false).await?;
             if item.expected_size.is_none() {
                 metrics.total_bytes.fetch_add(resumed, Ordering::Relaxed);
@@ -59,8 +52,8 @@ impl MultiSourceDownloader {
 
         let result = self
             .try_mirrors(
-                item,
-                &mut staged.file,
+                plan,
+                &mut staged,
                 metrics,
                 resumed,
                 global_cancel,
@@ -87,15 +80,20 @@ impl MultiSourceDownloader {
 
     async fn try_mirrors(
         &self,
-        item: &DownloadItem,
-        staged: &mut File,
+        plan: &DownloadPlan,
+        staged: &mut StagedDownload,
         metrics: &SharedBatchMetrics,
-        mut accounted_bytes: u64,
+        accounted_bytes: u64,
         global_cancel: &CancellationToken,
         batch_stop: &CancellationToken,
     ) -> DmcResult<()> {
-        let mut added_dynamic_total = false;
-        let mut failed_mirrors: HashSet<&'static str> = HashSet::new();
+        let item = &plan.item;
+        let mut progress = FileProgress {
+            metrics,
+            accounted_bytes,
+            inferred_total: 0,
+        };
+        let mut attempted = HashSet::new();
         let mut had_non_official_interruption = false;
         let mut last_error: Option<DmcError> = None;
 
@@ -120,7 +118,7 @@ impl MultiSourceDownloader {
             }
 
             let Some((mirror_snap, target_url)) =
-                self.select_candidate_mirror(item, &active, &failed_mirrors)
+                plan.next_candidate(&self.mirrors, &active, &attempted)
             else {
                 return Err(last_error.unwrap_or_else(|| {
                     DmcError::network(format!(
@@ -133,21 +131,16 @@ impl MultiSourceDownloader {
             let mirror_id = mirror_snap.mirror.id();
             let is_official = mirror_snap.mirror.is_official();
 
-            match self
-                .attempt_on_mirror(
-                    item,
-                    staged,
-                    &target_url,
-                    &mirror_snap,
-                    metrics,
-                    &mut accounted_bytes,
-                    &mut added_dynamic_total,
-                    global_cancel,
-                    batch_stop,
-                )
-                .await
-            {
-                AttemptOutcome::Downloaded => {
+            let attempt = MirrorAttempt {
+                downloader: self,
+                plan,
+                target_url: &target_url,
+                mirror: &mirror_snap,
+                global_cancel,
+                batch_stop,
+            };
+            match attempt.download(staged, &mut progress).await {
+                Ok(()) => {
                     if is_official && had_non_official_interruption {
                         metrics
                             .fallback_to_official_count
@@ -155,15 +148,16 @@ impl MultiSourceDownloader {
                     }
                     return Ok(());
                 }
-                AttemptOutcome::MirrorDisabled => {
+                Err(AttemptError::MirrorDisabled) => {
+                    attempted.insert((mirror_id, target_url));
                     if !is_official {
                         had_non_official_interruption = true;
                     }
                 }
-                AttemptOutcome::GlobalCancelled => {
+                Err(AttemptError::GlobalCancelled) => {
                     return Err(DmcError::cancelled("Download cancelled by caller."));
                 }
-                AttemptOutcome::BatchStopped => {
+                Err(AttemptError::BatchStopped) => {
                     if !self.mirrors.has_any_active_mirror() {
                         return Err(DmcError::paused_no_mirror(
                             "All download mirrors are disabled.",
@@ -171,7 +165,7 @@ impl MultiSourceDownloader {
                     }
                     return Err(DmcError::cancelled("Batch download stopped."));
                 }
-                AttemptOutcome::UpstreamFailed(err) => {
+                Err(AttemptError::UpstreamFailed(err)) => {
                     if !is_official {
                         had_non_official_interruption = true;
                     }
@@ -180,36 +174,10 @@ impl MultiSourceDownloader {
                         error = %err,
                         "Mirror download attempt failed; failing over to next active source"
                     );
-                    failed_mirrors.insert(mirror_id);
+                    attempted.insert((mirror_id, target_url));
                     last_error = Some(err);
                 }
             }
         }
-    }
-
-    fn select_candidate_mirror(
-        &self,
-        item: &DownloadItem,
-        active: &[ActiveMirrorSnapshot],
-        failed_mirrors: &HashSet<&'static str>,
-    ) -> Option<(ActiveMirrorSnapshot, String)> {
-        if !item.allow_mirrors {
-            let snap = active
-                .iter()
-                .find(|s| s.mirror.is_official() && !failed_mirrors.contains(s.mirror.id()))?;
-            let rewritten = snap.mirror.rewrite_url(&item.url, item.asset_kind)?;
-            return Some((snap.clone(), rewritten));
-        }
-
-        for snap in active {
-            if failed_mirrors.contains(snap.mirror.id()) {
-                continue;
-            }
-            if let Some(rewritten) = snap.mirror.rewrite_url(&item.url, item.asset_kind) {
-                return Some((snap.clone(), rewritten));
-            }
-        }
-
-        None
     }
 }

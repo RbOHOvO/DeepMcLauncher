@@ -6,6 +6,7 @@ use serde_json::json;
 use tempfile::TempDir;
 
 use super::*;
+use crate::mc::InstanceSubdirKind;
 use crate::storage::FsPaths;
 use crate::ErrorCode;
 
@@ -107,6 +108,28 @@ fn schema_bytes_and_canonical_parameter_encoding_are_stable() {
     assert_eq!(
         canonical_json(ordered).to_string(),
         r#"{"a":0,"z":[{"x":1,"y":2}]}"#
+    );
+}
+
+#[tokio::test]
+async fn formal_mod_list_accepts_null_clone_id_and_rejects_other_unknown_fields() {
+    let (_tmp, dispatcher) = fixture(DispatchChannel::OfflineCli);
+    create(&dispatcher).await;
+    let list = call(&dispatcher, "mod.list", json!({"id":"sample"}))
+        .await
+        .unwrap();
+    let with_null = json!({"id":"sample", "clone_id":null});
+    assert_eq!(
+        call(&dispatcher, "mod.list", with_null).await.unwrap(),
+        list
+    );
+    let unknown = json!({"id":"sample", "clone_id":null, "extra":true});
+    assert_eq!(
+        call(&dispatcher, "mod.list", unknown)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidParams
     );
 }
 
@@ -645,8 +668,19 @@ async fn launch_l3_displays_extra_jvm_args_and_version_validation_accepts_plus()
     );
 }
 
+#[path = "launch_trust_tests.rs"]
+mod launch_trust_tests;
+#[path = "tests_astra.rs"]
+mod tests_astra;
 #[path = "tests_gui.rs"]
 mod tests_gui;
+#[cfg(unix)]
+#[path = "tests_launch_stages.rs"]
+mod tests_launch_stages;
+#[path = "tests_offline_launch.rs"]
+mod tests_offline_launch;
+#[path = "tests_parity.rs"]
+mod tests_parity;
 
 #[test]
 fn l3_decision_uses_frontend_variant_names() {
@@ -665,7 +699,7 @@ fn l3_decision_uses_frontend_variant_names() {
 }
 
 #[tokio::test]
-async fn mc_commands_pause_when_all_mirrors_are_disabled() {
+async fn mc_online_commands_and_launch_without_manifest_pause_when_mirrors_are_disabled() {
     let (_tmp, dispatcher) = fixture(DispatchChannel::DesktopUi);
     for mirror in ["bmclapi", "mojang"] {
         assert!(dispatcher
@@ -714,6 +748,9 @@ async fn mc_commands_pause_when_all_mirrors_are_disabled() {
                 .await
                 .unwrap_err();
             assert_eq!(err.code, ErrorCode::PausedNoMirror, "{command}");
+            if command == "mc.launch" {
+                assert!(err.message.contains("1.21.1.json"), "{err}");
+            }
         }
     }
 }
@@ -906,4 +943,208 @@ async fn assets_disabled_rejects_fresh_unsafe_index_before_publication() {
     assert_eq!(err.code, ErrorCode::InvalidParams);
     assert!(!index.exists());
     assert!(!index.with_extension("json.incoming").exists());
+}
+
+#[tokio::test]
+async fn installing_instance_blocks_only_own_launch_and_allows_other_instances() {
+    let (_tmp, dispatcher) = fixture(DispatchChannel::DesktopUi);
+    create(&dispatcher).await;
+    call(
+        &dispatcher,
+        "instance.create",
+        json!({"id":"playable","name":"Playable","mc_version":"1.21.1","loader":"vanilla","loader_version":""}),
+    )
+    .await
+    .unwrap();
+
+    for mirror in ["bmclapi", "mojang"] {
+        assert!(dispatcher
+            .core()
+            .mirrors()
+            .set_mirror_enabled(mirror, false));
+    }
+    let guard_a = dispatcher.core().begin_instance_install("sample").unwrap();
+    assert!(dispatcher.core().is_instance_installing("sample"));
+    assert!(!dispatcher.core().is_instance_installing("playable"));
+
+    // 同一实例重复安装被拒，但另一实例可以并行安装。
+    let dup_err = dispatcher
+        .core()
+        .begin_instance_install("sample")
+        .unwrap_err();
+    assert_eq!(dup_err.code, ErrorCode::InstanceBusy);
+
+    // 正在安装的实例禁止启动，立刻返回 INSTANCE_BUSY。
+    let err_self = call(&dispatcher, "mc.launch", json!({"instance_id":"sample"}))
+        .await
+        .unwrap_err();
+    assert_eq!(err_self.code, ErrorCode::InstanceBusy);
+
+    // 其他实例不受正在安装实例的影响（不会触发 INSTANCE_BUSY，正常进入自身版本文件检查）。
+    let err_other = call(&dispatcher, "mc.launch", json!({"instance_id":"playable"}))
+        .await
+        .unwrap_err();
+    assert_eq!(err_other.code, ErrorCode::PausedNoMirror);
+    assert!(err_other.message.contains("1.21.1.json"), "{err_other}");
+
+    // 释放安装守卫后，原实例解除安装态拦截。
+    drop(guard_a);
+    assert!(!dispatcher.core().is_instance_installing("sample"));
+    let err_after = call(&dispatcher, "mc.launch", json!({"instance_id":"sample"}))
+        .await
+        .unwrap_err();
+    assert_eq!(err_after.code, ErrorCode::PausedNoMirror);
+    assert!(err_after.message.contains("1.21.1.json"), "{err_after}");
+}
+
+#[tokio::test]
+async fn change_loader_updates_instance_with_snapshot_and_validates_version() {
+    let (_tmp, dispatcher) = fixture(DispatchChannel::DesktopUi);
+    create(&dispatcher).await;
+
+    let bad = call(
+        &dispatcher,
+        "mc.change_loader",
+        json!({"instance_id":"sample","loader":"fabric","loader_version":"","install_core":false}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(bad.code, ErrorCode::InvalidParams);
+
+    let res = call(
+        &dispatcher,
+        "mc.change_loader",
+        json!({"instance_id":"sample","loader":"fabric","loader_version":"0.16.14","install_core":false}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(res["instance"]["game"]["loader"], "fabric");
+    assert_eq!(res["instance"]["game"]["loader_version"], "0.16.14");
+    assert!(!dispatcher
+        .core()
+        .list_instance_snapshots("sample")
+        .await
+        .unwrap()
+        .is_empty());
+
+    let back = call(
+        &dispatcher,
+        "mc.change_loader",
+        json!({"instance_id":"sample","loader":"vanilla","loader_version":"","install_core":false}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(back["instance"]["game"]["loader"], "vanilla");
+    assert_eq!(back["instance"]["game"]["loader_version"], "");
+}
+
+struct AllowAllL3;
+
+#[async_trait]
+impl L3ApprovalHandler for AllowAllL3 {
+    async fn request_approval(&self, _request: L3ApprovalRequest) -> DmcResult<L3Decision> {
+        Ok(L3Decision::Approved)
+    }
+}
+
+#[tokio::test]
+async fn export_instance_enforces_l3_gate_and_writes_mrpack() {
+    let (tmp, dispatcher) = fixture(DispatchChannel::LocalHttpApi);
+    create(&dispatcher).await;
+    let out_path = tmp.path().join("pack.mrpack");
+
+    // 无桌面 L3 审批器时必须硬拒 GUI_NOT_CONNECTED（INV-03）。
+    let denied = call(
+        &dispatcher,
+        "instance.export",
+        json!({"instance_id":"sample","format":"mrpack","output_path":out_path}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(denied.code, ErrorCode::GuiNotConnected);
+    assert!(!out_path.exists());
+
+    // 绑定桌面端真人类 L3 审批器后允许导出并排除 .dmc/。
+    let desktop = CommandDispatcher::new(dispatcher.core().clone(), DispatchChannel::DesktopUi)
+        .with_l3_approval_handler(Arc::new(AllowAllL3));
+    let root = desktop
+        .core()
+        .resolve_instance_subdir("sample", InstanceSubdirKind::Root)
+        .unwrap();
+    std::fs::create_dir_all(root.join("mods")).unwrap();
+    std::fs::write(root.join("mods/demo.jar"), b"jar").unwrap();
+    std::fs::create_dir_all(root.join(".dmc")).unwrap();
+    std::fs::write(root.join(".dmc/secret.txt"), b"private").unwrap();
+
+    let report = call(
+        &desktop,
+        "instance.export",
+        json!({"instance_id":"sample","format":"mrpack","output_path":out_path,"name":"SamplePack"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(report["file_count"], 1);
+    assert!(out_path.is_file());
+    let inspected = crate::mc::modpack::inspect_modpack_archive(&out_path).unwrap();
+    assert_eq!(inspected.name, "SamplePack");
+    assert_eq!(inspected.override_file_count, 1);
+}
+
+#[path = "tests_wave1.rs"]
+mod wave1;
+
+#[tokio::test]
+async fn active_run_snapshot_includes_clone_identity_and_omits_exited_runs() {
+    let (_temp, dispatcher) = fixture(DispatchChannel::OfflineCli);
+    let db = dispatcher.core().db().unwrap();
+    db.insert_run_starting("formal", "sample", None).unwrap();
+    db.insert_run_starting("trial", "sample", Some("clone_id"))
+        .unwrap();
+    db.mark_run_exited("formal").unwrap();
+    let runs = call(&dispatcher, "mc.list_active_runs", json!({}))
+        .await
+        .unwrap();
+    let runs = runs.as_array().unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0]["clone_id"], "clone_id");
+    assert_eq!(runs[0]["state"], "STARTING");
+}
+
+#[tokio::test]
+async fn active_tasks_snapshot_tracks_download_without_subscribers_and_clears_on_drop() {
+    use crate::{AssetKind, DownloadItem};
+    let (temp, dispatcher) = fixture(DispatchChannel::DesktopUi);
+    let core = dispatcher.core();
+    let install = core.begin_instance_install("InstallCase").unwrap();
+    use crate::net::downloader::staging::{bind_destination, lock_destination};
+    let path = temp.path().join("file.jar");
+    let target = bind_destination(&path).await.unwrap();
+    let token = CancellationToken::new();
+    let _held = lock_destination(&target, &token, &token).await.unwrap();
+    let item = DownloadItem {
+        url: "https://example.invalid/file".into(),
+        asset_kind: AssetKind::Mod,
+        dest_path: path,
+        expected_size: None,
+        hash: None,
+        allow_mirrors: false,
+    };
+    let mut dl = Box::pin(core.downloader().download_one_with_call_id(
+        "mod.install",
+        Some("call1".into()),
+        item,
+        CancellationToken::new(),
+    ));
+    assert!(futures_util::poll!(&mut dl).is_pending());
+    let snapshot = call(&dispatcher, "tasks.list_active", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(snapshot["tasks"][0]["call_id"], "call1");
+    assert_eq!(snapshot["installing_instances"], json!(["InstallCase"]));
+    drop(dl);
+    drop(install);
+    let idle = call(&dispatcher, "tasks.list_active", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(idle, json!({"tasks":[], "installing_instances":[]}));
 }

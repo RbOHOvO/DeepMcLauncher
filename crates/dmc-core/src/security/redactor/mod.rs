@@ -3,22 +3,27 @@
 //! 统一为 ① 游戏日志 ② 工具结果与外置产物 ③ 会话 JSONL ④ LLM 请求 ⑤ 崩溃导出 ZIP 提供一致脱敏：
 //! 先以 `LeftmostLongest` Aho-Corasick 自动机精确遮蔽已登记秘密，再遮蔽代理 URL 账密、命令行/Bearer/野生令牌与 `<USER_HOME>`。
 
+mod dictionary;
 mod exits;
 mod rules;
+mod stream;
+mod window;
 
 use std::borrow::Cow;
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, RwLock};
 
 use aho_corasick::{AhoCorasick, MatchKind};
 use directories::BaseDirs;
 use regex::{Regex, RegexBuilder};
 
-use crate::types::RedactedSecret;
+use dictionary::Dictionary;
 
 /// URL 账密清洗与流式脱敏预算。
-pub use exits::{redact_single_url, redact_urls_in_text, MAX_STREAM_LINE_BYTES};
+pub use exits::{redact_single_url, redact_urls_in_text};
+pub use stream::MAX_STREAM_LINE_BYTES;
+pub(crate) use window::WindowSliceSpec;
 
 /// 统一的 5 大对外文本出口标识（所有出口共享同一实时秘密词典与结构化脱敏策略）。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -35,44 +40,10 @@ pub enum RedactionExit {
     CrashExport,
 }
 
-#[derive(Default)]
-struct Dictionary {
-    entries: Vec<(RedactedSecret, String)>,
-    matcher: Option<AhoCorasick>,
-}
-
-impl Dictionary {
-    /// Only commit starts for which even the longest registered match can be decided.
-    /// A match may consume bytes beyond that boundary.
-    fn replace_prefix(&self, input: &[u8], eof: bool, out: &mut Vec<u8>) -> usize {
-        let Some(matcher) = &self.matcher else {
-            out.extend_from_slice(input);
-            return input.len();
-        };
-        let boundary = if eof {
-            input.len()
-        } else {
-            input.len().saturating_sub(matcher.max_pattern_len() - 1)
-        };
-        if boundary == 0 {
-            return 0;
-        }
-
-        let mut consumed = 0;
-        for found in matcher
-            .find_iter(input)
-            .take_while(|m| m.start() < boundary)
-        {
-            out.extend_from_slice(&input[consumed..found.start()]);
-            out.extend_from_slice(self.entries[found.pattern().as_usize()].1.as_bytes());
-            consumed = found.end();
-        }
-        if consumed < boundary {
-            out.extend_from_slice(&input[consumed..boundary]);
-            consumed = boundary;
-        }
-        consumed
-    }
+#[derive(Clone)]
+pub(super) enum HomeMatcher {
+    Aho(AhoCorasick),
+    Regex(Regex),
 }
 
 /// 线程安全的共享脱敏器（克隆句柄共享同一实时秘密词典，`Debug` 输出永不打印任何词典内容）。
@@ -80,7 +51,8 @@ impl Dictionary {
 pub struct Redactor {
     dictionary: Arc<RwLock<Dictionary>>,
     revision: Arc<AtomicU64>,
-    home: Option<Regex>,
+    home: Option<HomeMatcher>,
+    structured_prefilter: AhoCorasick,
 }
 
 impl fmt::Debug for Redactor {
@@ -102,7 +74,7 @@ impl Default for Redactor {
 
 fn url_encode_path(path: &str, keep_separators: bool) -> String {
     use std::fmt::Write as _;
-    let mut encoded = String::new();
+    let mut encoded = String::with_capacity(path.len());
     for &byte in path.as_bytes() {
         if byte.is_ascii_alphanumeric()
             || b"-._~".contains(&byte)
@@ -110,21 +82,10 @@ fn url_encode_path(path: &str, keep_separators: bool) -> String {
         {
             encoded.push(byte as char);
         } else {
-            write!(encoded, "%{byte:02X}").unwrap();
+            let _ = write!(encoded, "%{byte:02X}");
         }
     }
     encoded
-}
-
-fn sanitize_kind(kind: &str) -> &str {
-    if !kind.is_empty()
-        && kind.len() <= 48
-        && kind.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-    {
-        kind
-    } else {
-        "secret"
-    }
 }
 
 impl Redactor {
@@ -132,8 +93,8 @@ impl Redactor {
     pub fn with_home(home: &str) -> Self {
         let slash = home.replace('\\', "/");
         let slash = slash.trim_end_matches('/');
-        let home = if slash.is_empty() {
-            None
+        let (home, structured_prefilter) = if slash.is_empty() {
+            (None, rules::structured_prefilter(&[]))
         } else {
             let backslash = slash.replace('/', "\\");
             let mut variants = vec![
@@ -146,91 +107,39 @@ impl Redactor {
             ];
             variants.sort_unstable_by_key(|s| std::cmp::Reverse(s.len()));
             variants.dedup();
-            let pattern = variants
-                .iter()
-                .map(|s| regex::escape(s))
-                .collect::<Vec<_>>()
-                .join("|");
-            Some(
-                RegexBuilder::new(&pattern)
+            let ascii_fold_safe = variants.iter().all(|variant| {
+                variant
+                    .chars()
+                    .all(|ch| ch.is_ascii() || (!ch.is_uppercase() && !ch.is_lowercase()))
+            });
+            if ascii_fold_safe {
+                let home = AhoCorasick::builder()
+                    .ascii_case_insensitive(true)
+                    .match_kind(MatchKind::LeftmostLongest)
+                    .build(&variants)
+                    .ok()
+                    .map(HomeMatcher::Aho);
+                (home, rules::structured_prefilter(&variants))
+            } else {
+                let pattern = variants
+                    .iter()
+                    .map(|s| regex::escape(s))
+                    .collect::<Vec<_>>()
+                    .join("|");
+                let home = RegexBuilder::new(&pattern)
                     .case_insensitive(true)
                     .build()
-                    .expect("literal home path"),
-            )
+                    .ok()
+                    .map(HomeMatcher::Regex);
+                (home, rules::structured_prefilter(&[]))
+            }
         };
         Self {
             dictionary: Arc::default(),
             revision: Arc::default(),
             home,
+            structured_prefilter,
         }
-    }
-
-    /// 在秘密值可能接触任何出口前将其注册进实时词典（空串忽略）。
-    pub fn register(&self, kind: &str, secret: &str) {
-        self.register_batch(&[(kind, secret)]);
-    }
-
-    /// 批量登记 `(kind, secret)`：先在读锁下快检是否全部已存在（全命中零写锁开销），有新秘密时去重并仅重建一次 `AhoCorasick`。
-    pub fn register_batch(&self, items: &[(&str, &str)]) {
-        if items.iter().all(|(_, secret)| secret.is_empty()) {
-            return;
-        }
-        {
-            let dict = self.dictionary.read().unwrap();
-            let all_known =
-                items
-                    .iter()
-                    .filter(|(_, secret)| !secret.is_empty())
-                    .all(|(_, secret)| {
-                        dict.entries
-                            .iter()
-                            .any(|(entry, _)| entry.expose_secret() == *secret)
-                    });
-            if all_known {
-                return;
-            }
-        }
-
-        let mut dict = self.dictionary.write().unwrap();
-        let mut added = false;
-        for &(kind, secret) in items {
-            if secret.is_empty() {
-                continue;
-            }
-            if dict
-                .entries
-                .iter()
-                .any(|(entry, _)| entry.expose_secret() == secret)
-            {
-                continue;
-            }
-            let safe_kind = sanitize_kind(kind);
-            dict.entries.push((
-                RedactedSecret::new(secret),
-                format!("<REDACTED:{safe_kind}>"),
-            ));
-            added = true;
-        }
-
-        if added {
-            dict.entries
-                .sort_by_key(|(entry, _)| std::cmp::Reverse(entry.expose_secret().len()));
-            dict.matcher = Some(
-                AhoCorasick::builder()
-                    .match_kind(MatchKind::LeftmostLongest)
-                    .build(dict.entries.iter().map(|(entry, _)| entry.expose_secret()))
-                    .expect("secret dictionary capacity"),
-            );
-            self.revision.fetch_add(1, Ordering::Release);
-        }
-    }
-
-    /// 返回共享词典修订号，每次成功发布一批新增秘密时递增一次。
-    ///
-    /// 先获取词典共享读锁，确保正在进行中的并发秘密登记完成自动机重建并递增修订号后才返回。
-    pub fn revision(&self) -> u64 {
-        let _dict = self.dictionary.read().unwrap();
-        self.revision.load(Ordering::Acquire)
     }
 
     /// 按五出口共用规则清洗文本，返回独立字符串。
@@ -243,10 +152,46 @@ impl Redactor {
         self.redact_for_exit_cow(exit, text).into_owned()
     }
 
+    /// Mask a complete document while retaining source line positions for paginated reads and search.
+    pub(crate) fn redact_document_lines<'a>(&self, input: &'a str) -> Cow<'a, str> {
+        let dict = self.dictionary.read().unwrap_or_else(|e| e.into_inner());
+        let mut output = None;
+        let mut end = 0;
+        if let Some(matcher) = &dict.matcher {
+            for found in matcher.find_iter(input) {
+                let text = output.get_or_insert_with(|| String::with_capacity(input.len()));
+                text.push_str(&input[end..found.start()]);
+                let marker = &dict.entries[found.pattern().as_usize()].1;
+                for piece in input[found.range()].split_inclusive('\n') {
+                    text.push_str(marker);
+                    if piece.ends_with("\r\n") {
+                        text.push('\r');
+                    }
+                    if piece.ends_with('\n') {
+                        text.push('\n');
+                    }
+                }
+                end = found.end();
+            }
+        }
+        drop(dict);
+        self.redact_structured(match output {
+            Some(mut text) => {
+                text.push_str(&input[end..]);
+                Cow::Owned(text)
+            }
+            None => Cow::Borrowed(input),
+        })
+    }
+
     /// 按指定出口清洗文本，无需修改时借用输入。
     pub fn redact_for_exit_cow<'a>(&self, _exit: RedactionExit, input: &'a str) -> Cow<'a, str> {
+        if input.is_empty() {
+            return Cow::Borrowed(input);
+        }
+        // Registered secrets can be arbitrary text, including lines with no structured prefix.
         let registered = {
-            let dict = self.dictionary.read().unwrap();
+            let dict = self.dictionary.read().unwrap_or_else(|e| e.into_inner());
             match &dict.matcher {
                 Some(matcher) => rules::replace_ranges(
                     input,

@@ -37,7 +37,8 @@ pub fn read_session(path: &Path) -> DmcResult<Vec<DiaryEvent>> {
 /// 只读取不可变的首行，以核对既有会话封面。
 pub(crate) fn read_session_meta(path: &Path) -> DmcResult<DiaryEvent> {
     let mut line = Vec::new();
-    BufReader::new(File::open(path)?.take(64 * 1024)).read_until(b'\n', &mut line)?;
+    BufReader::new(File::open(path)?.take(crate::diary::MAX_COVER_BYTES as u64))
+        .read_until(b'\n', &mut line)?;
     if !line.ends_with(b"\n") {
         return Err(DmcError::sandbox_violation("会话封面缺失或不完整"));
     }
@@ -82,10 +83,14 @@ mod reader;
 pub(crate) mod summary;
 /// 复制历史与所引用的产物，并原子发布分叉日记。
 pub use fork::fork_session;
-use reader::read;
+pub(crate) use fork::fork_session_with_tools;
+pub(crate) use reader::read;
+pub(crate) mod undo_status;
 
 fn interruptions(events: &[DiaryEvent]) -> DmcResult<Vec<DiaryEvent>> {
     let mut calls = BTreeMap::new();
+    let mut committed = BTreeMap::new();
+    let mut pending_anchors = BTreeMap::new();
     let mut feedback = BTreeMap::new();
     for (seq, event) in events.iter().enumerate() {
         match event {
@@ -102,12 +107,40 @@ fn interruptions(events: &[DiaryEvent]) -> DmcResult<Vec<DiaryEvent>> {
                     return Err(DmcError::invalid_params("未结账的工具调用 ID 重复"));
                 }
             }
+            DiaryEvent::ToolCommitted { result, anchor } => {
+                let DiaryEvent::ToolResult {
+                    turn_id,
+                    call_id,
+                    call_index,
+                    ..
+                } = result.as_ref()
+                else {
+                    return Err(DmcError::invalid_params("工具提交凭据缺少结账结果"));
+                };
+                if !matches!(calls.get(&(turn_id, call_id)), Some((_, index)) if index == call_index)
+                    || committed
+                        .insert((turn_id, call_id), result.as_ref())
+                        .is_some()
+                {
+                    return Err(DmcError::invalid_params("工具提交凭据与待结账调用不匹配"));
+                }
+                if let Some(anchor) = anchor {
+                    if &anchor.turn_id != turn_id {
+                        return Err(DmcError::invalid_params("工具提交凭据与撤回轮次不匹配"));
+                    }
+                    pending_anchors.insert((&anchor.turn_id, &anchor.instance_id), anchor);
+                }
+            }
+            DiaryEvent::TurnSnapshotRef(anchor) => {
+                pending_anchors.remove(&(&anchor.turn_id, &anchor.instance_id));
+            }
             DiaryEvent::ToolResult {
                 turn_id,
                 call_id,
                 call_index,
                 ..
             } => {
+                committed.remove(&(turn_id, call_id));
                 if !matches!(calls.remove(&(turn_id, call_id)), Some((_, index)) if index == *call_index)
                 {
                     return Err(DmcError::invalid_params("工具结果不匹配已登记的调用"));
@@ -155,24 +188,35 @@ fn interruptions(events: &[DiaryEvent]) -> DmcResult<Vec<DiaryEvent>> {
         }
     }));
     interrupted.extend(
-        results.into_iter().map(
-            |((turn_id, call_id), (_, call_index))| DiaryEvent::ToolResult {
-                call_id: call_id.clone(),
-                turn_id: turn_id.clone(),
-                call_index,
-                status: ToolResultStatus::Interrupted,
-                synthetic: true,
-                content: json!({
-                    "ok": false, "error": {
-                        "code": "INTERRUPTED",
-                        "message": "上次操作因软件异常退出而中断，当前状态未知（未自动重跑）。",
-                        "hint": "请先调用只读查询工具核对当前实例与文件状态，再决定下一步。"
-                    }
-                }),
-                artifact_id: None,
-                created_at: now(),
-            },
-        ),
+        results
+            .into_iter()
+            .map(|((turn_id, call_id), (_, call_index))| {
+                if let Some(result) = committed.get(&(turn_id, call_id)) {
+                    return (*result).clone();
+                }
+                DiaryEvent::ToolResult {
+                    call_id: call_id.clone(),
+                    turn_id: turn_id.clone(),
+                    call_index,
+                    status: ToolResultStatus::Interrupted,
+                    synthetic: true,
+                    content: json!({
+                        "ok": false, "error": {
+                            "code": "INTERRUPTED",
+                            "message": "上次操作因软件异常退出而中断，当前状态未知（未自动重跑）。",
+                            "hint": "请先调用只读查询工具核对当前实例与文件状态，再决定下一步。"
+                        }
+                    }),
+                    artifact_id: None,
+                    created_at: now(),
+                }
+            }),
+    );
+    interrupted.extend(
+        pending_anchors
+            .into_values()
+            .cloned()
+            .map(DiaryEvent::TurnSnapshotRef),
     );
     Ok(interrupted)
 }

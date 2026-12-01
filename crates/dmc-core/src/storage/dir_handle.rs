@@ -1,14 +1,18 @@
 //! 从文件系统根逐段绑定目录，并通过已打开的父目录读写普通文件。
 
-use std::fs::File;
-use std::io;
 use std::path::{Component, Path, PathBuf};
 
-use super::api_endpoint::{digest_stream, replace_stream};
+mod target;
+pub(crate) use target::BoundTarget;
 /// 同卷文件的预暂存与最终指纹比较。
 pub(crate) mod prepared;
+#[path = "dir_handle_walk.rs"]
+mod walk;
+#[cfg(test)]
+pub(crate) use walk::strip_safe_windows_verbatim;
+pub(crate) use walk::BoundChildKind;
 
-use super::metadata_dir::{file_identity, MetadataDir};
+use super::metadata_dir::MetadataDir;
 use crate::{DmcError, DmcResult, ErrorCode};
 
 /// 目录句柄与其打开时的路径和身份。
@@ -35,17 +39,7 @@ impl BoundDir {
                 "Unexpected parent directory component",
             ));
         }
-        let path = std::path::absolute(path)?;
-        // 保留 macOS 自带的根目录别名，其他路径组件仍逐层拒绝链接。
-        #[cfg(target_os = "macos")]
-        let path = ["/var", "/tmp"]
-            .into_iter()
-            .find_map(|alias| {
-                path.strip_prefix(alias)
-                    .ok()
-                    .map(|rest| Path::new("/private").join(&alias[1..]).join(rest))
-            })
-            .unwrap_or(path);
+        let path = walk::resolve_os_root_alias(std::path::absolute(path)?);
         let mut anchor = PathBuf::new();
         let mut components = path.components().peekable();
         while matches!(
@@ -105,9 +99,35 @@ impl BoundDir {
         &self.path
     }
 
-    /// 返回同一目录下的显示路径，供只读检查。
-    pub(crate) fn child_path(&self, name: &str) -> PathBuf {
-        self.path.join(name)
+    /// 复制已绑定的目录句柄（Unix `dup`，Windows 共享祖先句柄保护链）。
+    pub(crate) fn try_clone(&self) -> DmcResult<Self> {
+        Ok(Self {
+            dir: self.dir.duplicate()?,
+            path: self.path.clone(),
+            identity: self.identity,
+        })
+    }
+
+    /// 逐段打开或创建相对子目录链，拒绝任何软链或重解析点组件。
+    pub(crate) fn ensure_subdir(&self, relative: &Path) -> DmcResult<Self> {
+        let mut cur = self.try_clone()?;
+        for comp in relative.components() {
+            cur = cur.child(name(comp)?, true)?;
+        }
+        Ok(cur)
+    }
+
+    /// 逐段只读打开相对子目录链；任意一段不存在时返回 `Ok(None)`，遇软链/非目录返回错误。
+    pub(crate) fn open_subdir(&self, relative: &Path) -> DmcResult<Option<Self>> {
+        let mut cur = self.try_clone()?;
+        for comp in relative.components() {
+            match cur.child(name(comp)?, false) {
+                Ok(next) => cur = next,
+                Err(err) if err.code == ErrorCode::NotFound => return Ok(None),
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(Some(cur))
     }
 
     /// 通过已打开目录递归清理一个子目录，拒绝跟随链接。
@@ -115,6 +135,36 @@ impl BoundDir {
         let child = name(Component::Normal(child.as_ref()))?;
         self.verify()?;
         self.dir.remove_dir_tree_bound(child)
+    }
+
+    /// Remove the verified child only if it is still empty at the moment of removal.
+    pub(crate) fn remove_empty_child(&self, child: &str, dir: Self) -> DmcResult<()> {
+        let child = name(Component::Normal(child.as_ref()))?;
+        self.verify()?;
+        if self.path.join(child) != dir.path {
+            return Err(DmcError::conflict("Unexpected child directory parent"));
+        }
+        dir.verify()?;
+        let identity = dir.identity;
+        drop(dir);
+        self.dir.remove_checked(child, true, identity)?;
+        self.sync()
+    }
+
+    /// Remove the exact directory whose marker was checked; keep the marker until the final unlink.
+    pub(crate) fn remove_marked_child(
+        &self,
+        child: &str,
+        dir: Self,
+        marker: &str,
+    ) -> DmcResult<()> {
+        let child = name(Component::Normal(child.as_ref()))?;
+        let marker = name(Component::Normal(marker.as_ref()))?;
+        if self.path.join(child) != dir.path {
+            return Err(DmcError::conflict("Unexpected tombstone parent"));
+        }
+        dir.verify()?;
+        self.dir.remove_marked_child(child, dir.dir, marker)
     }
 
     /// 同步已绑定目录中的名称变更。
@@ -143,7 +193,7 @@ impl BoundDir {
     }
 
     /// 独占创建并绑定新的子目录。
-    pub(super) fn create_child(&self, child: &str) -> DmcResult<Self> {
+    pub(crate) fn create_child(&self, child: &str) -> DmcResult<Self> {
         let child = name(Component::Normal(child.as_ref()))?;
         self.verify()?;
         self.dir.mkdir(child)?;
@@ -198,148 +248,6 @@ impl BoundDir {
             .file_name()
             .ok_or_else(|| DmcError::sandbox_violation("Missing filename"))?;
         Self::new(dir, path)?.file(Path::new(filename))
-    }
-}
-
-/// 普通文件的单段名称及已绑定父目录。
-pub(crate) struct BoundTarget {
-    parent: BoundDir,
-    name: String,
-}
-
-impl BoundTarget {
-    /// 返回用于审批与错误显示的绝对路径。
-    pub(crate) fn path(&self) -> PathBuf {
-        self.parent.path.join(&self.name)
-    }
-
-    /// 返回用于目标互斥的物理父目录标识及单段文件名。
-    pub(crate) fn directory_identity_and_name(&self) -> ((u64, u64), &str) {
-        (self.parent.identity, &self.name)
-    }
-
-    /// 在同一个绑定目录中定位另一个文件。
-    pub(crate) fn sibling(&self, name: &Path) -> DmcResult<Self> {
-        self.parent.target(name, false)
-    }
-
-    /// 在目标父目录下绑定专用暂存目录。
-    pub(crate) fn staging_dir(&self, name: &str) -> DmcResult<BoundDir> {
-        self.parent.verify()?;
-        self.parent.child(name, true)
-    }
-
-    /// 在绑定目录内独占创建可读写的临时文件。
-    pub(crate) fn create_new(&self) -> DmcResult<File> {
-        self.parent.verify()?;
-        self.parent.dir.create_temp(&self.name)
-    }
-
-    /// 以不跟随链接的方式打开普通文件，缺失时返回空值。
-    pub(crate) fn open(&self) -> DmcResult<Option<(File, u64)>> {
-        match self.parent.dir.open_file(&self.name) {
-            Ok(file) => Ok(Some(file)),
-            Err(err) if err.code == ErrorCode::NotFound => Ok(None),
-            Err(err) => Err(err),
-        }
-    }
-
-    /// 在绑定的实例元数据目录发布恢复日志。
-    pub(crate) fn write_pending(&self, journal: &super::PendingOpJournal) -> DmcResult<()> {
-        self.parent.verify()?;
-        super::snapshots_io::write_pending_at(&self.parent.dir, journal)
-    }
-
-    /// 在字节预算内读取绑定的普通文件。
-    pub(crate) fn read_bounded(&self, max_bytes: u64) -> DmcResult<Vec<u8>> {
-        self.parent.dir.read_bounded(&self.name, max_bytes)
-    }
-
-    /// 从绑定目录读取当前文件的 SHA-256。
-    pub(crate) fn sha(&self) -> DmcResult<Option<String>> {
-        self.open()?
-            .map(|(file, _)| digest_stream(file, io::sink()).map(|(sha, _)| sha))
-            .transpose()
-    }
-
-    /// 在绑定目录内写入并刷盘独占临时文件，复核后原子替换。
-    pub(crate) fn replace(&self, write: impl FnOnce(&mut File) -> DmcResult<()>) -> DmcResult<()> {
-        self.parent.verify()?;
-        self.open()?;
-        replace_stream(&self.parent.dir, &self.path(), |file| {
-            write(file)?;
-            self.open()?;
-            self.parent.verify()
-        })
-    }
-
-    /// 复制并校验同一批源文件字节，然后才发布目标。
-    pub(crate) fn copy_verified(&self, source: File, expected: &str) -> DmcResult<()> {
-        self.replace(|output| {
-            if digest_stream(source, output)?.0 != expected {
-                return Err(DmcError::hash_mismatch("Staged file changed"));
-            }
-            Ok(())
-        })
-    }
-
-    /// 在已验证的两个父目录句柄之间原子改名。
-    pub(crate) fn rename_to(&self, dest: &Self) -> DmcResult<()> {
-        self.rename_checked(dest, None, || Ok(()))
-    }
-
-    /// 重命名前确认名称仍指向已校验的源文件句柄。
-    pub(crate) fn rename_verified(&self, dest: &Self, verified: &File) -> DmcResult<()> {
-        self.rename_checked(dest, Some(file_identity(verified)?), || Ok(()))
-    }
-
-    fn rename_checked(
-        &self,
-        dest: &Self,
-        expected: Option<(u64, u64)>,
-        before_rename: impl FnOnce() -> DmcResult<()>,
-    ) -> DmcResult<()> {
-        self.parent.verify()?;
-        dest.parent.verify()?;
-        dest.open()?;
-        before_rename()?;
-        let open_source = || {
-            self.open()?
-                .map(|(source, _)| source)
-                .ok_or_else(|| DmcError::not_found("Bound rename source disappeared"))
-        };
-        if let Some(expected) = expected {
-            #[cfg(unix)]
-            return self.parent.dir.rename_verified(
-                &self.name,
-                &dest.parent.dir,
-                &dest.name,
-                expected,
-            );
-            #[cfg(windows)]
-            {
-                let source = self.parent.dir.open_staged_file(&self.name)?;
-                if file_identity(&source)? != expected {
-                    return Err(DmcError::conflict(
-                        "Staged file identity changed before publication",
-                    ));
-                }
-                return self
-                    .parent
-                    .dir
-                    .rename_to(&self.name, &dest.parent.dir, &dest.name);
-            }
-        }
-        open_source()?;
-        self.parent
-            .dir
-            .rename_to(&self.name, &dest.parent.dir, &dest.name)
-    }
-
-    /// 通过已绑定父目录移除文件。
-    pub(crate) fn unlink(&self) -> DmcResult<()> {
-        self.parent.verify()?;
-        self.parent.dir.unlink(&self.name)
     }
 }
 

@@ -1,29 +1,51 @@
-/** 为设置命令提供表单状态、错误提示与参数绑定的 L2 确认。 */
+//! 为设置命令提供表单状态、错误提示与参数绑定的 L2 确认。
 import { useCallback, useEffect, useRef, useState } from "react";
 import { dmcCall, toDmcError } from "@/api/dmc";
 
 export function useSettingsAction() {
+  const alive = useRef(true);
   const running = useRef(false);
+  const timerRef = useRef<number | null>(null);
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState("");
+
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+    };
+  }, []);
+
   const run = useCallback(async (operation: () => Promise<string | void>) => {
     if (running.current) return;
     running.current = true;
     // 180ms 内完成的本地设置操作不切 disabled 态，彻底避免整页按钮闪烁。
-    const timer = window.setTimeout(() => { if (running.current) setBusy(true); }, 180);
+    timerRef.current = window.setTimeout(() => {
+      timerRef.current = null;
+      if (alive.current && running.current) setBusy(true);
+    }, 180);
     try {
       const next = await operation();
-      setStatus(next ?? "");
+      if (alive.current) setStatus(next ?? "");
     } catch (failure) {
-      const error = toDmcError(failure);
-      setStatus(error.hint ? `${error.message} ${error.hint}` : error.message);
+      if (alive.current) {
+        const error = toDmcError(failure);
+        setStatus(error.hint ? `${error.message} ${error.hint}` : error.message);
+      }
     } finally {
-      window.clearTimeout(timer);
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
       running.current = false;
-      setBusy(false);
+      if (alive.current) setBusy(false);
     }
   }, []);
-  return { busy, status, run };
+  return { busy, status, setStatus, run };
 }
 
 export function useSettingsConfirmation() {

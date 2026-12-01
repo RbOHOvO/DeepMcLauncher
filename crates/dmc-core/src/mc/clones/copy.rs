@@ -155,7 +155,9 @@ pub(super) fn copy_tree(
     source_config: &[u8],
     clone_config: &[u8],
     quota: Option<u64>,
+    cancel: &tokio_util::sync::CancellationToken,
 ) -> DmcResult<CopyOutcome> {
+    super::check_cancel(cancel)?;
     let Tree { directories, files } = scan(source, false)?;
     let required = files
         .iter()
@@ -169,12 +171,14 @@ pub(super) fn copy_tree(
         )));
     }
     for dir in directories {
+        super::check_cancel(cancel)?;
         fs::create_dir_all(dest.join(dir))?;
     }
     let mut fingerprints =
         BTreeMap::from([(INSTANCE.into(), compute_toml_fingerprint(source_config))]);
     let (mut cow, mut independent) = (false, false);
     for (rel, size) in files {
+        super::check_cancel(cancel)?;
         let (mut file, actual_size) = clone_io::open(source, &rel)?.ok_or_else(changed)?;
         if size != actual_size {
             return Err(changed());

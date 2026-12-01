@@ -3,6 +3,7 @@
 //! 每次修改正式实例均持有单实例写锁、同时核验单调递增 `mutation_rev` 与原始 TOML SHA-256 基线指纹（防手改被静默覆盖），
 //! 先拍 `configs.tar.zst` 快照并写 `pending_op.json` 日志再原子替换，全程在阻塞池执行不卡 Tokio 线程（INV-06）。
 
+mod config_write;
 mod journal;
 mod listing;
 
@@ -17,13 +18,32 @@ use uuid::Uuid;
 pub use self::listing::{BrokenInstanceDiagnostic, InstanceListOutcome};
 
 use self::journal::{
-    cleanup_single_tombstone, decode, fingerprint, optional_read_journal, read_backup,
-    require_idle, snapshot, sweep_pending_deletions, tombstone_names, Journal,
-    PendingInstanceDeletion, ARCHIVE, CONFIG, KIND, MAX_INSTANCE_TOML_BYTES, PENDING,
+    cleanup_single_tombstone, decode, fingerprint, require_idle, sweep_pending_deletions,
+    tombstone_names, PendingInstanceDeletion, CONFIG, MAX_INSTANCE_TOML_BYTES, PENDING,
 };
+use super::launch_trust::trust_key;
 use super::{locks::validate_id, metadata_dir::MetadataDir, AppDb, FsPaths, InstanceLockManager};
 use crate::error::{DmcError, DmcResult, ErrorCode};
 use crate::types::InstanceConfig;
+
+/// A pinned directory handle prevents file-ID reuse while an approval is outstanding.
+#[derive(Debug, Clone)]
+pub(crate) struct InstanceIdentity(Arc<fs::File>);
+
+impl InstanceIdentity {
+    pub(crate) fn verify_at(&self, dir: &super::dir_handle::BoundDir) -> DmcResult<()> {
+        self.verify(dir.metadata_dir())
+    }
+
+    fn verify(&self, dir: &MetadataDir) -> DmcResult<()> {
+        if dir.identity()? != super::metadata_dir::file_identity(&self.0)? {
+            return Err(DmcError::conflict(
+                "The approved instance was replaced. Request fresh approval.",
+            ));
+        }
+        Ok(())
+    }
+}
 
 /// 计算原始 `instance.toml` 字节流的小写十六进制 `SHA-256` 基线指纹。
 pub fn compute_toml_fingerprint(bytes: &[u8]) -> String {
@@ -37,13 +57,32 @@ pub struct InstanceStore {
     pub(super) paths: FsPaths,
     /// 用于核实实例运行状态的数据库。
     pub(super) db: Arc<AppDb>,
+    events: Option<crate::EventBus>,
 }
 
 impl InstanceStore {
     /// 初始化 `<DataRoot>` 标准目录并做同卷校验（调用方在会话期持有应用单写者锁 `AppLock`）。
     pub fn new(paths: FsPaths, db: Arc<AppDb>) -> DmcResult<Self> {
         paths.ensure_data_dirs()?;
-        Ok(Self { paths, db })
+        Ok(Self {
+            paths,
+            db,
+            events: None,
+        })
+    }
+
+    pub(crate) fn with_events(mut self, events: crate::EventBus) -> Self {
+        self.events = Some(events);
+        self
+    }
+
+    fn inventory_changed(&self, id: &str, change: &str) {
+        if let Some(events) = &self.events {
+            events.publish_typed(
+                crate::events::TOPIC_INVENTORY_CHANGED,
+                &serde_json::json!({"instance_id": id, "change": change}),
+            );
+        }
     }
 
     /// 从绑定的数据根打开正式实例目录。
@@ -63,7 +102,6 @@ impl InstanceStore {
         &self,
         id: &str,
     ) -> DmcResult<(super::dir_handle::BoundDir, InstanceConfig, String)> {
-        validate_id(id)?;
         let dir = super::dir_handle::BoundDir::from_metadata(
             self.dir(id)?.duplicate()?,
             self.paths.instances_dir().canonicalize()?.join(id),
@@ -98,17 +136,17 @@ impl InstanceStore {
 
     /// 加载并校验指定正式实例的 `instance.toml`。
     pub fn load_instance(&self, id: &str) -> DmcResult<InstanceConfig> {
-        Ok(self.load_instance_with_fingerprint(id)?.0)
+        decode(&self.read_config(id)?, id)
     }
 
     /// 加载 `instance.toml` 并同时返回 `(InstanceConfig, 原始 TOML SHA-256)`，用于拦截不改 `mutation_rev` 的外部手改。
     pub fn load_instance_with_fingerprint(&self, id: &str) -> DmcResult<(InstanceConfig, String)> {
-        let bytes = self
-            .dir(id)?
-            .read_bounded(CONFIG, MAX_INSTANCE_TOML_BYTES)?;
-        let config = decode(&bytes, id)?;
-        let sha256 = fingerprint(&bytes);
-        Ok((config, sha256))
+        let bytes = self.read_config(id)?;
+        Ok((decode(&bytes, id)?, fingerprint(&bytes)))
+    }
+
+    fn read_config(&self, id: &str) -> DmcResult<Vec<u8>> {
+        self.dir(id)?.read_bounded(CONFIG, MAX_INSTANCE_TOML_BYTES)
     }
 
     /// 校验 `clone_id` 为安全单段目录后，从隔离副本 `<DataRoot>/clones/<clone_id>/instance.toml` 加载配置与指纹。
@@ -116,11 +154,7 @@ impl InstanceStore {
         &self,
         clone_id: &str,
     ) -> DmcResult<(InstanceConfig, String)> {
-        validate_id(clone_id)?;
-        let data = Rc::new(MetadataDir::open(&self.paths.data_root)?);
-        let clones = Rc::new(data.child("clones")?);
-        let clone_dir = clones.child(clone_id)?;
-        let bytes = clone_dir.read_bounded(CONFIG, MAX_INSTANCE_TOML_BYTES)?;
+        let bytes = self.read_clone_config(clone_id)?;
         let text = std::str::from_utf8(&bytes)
             .map_err(|_| DmcError::invalid_params("Non-UTF8 clone instance.toml"))?;
         let config: InstanceConfig = toml::from_str(text)
@@ -129,8 +163,33 @@ impl InstanceStore {
         Ok((config, fingerprint(&bytes)))
     }
 
+    fn read_clone_config(&self, clone_id: &str) -> DmcResult<Vec<u8>> {
+        validate_id(clone_id)?;
+        let data = Rc::new(MetadataDir::open(&self.paths.data_root)?);
+        let clones = Rc::new(data.child("clones")?);
+        let clone_dir = clones.child(clone_id)?;
+        clone_dir.read_bounded(CONFIG, MAX_INSTANCE_TOML_BYTES)
+    }
+
+    /// Recheck the bytes of an already validated preflight target after inspection.
+    pub(crate) fn config_fingerprint(&self, id: &str, clone_id: Option<&str>) -> DmcResult<String> {
+        let bytes = match clone_id {
+            Some(cid) => self.read_clone_config(cid)?,
+            None => self.read_config(id)?,
+        };
+        Ok(fingerprint(&bytes))
+    }
+
     /// 在 `.creating-<uuid>` 临时目录构建完整实例目录树，落盘成功后通过排他重命名原子发布为正式实例。
     pub async fn create_instance(&self, config: &InstanceConfig) -> DmcResult<()> {
+        self.create_instance_with_identity(config).await.map(drop)
+    }
+
+    /// Pin the staged directory before publication so a failed import can retire only its own instance.
+    pub(crate) async fn create_instance_with_identity(
+        &self,
+        config: &InstanceConfig,
+    ) -> DmcResult<InstanceIdentity> {
         config.validate()?;
         let guard = InstanceLockManager
             .acquire_for_write(&config.id, &self.db)
@@ -150,8 +209,9 @@ impl InstanceStore {
         .map_err(|err| DmcError::internal(format!("Create instance task failed: {err}")))?
     }
 
-    fn create_instance_sync(&self, config: &InstanceConfig) -> DmcResult<()> {
+    fn create_instance_sync(&self, config: &InstanceConfig) -> DmcResult<InstanceIdentity> {
         let base = self.base()?;
+        let encoded = config_write::encode(config)?;
         let staging = format!(".creating-{}", Uuid::new_v4());
         base.mkdir(&staging)?;
         let result = (|| {
@@ -176,182 +236,77 @@ impl InstanceStore {
             ] {
                 instance.mkdir(name)?;
             }
-            instance.replace(CONFIG, toml::to_string_pretty(config)?.as_bytes())
+            instance.replace(CONFIG, encoded.as_bytes())?;
+            Ok(InstanceIdentity(Arc::new(instance.pin_identity()?)))
         })();
-        let result = result.and_then(|()| base.publish(&staging, &config.id));
+        let result = result.and_then(|identity| {
+            base.publish(&staging, &config.id)?;
+            self.inventory_changed(&config.id, "created");
+            Ok(identity)
+        });
         if result.is_err() {
             let _ = fs::remove_dir_all(self.paths.instances_dir().join(&staging));
         }
         result
     }
 
-    /// 校验乐观修订号 `mutation_rev`、拍前快照并原子递增保存 `instance.toml`（成功后才推进调用方的 `mutation_rev`）。
-    pub async fn save_instance_atomic(&self, config: &mut InstanceConfig) -> DmcResult<()> {
-        self.save_instance_with_fingerprint(config, None)
-            .await
-            .map(|_| ())
-    }
-
-    /// 在单实例写锁内同时核对 `mutation_rev` 与可选的原始 TOML `SHA-256` 指纹，落盘成功后返回新文件指纹。
-    pub async fn save_instance_with_fingerprint(
-        &self,
-        config: &mut InstanceConfig,
-        expected_toml_sha256: Option<&str>,
-    ) -> DmcResult<String> {
-        config.validate()?;
-        let guard = InstanceLockManager
-            .acquire_for_write(&config.id, &self.db)
-            .await?;
-        let store = self.clone();
-        let candidate = config.clone();
-        let expected_fp = expected_toml_sha256.map(|s| s.trim().to_owned());
-
-        let (next_rev, new_fp) = tokio::task::spawn_blocking(move || {
-            let _guard = guard;
-            store.save_instance_sync(&candidate, expected_fp.as_deref())
-        })
-        .await
-        .map_err(|err| DmcError::internal(format!("Save instance task failed: {err}")))??;
-
-        config.mutation_rev = next_rev;
-        Ok(new_fp)
-    }
-
-    fn save_instance_sync(
-        &self,
-        config: &InstanceConfig,
-        expected_toml_sha256: Option<&str>,
-    ) -> DmcResult<(u64, String)> {
-        let instance = self.dir(&config.id)?;
-        let meta = instance.ensure_child(".dmc")?;
-        require_idle(&meta)?;
-        let old = instance.read_bounded(CONFIG, MAX_INSTANCE_TOML_BYTES)?;
-        let current = decode(&old, &config.id)?;
-        if config.mutation_rev != current.mutation_rev {
-            return Err(DmcError::new(
-                ErrorCode::CloneBaseConflict,
-                "Instance revision has changed",
-            ));
-        }
-        if let Some(expected_fp) = expected_toml_sha256 {
-            let actual_fp = fingerprint(&old);
-            if !actual_fp.eq_ignore_ascii_case(expected_fp) {
-                return Err(DmcError::new(
-                    ErrorCode::CloneBaseConflict,
-                    "Instance configuration file was modified externally since it was loaded",
-                ));
-            }
-        }
-        let mut next = config.clone();
-        next.mutation_rev = current
-            .mutation_rev
-            .checked_add(1)
-            .ok_or_else(|| DmcError::internal("Instance revision overflow"))?;
-        let new = toml::to_string_pretty(&next)?;
-        if new.len() as u64 > MAX_INSTANCE_TOML_BYTES {
-            return Err(DmcError::invalid_params(
-                "Encoded instance.toml exceeds 4 MiB limit",
-            ));
-        }
-        let pending = snapshot(&meta, current.mutation_rev, &old, new.as_bytes())?;
-        let new_fp = pending.items[0].expected_new_sha256.clone();
-        meta.replace(PENDING, &serde_json::to_vec(&pending)?)?;
-        instance.replace(CONFIG, new.as_bytes())?;
-        meta.unlink(PENDING)?;
-        Ok((next.mutation_rev, new_fp))
-    }
-
-    /// 在实例写锁下幂等回滚中断的 `save_instance_config` 事务；若属于其他操作日志则继续保持忙碌留交对应恢复器处理。
-    pub async fn recover_instance_config(&self, id: &str) -> DmcResult<bool> {
-        let guard = InstanceLockManager.acquire_for_write(id, &self.db).await?;
-        let store = self.clone();
-        let id = id.to_owned();
-        tokio::task::spawn_blocking(move || {
-            let _guard = guard;
-            store.recover_instance_config_sync(&id)
-        })
-        .await
-        .map_err(|err| DmcError::internal(format!("Recover instance task failed: {err}")))?
-    }
-
-    fn recover_instance_config_sync(&self, id: &str) -> DmcResult<bool> {
-        let instance = self.dir(id)?;
-        crate::mc::saves::recover_pending_save_restore(&self.paths.instances_dir().join(id))?;
-        let meta = instance.ensure_child(".dmc")?;
-        let Some(bytes) = optional_read_journal(&meta, PENDING)? else {
-            return Ok(false);
-        };
-        let pending: Journal = serde_json::from_slice(&bytes)
-            .map_err(|_| DmcError::instance_busy("Unrecognized operation journal"))?;
-        let [item] = pending.items.as_slice() else {
-            return Err(DmcError::instance_busy("Unexpected journal items"));
-        };
-        let snap_id = Uuid::parse_str(&pending.pre_snapshot_id)
-            .map_err(|_| DmcError::invalid_params("Invalid snapshot id"))?
-            .to_string();
-        if pending.op_kind != KIND
-            || item.rel_path != CONFIG
-            || !item.existed_before
-            || item.old_backup_ref != ARCHIVE
-        {
-            return Err(DmcError::instance_busy(
-                "Pending operation requires its own recovery service",
-            ));
-        }
-        let snaps = Rc::new(meta.child("snapshots")?);
-        let snap = snaps.child(&snap_id)?;
-        let backup = read_backup(&snap)?;
-        if fingerprint(&backup) != item.old_sha256 {
-            return Err(DmcError::rollback_missing_files(
-                "Instance metadata backup fingerprint mismatch",
-            ));
-        }
-        decode(&backup, id)?;
-        let current = fingerprint(&instance.read_bounded(CONFIG, MAX_INSTANCE_TOML_BYTES)?);
-        if current != item.old_sha256 {
-            if current != item.expected_new_sha256 {
-                return Err(DmcError::instance_busy(
-                    "Instance metadata changed since the interrupted save",
-                ));
-            }
-            instance.replace(CONFIG, &backup)?;
-        }
-        meta.unlink(PENDING)?;
-        Ok(true)
+    pub(crate) fn capture_identity(&self, id: &str) -> DmcResult<InstanceIdentity> {
+        Ok(InstanceIdentity(Arc::new(self.dir(id)?.pin_identity()?)))
     }
 
     /// 经桌面端真人类 L3 红框弹窗确认后执行的底层实例删除原语（持 `acquire_for_delete` 拦截任何运行中关联副本）。
     pub async fn delete_instance_dir(&self, id: &str) -> DmcResult<()> {
+        let expected = self.capture_identity(id)?;
+        self.delete_instance_checked(id, &expected).await
+    }
+
+    pub(crate) async fn delete_instance_checked(
+        &self,
+        id: &str,
+        expected: &InstanceIdentity,
+    ) -> DmcResult<()> {
         let guard = InstanceLockManager.acquire_for_delete(id, &self.db).await?;
+        let expected = expected.clone();
         let store = self.clone();
         let id = id.to_owned();
         tokio::task::spawn_blocking(move || {
             let _guard = guard;
-            store.delete_instance_dir_sync(&id)
+            store.delete_instance_dir_sync(&id, &expected)
         })
         .await
         .map_err(|err| DmcError::internal(format!("Delete instance task failed: {err}")))?
     }
 
-    fn delete_instance_dir_sync(&self, id: &str) -> DmcResult<()> {
+    fn delete_instance_dir_sync(&self, id: &str, expected: &InstanceIdentity) -> DmcResult<()> {
         let base = self.base()?;
         {
             let dir = Rc::new(base.child(id)?);
+            expected.verify(&dir)?;
             decode(&dir.read_bounded(CONFIG, MAX_INSTANCE_TOML_BYTES)?, id)?;
             require_idle(dir.ensure_child(".dmc")?.as_ref())?;
         }
         // 先落盘 `.deleting-<uuid>.json` 墓碑记录，再原子下架原目录，确保中途断电重启后仍能定位并继续清理残留。
         let (tomb_dir, marker_name) = tombstone_names(Uuid::new_v4());
         let record = PendingInstanceDeletion {
+            identity: Some(super::metadata_dir::file_identity(&expected.0)?),
             tomb_dir: tomb_dir.clone(),
             original_id: id.to_owned(),
             created_at: Utc::now().to_rfc3339(),
         };
+        self.db.consume_once(&trust_key(&self.paths, id))?;
         base.replace(&marker_name, &serde_json::to_vec(&record)?)?;
-        if let Err(err) = base.rename(id, &tomb_dir) {
+        expected.verify(&base.child(id)?)?;
+        if let Err(err) = base.publish(id, &tomb_dir) {
             let _ = base.unlink(&marker_name);
             return Err(err);
         }
+        if let Err(err) = expected.verify(&base.child(&tomb_dir)?) {
+            // Restore only into an unoccupied name if a non-cooperating writer swapped the source.
+            base.unlink(&marker_name)?;
+            base.publish(&tomb_dir, id)?;
+            return Err(err);
+        }
+        self.inventory_changed(id, "deleted");
         cleanup_single_tombstone(
             &self.paths.instances_dir(),
             &base,
@@ -364,7 +319,7 @@ impl InstanceStore {
     /// 扫描并清理上次删除中断遗留的已验证 `.deleting-<uuid>` 目录与记录（须在持有 `AppLock` 时调用）。
     pub fn recover_pending_deletions(&self) -> DmcResult<usize> {
         let base = self.base()?;
-        sweep_pending_deletions(&self.paths.instances_dir(), &base)
+        sweep_pending_deletions(&self.db, &self.paths.instances_dir(), &base)
     }
 
     /// 在 Tokio 阻塞池中执行 `recover_pending_deletions`。

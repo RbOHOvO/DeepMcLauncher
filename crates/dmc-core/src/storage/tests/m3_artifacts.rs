@@ -3,12 +3,9 @@
 use std::fs;
 use std::time::{Duration, SystemTime};
 
-use serde_json::json;
-use tokio_util::sync::CancellationToken;
-
 use super::*;
 use crate::security::Redactor;
-use crate::{AppCore, CallRequest, CommandDispatcher, DispatchChannel, ErrorCode};
+use crate::ErrorCode;
 
 #[test]
 fn redacts_disk_and_preview_then_streams_page_with_clamped_limit() {
@@ -199,97 +196,23 @@ fn retention_deletes_expired_and_oldest_oversize_files() {
             .join("cache/artifacts/session")
             .join(format!("{}.txt", summary.artifact_id))
     };
-    let age = |summary: &ArtifactSummary, seconds: u64| {
-        let file = fs::OpenOptions::new()
+    let writable = |summary: &ArtifactSummary| {
+        fs::OpenOptions::new()
             .write(true)
             .open(path(summary))
-            .unwrap();
-        file.set_modified(SystemTime::now() - Duration::from_secs(seconds))
-            .unwrap();
-        file
+            .unwrap()
     };
-    age(&expired, ARTIFACT_RETENTION_SECS as u64 + 10);
-    age(&older, 10).set_len(ARTIFACT_MAX_TOTAL_BYTES).unwrap();
+    writable(&expired)
+        .set_modified(SystemTime::now() - Duration::from_secs(ARTIFACT_RETENTION_SECS as u64 + 10))
+        .unwrap();
+    let file = writable(&older);
+    file.set_len(ARTIFACT_MAX_TOTAL_BYTES).unwrap();
+    file.set_modified(SystemTime::now() - Duration::from_secs(10))
+        .unwrap();
+    drop(file);
     assert_eq!(store.cleanup_expired_and_oversize(now).unwrap(), 2);
     assert!(!path(&expired).exists() && !path(&older).exists());
     assert!(path(&recent).exists());
-}
-
-#[tokio::test]
-async fn dispatch_uses_trusted_session_and_never_decodes_session_from_params() {
-    let temp = tempfile::tempdir().unwrap();
-    let core = AppCore::open(FsPaths::from_roots(
-        temp.path().join("app"),
-        temp.path().join("data"),
-    ))
-    .unwrap();
-    let summary = core
-        .write_redacted_artifact("allowed", "result")
-        .await
-        .unwrap();
-    let dispatcher = CommandDispatcher::new(core, DispatchChannel::LocalHttpApi);
-    let mut req = CallRequest {
-        command: "artifact.read".into(),
-        params: json!({"artifact_id": summary.artifact_id}),
-        confirm_token: None,
-    };
-    let token = CancellationToken::new();
-    assert_eq!(
-        dispatcher
-            .dispatch(req.clone(), token.clone())
-            .await
-            .unwrap_err()
-            .code,
-        ErrorCode::SandboxViolation
-    );
-    assert_eq!(
-        dispatcher
-            .dispatch_for_session(req.clone(), token.clone(), "other")
-            .await
-            .unwrap_err()
-            .code,
-        ErrorCode::SandboxViolation
-    );
-    assert_eq!(
-        dispatcher
-            .dispatch_for_session(req.clone(), token.clone(), "allowed")
-            .await
-            .unwrap()["lines"][0],
-        "result"
-    );
-    req.params["session_id"] = json!("allowed");
-    assert_eq!(
-        dispatcher
-            .dispatch_for_session(req, token, "allowed")
-            .await
-            .unwrap_err()
-            .code,
-        ErrorCode::InvalidParams
-    );
-    let schemas = crate::commands::export_command_schemas(None).unwrap();
-    assert_eq!(schemas["artifact.read"]["offline_supported"], false);
-    assert!(schemas["artifact.read"]["params_schema"]["properties"]
-        .get("session_id")
-        .is_none());
-    for command in [
-        "jar.inspect",
-        "workspace.write",
-        "workspace.search",
-        "mod.list",
-        "mod.toggle",
-        "mod.remove",
-        "crash.analyze",
-    ] {
-        let schema = &schemas[command]["params_schema"];
-        assert!(
-            schema["properties"].get("clone_id").is_some(),
-            "{command}: {schema}"
-        );
-        assert!(!schema["required"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("clone_id")));
-    }
 }
 
 #[test]
@@ -340,70 +263,84 @@ fn read_artifact_page_enforces_line_and_page_byte_budgets() {
     assert!(collected[19].starts_with("19:"));
 }
 
-#[tokio::test]
-async fn artifact_fork_copies_only_selected_owned_ids() {
+#[test]
+fn delete_session_artifacts_verifies_owner_and_removes_only_matching_session() {
     let temp = tempfile::tempdir().unwrap();
-    let paths = FsPaths::from_roots(temp.path().join("app"), temp.path().join("data"));
-    let core = AppCore::open(paths).unwrap();
-    let selected = core
-        .write_redacted_artifact("source", "selected")
-        .await
-        .unwrap()
-        .artifact_id;
-    let skipped = core
-        .write_redacted_artifact("source", "unlisted")
-        .await
-        .unwrap()
-        .artifact_id;
-    let foreign = core
-        .write_redacted_artifact("other", "foreign")
-        .await
-        .unwrap()
-        .artifact_id;
-    let ids = [selected.clone(), selected.clone(), foreign.clone()];
-    assert_eq!(
-        core.clone_artifacts_for_fork("source", "fork", &ids)
-            .await
-            .unwrap(),
-        std::slice::from_ref(&selected)
-    );
-    let store = core.artifact_store().unwrap();
+    let store = ArtifactStore::new(temp.path());
+    let redactor = Redactor::default();
+
+    assert!(!store.delete_session_artifacts("missing_sess").unwrap());
+
+    let s1 = store
+        .write_redacted_artifact("sess_alpha", "alpha content", &redactor)
+        .unwrap();
+    let s2 = store
+        .write_redacted_artifact("sess_beta", "beta content", &redactor)
+        .unwrap();
+    assert!(store.delete_session_artifacts("sess_alpha").unwrap());
+    assert!(!store.delete_session_artifacts("sess_alpha").unwrap());
+    assert!(store
+        .read_artifact_page("sess_alpha", &s1.artifact_id, 0, 10)
+        .is_err());
     assert_eq!(
         store
-            .read_artifact_page("fork", &selected, 0, 10)
+            .read_artifact_page("sess_beta", &s2.artifact_id, 0, 10)
             .unwrap()
             .lines,
-        ["selected"]
+        ["beta content"]
     );
-    for id in [skipped, foreign] {
-        assert_eq!(
-            store
-                .read_artifact_page("fork", &id, 0, 10)
-                .unwrap_err()
-                .code,
-            ErrorCode::SandboxViolation
-        );
-    }
+
+    // Tampered `.session-id` must be rejected without deleting files.
+    fs::write(
+        temp.path().join("cache/artifacts/sess_beta/.session-id"),
+        b"other_owner",
+    )
+    .unwrap();
+    assert_eq!(
+        store
+            .delete_session_artifacts("sess_beta")
+            .unwrap_err()
+            .code,
+        ErrorCode::SandboxViolation
+    );
+    assert!(temp
+        .path()
+        .join("cache/artifacts/sess_beta")
+        .join(format!("{}.txt", s2.artifact_id))
+        .exists());
 }
 
-#[tokio::test]
-async fn mutate_config_merges_updates_and_returns_its_committed_state() {
+#[test]
+fn read_artifact_page_filtered_matches_case_insensitive_with_line_numbers() {
     let temp = tempfile::tempdir().unwrap();
-    let paths = FsPaths::from_roots(temp.path().join("app"), temp.path().join("data"));
-    let core = AppCore::open(paths.clone()).unwrap();
-    let (mirror, network) = tokio::join!(
-        core.mutate_config(|config| {
-            config.mirrors.bmclapi.enabled = true;
-            Ok(())
-        }),
-        core.mutate_config(|config| {
-            config.network.max_concurrency = 3;
-            Ok(())
-        }),
-    );
-    assert!(mirror.unwrap().mirrors.bmclapi.enabled);
-    assert_eq!(network.unwrap().network.max_concurrency, 3);
-    let saved = ConfigStore::new(&paths.app_dir).load().unwrap();
-    assert!(saved.mirrors.bmclapi.enabled);
-    assert_eq!(saved.network.max_concurrency, 3);
+    let store = ArtifactStore::new(temp.path());
+    let redactor = Redactor::default();
+    let body = "alpha\nCreate-1.20.1-6.0.4.jar\nquark.jar\ncreatebetterfps-1.1.3.jar\nomega";
+    let summary = store
+        .write_redacted_artifact("sess_q", body, &redactor)
+        .unwrap();
+
+    let first = store
+        .read_artifact_page_filtered("sess_q", &summary.artifact_id, 0, 1, Some("CREATE"))
+        .unwrap();
+    assert_eq!(first.total_lines, 2);
+    assert!(first.has_more);
+    assert_eq!(first.lines, ["L1: Create-1.20.1-6.0.4.jar"]);
+
+    let second = store
+        .read_artifact_page_filtered("sess_q", &summary.artifact_id, 1, 5, Some("create"))
+        .unwrap();
+    assert_eq!(second.total_lines, 2);
+    assert!(!second.has_more);
+    assert_eq!(second.lines, ["L3: createbetterfps-1.1.3.jar"]);
+
+    let empty = store
+        .read_artifact_page_filtered("sess_q", &summary.artifact_id, 0, 10, Some("no-such-mod"))
+        .unwrap();
+    assert_eq!(empty.total_lines, 0);
+    assert!(!empty.has_more);
+    assert!(empty.lines.is_empty());
 }
+
+#[path = "m3_artifacts_app.rs"]
+mod app_tests;

@@ -13,17 +13,37 @@ use crate::mc::launcher::process_identity::{observe_process, ProcessIdentity};
 use crate::error::{DmcError, DmcResult};
 use crate::types::{ActiveRunRecord, RunState};
 
+mod lease_registry;
 mod m2_tables;
 mod runs;
 mod schema;
+mod trash_queries;
+mod zh_seed;
 
 /// 回收区和中文索引的数据库记录。
 pub use m2_tables::*;
+
+const RUN_BY_ID: &str = "SELECT run_id, instance_id, is_clone, clone_id, state, pid, proc_start_time_ns, started_at, updated_at, exit_code, stopped_by_user
+             FROM active_runs WHERE run_id = ?1";
+const SQL_ACTIVE_RUNS_ALL: &str =
+    "SELECT run_id, instance_id, is_clone, clone_id, state, pid, proc_start_time_ns, started_at, updated_at, exit_code, stopped_by_user
+     FROM active_runs WHERE state != 'EXITED' ORDER BY started_at, run_id";
+const SQL_ACTIVE_RUNS_FORMAL_INSTANCE: &str =
+    "SELECT run_id, instance_id, is_clone, clone_id, state, pid, proc_start_time_ns, started_at, updated_at, exit_code, stopped_by_user
+     FROM active_runs WHERE state != 'EXITED' AND is_clone = 0 AND instance_id = ?1 COLLATE NOCASE ORDER BY started_at, run_id";
+const SQL_ACTIVE_RUNS_INSTANCE_WITH_CLONES: &str =
+    "SELECT run_id, instance_id, is_clone, clone_id, state, pid, proc_start_time_ns, started_at, updated_at, exit_code, stopped_by_user
+     FROM active_runs WHERE state != 'EXITED' AND instance_id = ?1 COLLATE NOCASE ORDER BY started_at, run_id";
+const SQL_ACTIVE_RUNS_CLONE: &str =
+    "SELECT run_id, instance_id, is_clone, clone_id, state, pid, proc_start_time_ns, started_at, updated_at, exit_code, stopped_by_user
+     FROM active_runs WHERE state != 'EXITED' AND is_clone = 1 AND clone_id = ?1 COLLATE NOCASE ORDER BY started_at, run_id";
 
 /// 嵌入式 SQLite 状态库句柄（内部以互斥锁串行化单连接访问，启动时自动执行迁移与崩溃进程对账）。
 #[derive(Debug, Clone)]
 pub struct AppDb {
     connection: Arc<Mutex<Connection>>,
+    trash_root: Option<Arc<trash_queries::TrashRoot>>,
+    pub(super) leases: Option<super::run_leases::RunLeases>,
 }
 
 impl AppDb {
@@ -33,6 +53,8 @@ impl AppDb {
         schema::initialize(&mut connection)?;
         let db = Self {
             connection: Arc::new(Mutex::new(connection)),
+            leases: None,
+            trash_root: None,
         };
         db.reconcile_active_runs()?;
         db.cleanup_expired()?;
@@ -52,11 +74,15 @@ impl AppDb {
         instance_id: &str,
         clone_id: Option<&str>,
     ) -> DmcResult<()> {
-        self.conn()?.execute(
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        tx.execute(
             "INSERT INTO active_runs (run_id, instance_id, is_clone, clone_id, state, started_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, 'STARTING', unixepoch(), unixepoch())",
             params![run_id, instance_id, clone_id.is_some(), clone_id],
         )?;
+        self.sync_run_lease(&tx, run_id, true)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -66,30 +92,26 @@ impl AppDb {
         if pid == 0 {
             return Err(DmcError::invalid_params("Process PID cannot be zero"));
         }
-        let changed = self.conn()?.execute(
-            "UPDATE active_runs SET pid = ?2, updated_at = unixepoch()
+        let conn = self.conn()?;
+        let changed = conn
+            .prepare_cached(
+                "UPDATE active_runs SET pid = ?2, updated_at = unixepoch()
              WHERE run_id = ?1 AND state = 'STARTING'",
-            params![run_id, pid],
-        )?;
+            )?
+            .execute(params![run_id, pid])?;
         if changed == 0 {
             return Err(DmcError::process_not_found(
                 "No matching STARTING run to attach PID",
             ));
         }
-        Ok(())
+        self.sync_run_lease(&conn, run_id, false)
     }
 
     /// 按主键 `run_id` 查询单条运行记录（包含已转入 `EXITED` 的记录及退出码/受控停机标记）。
     pub fn get_run(&self, run_id: &str) -> DmcResult<Option<ActiveRunRecord>> {
-        Ok(self
-            .conn()?
-            .query_row(
-                "SELECT run_id, instance_id, is_clone, clone_id, state, pid, proc_start_time_ns, started_at, updated_at, exit_code, stopped_by_user
-                 FROM active_runs WHERE run_id = ?1",
-                [run_id],
-                read_run,
-            )
-            .optional()?)
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare_cached(RUN_BY_ID)?;
+        Ok(stmt.query_row([run_id], read_run).optional()?)
     }
 
     /// 记录子进程 `pid` 与内核出生时间（Unix 纳秒，保留系统亚秒精度）并转入 `RUNNING`。
@@ -102,17 +124,18 @@ impl AppDb {
         if pid == 0 || proc_start_time_ns <= 0 {
             return Err(DmcError::invalid_params("Process identity is incomplete"));
         }
-        let changed = self.conn()?.execute(
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare_cached(
             "UPDATE active_runs SET state = 'RUNNING', pid = ?2, proc_start_time_ns = ?3, updated_at = unixepoch()
              WHERE run_id = ?1 AND (state = 'STARTING' OR (state = 'RUNNING' AND pid = ?2 AND proc_start_time_ns = ?3))",
-            params![run_id, pid, proc_start_time_ns],
         )?;
+        let changed = stmt.execute(params![run_id, pid, proc_start_time_ns])?;
         if changed == 0 {
             return Err(DmcError::process_not_found(
                 "No matching active run to mark running",
             ));
         }
-        Ok(())
+        self.sync_run_lease(&conn, run_id, false)
     }
 
     /// 将指定 `run_id` 标记为已退出（`EXITED`），并持久化真实退出码与是否受控停机。
@@ -122,16 +145,17 @@ impl AppDb {
         exit_code: Option<i32>,
         stopped_by_user: bool,
     ) -> DmcResult<()> {
-        let changed = self.conn()?.execute(
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare_cached(
             "UPDATE active_runs
              SET state = 'EXITED', exit_code = ?2, stopped_by_user = ?3, updated_at = unixepoch()
              WHERE run_id = ?1",
-            params![run_id, exit_code, stopped_by_user],
         )?;
+        let changed = stmt.execute(params![run_id, exit_code, stopped_by_user])?;
         if changed == 0 {
             return Err(DmcError::process_not_found("Run was not registered"));
         }
-        Ok(())
+        self.sync_run_lease(&conn, run_id, false)
     }
 
     /// 将指定 `run_id` 标记为正常退出（`EXITED`、`exit_code = 0`；真实子进程退出请调用 `mark_run_exited_with_outcome`）。
@@ -143,27 +167,23 @@ impl AppDb {
     pub fn latest_clone_run_id(&self, clone_id: &str) -> DmcResult<Option<String>> {
         Ok(self
             .conn()?
-            .query_row(
+            .prepare_cached(
                 "SELECT run_id FROM active_runs
                  WHERE is_clone = 1 AND clone_id = ?1 COLLATE NOCASE
                  ORDER BY rowid DESC LIMIT 1",
-                [clone_id],
-                |row| row.get(0),
-            )
+            )?
+            .query_row([clone_id], |row| row.get(0))
             .optional()?)
     }
 
     /// 列出全部未退出的运行记录（包含正式实例与全部隔离副本，供全局启动对账使用）。
     pub fn list_non_exited_runs(&self) -> DmcResult<Vec<ActiveRunRecord>> {
-        self.query_active_runs("", &[])
+        self.query_active_runs(SQL_ACTIVE_RUNS_ALL, &[])
     }
 
     /// 仅列出指定正式实例自身的活跃/未核实记录（`is_clone = 0`），保证隔离副本试跑绝不锁死正式实例。
     pub fn list_active_for_instance(&self, id: &str) -> DmcResult<Vec<ActiveRunRecord>> {
-        self.query_active_runs(
-            " AND is_clone = 0 AND instance_id = ?1 COLLATE NOCASE",
-            &[id],
-        )
+        self.query_active_runs(SQL_ACTIVE_RUNS_FORMAL_INSTANCE, &[id])
     }
 
     /// 列出指定 `instance_id` 及其全部关联隔离副本的活跃记录（供 L3 删除父实例前拦截运行中副本）。
@@ -171,34 +191,27 @@ impl AppDb {
         &self,
         id: &str,
     ) -> DmcResult<Vec<ActiveRunRecord>> {
-        self.query_active_runs(" AND instance_id = ?1 COLLATE NOCASE", &[id])
+        self.query_active_runs(SQL_ACTIVE_RUNS_INSTANCE_WITH_CLONES, &[id])
     }
 
     /// 列出指定隔离副本 `clone_id` 的活跃记录（`is_clone = 1`），用于拦截同一副本并发双开。
     pub fn list_active_for_clone(&self, clone_id: &str) -> DmcResult<Vec<ActiveRunRecord>> {
-        self.query_active_runs(
-            " AND is_clone = 1 AND clone_id = ?1 COLLATE NOCASE",
-            &[clone_id],
-        )
+        self.query_active_runs(SQL_ACTIVE_RUNS_CLONE, &[clone_id])
     }
 
     fn query_active_runs(
         &self,
-        extra_clause: &str,
+        sql: &str,
         bind_params: &[&str],
     ) -> DmcResult<Vec<ActiveRunRecord>> {
         let conn = self.conn()?;
-        let sql = format!(
-            "SELECT run_id, instance_id, is_clone, clone_id, state, pid, proc_start_time_ns, started_at, updated_at, exit_code, stopped_by_user
-             FROM active_runs WHERE state != 'EXITED'{extra_clause} ORDER BY started_at, run_id"
-        );
-        let mut stmt = conn.prepare(&sql)?;
+        let mut stmt = conn.prepare_cached(sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(bind_params), read_run)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// 向操作系统探测所有非 `EXITED` 进程的真实存活与出生时间（在 SQLite 事务外采样，再按观测行条件更新）；
-    /// 无出生时间的未核实 `STARTING` 记录保持原状以确保实例锁安全。
+    /// 出生时间缺失时，仅当内核确认 PID 已退出才解锁。
     pub fn reconcile_active_runs(&self) -> DmcResult<()> {
         self.reconcile(self.list_non_exited_runs()?)
     }
@@ -214,22 +227,24 @@ impl AppDb {
         observe: impl Fn(u32) -> ProcessIdentity,
     ) -> DmcResult<()> {
         for run in runs {
-            let (Some(pid), Some(start_ns)) = (run.pid, run.proc_start_time_ns) else {
+            let Some(pid) = run.pid.filter(|pid| *pid != 0) else {
                 continue;
             };
-            if pid == 0 || start_ns <= 0 {
-                continue;
-            }
-            let new_state = match observe(pid) {
-                ProcessIdentity::Gone => "EXITED",
-                // 旧版只写入整秒。无法确认同一秒内是否复用 PID，继续保留实例锁。
-                ProcessIdentity::Started(ns) if ProcessIdentity::ambiguous_start(ns, start_ns) => {
+            let new_state = match (observe(pid), run.proc_start_time_ns.filter(|ns| *ns > 0)) {
+                (ProcessIdentity::Gone, _) => "EXITED",
+                (ProcessIdentity::Started(now), Some(birth))
+                    if ProcessIdentity::ambiguous_start(now, birth) =>
+                {
                     continue
                 }
-                ProcessIdentity::Started(ns) if !ProcessIdentity::matches_start(ns, start_ns) => {
+                (ProcessIdentity::Started(now), Some(birth))
+                    if !ProcessIdentity::matches_start(now, birth) =>
+                {
                     "EXITED"
                 }
-                ProcessIdentity::Started(_) if run.state == RunState::Starting => "RUNNING",
+                (ProcessIdentity::Started(_), Some(_)) if run.state == RunState::Starting => {
+                    "RUNNING"
+                }
                 _ => continue,
             };
             let old_state = if run.state == RunState::Starting {
@@ -237,21 +252,38 @@ impl AppDb {
             } else {
                 "RUNNING"
             };
-            self.conn()?.execute(
-                "UPDATE active_runs SET state = ?1, updated_at = unixepoch()
-                 WHERE run_id = ?2 AND state = ?3 AND pid = ?4 AND proc_start_time_ns = ?5",
-                params![new_state, run.run_id, old_state, pid, start_ns],
-            )?;
+            self.conn()?
+                .prepare_cached(
+                    "UPDATE active_runs SET state = ?1, updated_at = unixepoch()
+                 WHERE run_id = ?2 AND state = ?3 AND pid = ?4 AND proc_start_time_ns IS ?5",
+                )?
+                .execute(params![
+                    new_state,
+                    run.run_id,
+                    old_state,
+                    pid,
+                    run.proc_start_time_ns
+                ])?;
         }
         Ok(())
     }
 
     /// 读取未过期的 `cache_kv` 键值项。
     pub fn get(&self, key: &str) -> DmcResult<Option<String>> {
-        Ok(self.conn()?.query_row(
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare_cached(
             "SELECT value FROM cache_kv WHERE key = ?1 AND (expires_at IS NULL OR expires_at > unixepoch())",
-            [key], |row| row.get(0),
-        ).optional()?)
+        )?;
+        Ok(stmt.query_row([key], |row| row.get(0)).optional()?)
+    }
+
+    /// Read durable cleanup intents using a literal namespace prefix.
+    pub(crate) fn keys_with_prefix(&self, prefix: &str) -> DmcResult<Vec<String>> {
+        let conn = self.conn()?;
+        let mut stmt =
+            conn.prepare("SELECT key FROM cache_kv WHERE substr(key, 1, length(?1)) = ?1")?;
+        let rows = stmt.query_map([prefix], |row| row.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// 写入带可选秒级 TTL 的 `cache_kv` 条目（`None` 永不过期，`Some(0)` 立即过期）。
@@ -263,11 +295,12 @@ impl AppDb {
                     .ok_or_else(|| DmcError::invalid_params("Cache TTL exceeds timestamp range"))
             })
             .transpose()?;
-        self.conn()?.execute(
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare_cached(
             "INSERT INTO cache_kv (key, value, expires_at) VALUES (?1, ?2, ?3)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value, expires_at = excluded.expires_at",
-            params![key, value, expires_at],
         )?;
+        stmt.execute(params![key, value, expires_at])?;
         Ok(())
     }
 
@@ -276,11 +309,8 @@ impl AppDb {
         let mut conn = self.conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let entry: Option<(String, Option<i64>)> = tx
-            .query_row(
-                "DELETE FROM cache_kv WHERE key = ?1 RETURNING value, expires_at",
-                [key],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
+            .prepare_cached("DELETE FROM cache_kv WHERE key = ?1 RETURNING value, expires_at")?
+            .query_row([key], |row| Ok((row.get(0)?, row.get(1)?)))
             .optional()?;
         tx.commit()?;
         let now = chrono::Utc::now().timestamp();
@@ -299,17 +329,17 @@ impl AppDb {
             pattern.push(ch);
         }
         pattern.push('%');
-        Ok(self.conn()?.execute(
-            "DELETE FROM cache_kv WHERE key LIKE ?1 ESCAPE '\\'",
-            [pattern],
-        )?)
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare_cached("DELETE FROM cache_kv WHERE key LIKE ?1 ESCAPE '\\'")?;
+        Ok(stmt.execute([pattern])?)
     }
 
     /// 清理所有已过期的 `cache_kv` 记录并返回删除行数。
     pub fn cleanup_expired(&self) -> DmcResult<usize> {
         Ok(self
             .conn()?
-            .execute("DELETE FROM cache_kv WHERE expires_at <= unixepoch()", [])?)
+            .prepare_cached("DELETE FROM cache_kv WHERE expires_at <= unixepoch()")?
+            .execute([])?)
     }
 }
 

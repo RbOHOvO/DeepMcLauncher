@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+base64.workspace = true
 chrono.workspace = true
 dmc-core = { path = "../dmc-core" }
 futures-util.workspace = true

@@ -1,14 +1,13 @@
 //! 冻结工具参数校验及从可信注册记录解析读写目标。
 
-use std::{path::Path, sync::Arc};
+use std::sync::Arc;
 
-use dmc_core::mc::{clones::clone_root_for_instance, InstanceSubdirKind};
-use dmc_core::security::{evaluate_risk, RiskTarget};
+use dmc_core::mc::clones::clone_root_for_instance;
 use dmc_core::storage::{validate_id, InstanceStore};
-use dmc_core::{AppCore, DmcError, DmcResult, RiskLevel};
+use dmc_core::{AppCore, DmcError, DmcResult};
 use serde_json::Value;
 
-use super::{AccessMode, TargetKey};
+use super::{policy, TargetKey};
 use crate::llm_sse::StreamToolCall;
 use crate::tools::{decode_tool_name, FrozenTools};
 
@@ -25,22 +24,6 @@ pub(super) struct Target {
 /// 从模型工具名解码启动器命令。
 pub(super) fn command(call: &StreamToolCall) -> String {
     decode_tool_name(&call.name).unwrap_or_else(|| call.name.clone())
-}
-
-/// 返回命令所需的读写屏障。
-pub(super) fn access(command: &str) -> AccessMode {
-    match command {
-        "instance.clone"
-        | "instance.apply_clone"
-        | "instance.discard_clone"
-        | "mod.install"
-        | "mod.toggle"
-        | "mod.remove"
-        | "mc.launch"
-        | "mc.stop"
-        | "workspace.edit" => AccessMode::Mutating,
-        _ => AccessMode::ReadOnly,
-    }
 }
 
 /// 对照冻结的工具定义校验模型的原始参数。
@@ -63,16 +46,43 @@ pub(super) fn validate(tools: &FrozenTools, name: &str, args: &Value) -> DmcResu
             return Err(DmcError::invalid_params(format!("缺少必填字段 {key}")));
         }
     }
+    if tools
+        .tool_to_cmd
+        .get(name)
+        .is_some_and(|cmd| tools.mcp_binding(cmd).is_some())
+    {
+        return Ok(());
+    }
     if let Some(alternatives) = schema["oneOf"].as_array() {
         if alternatives
             .iter()
-            .filter(|rule| required_present(&rule["required"]))
+            .filter(|rule| {
+                required_present(&rule["required"])
+                    && rule["properties"].as_object().is_none_or(|properties| {
+                        properties.iter().all(|(key, schema)| {
+                            schema.get("const").is_none_or(|v| args.get(key) == Some(v))
+                        }) && (rule["additionalProperties"] != false
+                            || args.keys().all(|key| properties.contains_key(key)))
+                    })
+            })
             .count()
             != 1
         {
-            return Err(DmcError::invalid_params(
-                "必须且只能指定 instance_id 或 clone_id",
-            ));
+            if name == "mod__bisect" {
+                return Err(DmcError::invalid_params(
+                    "字段必须与二分操作的 action 定义完全匹配。",
+                ));
+            }
+            let choices: Vec<&str> = alternatives
+                .iter()
+                .filter_map(|rule| rule["required"].as_array()?.first()?.as_str())
+                .collect();
+            let msg = if choices.is_empty() {
+                "必须且只能指定 instance_id 或 clone_id".to_owned()
+            } else {
+                format!("必须且只能指定 {} 之一", choices.join(" / "))
+            };
+            return Err(DmcError::invalid_params(msg));
         }
     }
     for (key, value) in args {
@@ -82,17 +92,35 @@ pub(super) fn validate(tools: &FrozenTools, name: &str, args: &Value) -> DmcResu
                     .with_hint(format!("允许的定义：{}", schema["properties"][key])),
             );
         }
-        if (key.ends_with("_id") || key == "run_id") && value.is_string() {
+        if is_launcher_entity_id_key(key) && value.is_string() {
             validate_id(value.as_str().unwrap_or_default())?;
         }
     }
     Ok(())
 }
 
+fn is_launcher_entity_id_key(key: &str) -> bool {
+    matches!(
+        key,
+        "baseline_run_id"
+            | "trial_run_id"
+            | "trial_id"
+            | "campaign_id"
+            | "instance_id"
+            | "clone_id"
+            | "run_id"
+            | "artifact_id"
+            | "snapshot_id"
+            | "account_id"
+            | "id"
+    )
+}
+
 fn valid_value(schema: &Value, value: &Value) -> bool {
     let valid_type = match schema["type"].as_str() {
         Some("string") => value.is_string(),
         Some("boolean") => value.is_boolean(),
+        Some("object") => value.is_object(),
         Some("integer") => value.as_u64().is_some_and(|n| {
             n >= schema["minimum"].as_u64().unwrap_or_default() && usize::try_from(n).is_ok()
         }),
@@ -107,10 +135,80 @@ fn valid_value(schema: &Value, value: &Value) -> bool {
             .is_none_or(|items| items.contains(value))
 }
 
+#[derive(Default)]
 struct TargetIds {
     instance: Option<String>,
     clone: Option<String>,
     run: Option<String>,
+}
+
+fn extract_target_ids(cmd: &str, args: &Value) -> DmcResult<TargetIds> {
+    let params = if cmd == "launcher.invoke" {
+        args.get("params").filter(|v| v.is_object())
+    } else {
+        Some(args)
+    };
+    let Some(params) = params else {
+        return Ok(TargetIds::default());
+    };
+    let mut explicit_ids = [
+        params.get("instance_id").and_then(Value::as_str),
+        params.get("id").and_then(Value::as_str),
+        params
+            .get("config")
+            .and_then(|c| c.get("id"))
+            .and_then(Value::as_str),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|s| !s.is_empty());
+    let instance = explicit_ids.next();
+    if explicit_ids.any(|id| Some(id) != instance) {
+        return Err(DmcError::invalid_params(
+            "请求中存在相互冲突的版本标识字段（instance_id / id / config.id）。",
+        ));
+    }
+    let instance = instance.map(str::to_owned);
+    let clone = params
+        .get("clone_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if cmd == "content.install"
+        || (cmd == "launcher.invoke"
+            && args.get("command").and_then(Value::as_str) == Some("content.install"))
+    {
+        let kind = params
+            .get("content_kind")
+            .or_else(|| params.get("project_type"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        if kind == "modpack" && (instance.is_some() || clone.is_some()) {
+            return Err(DmcError::invalid_params(
+                "安装整合包会自动新建独立版本，请勿传入 instance_id 或 clone_id。",
+            ));
+        }
+        if !kind.is_empty() && kind != "modpack" && instance.is_none() && clone.is_none() {
+            return Err(DmcError::invalid_params(
+                "安装模组/光影/资源包/数据包必须指定 instance_id 或 clone_id。",
+            ));
+        }
+    }
+    let run = params
+        .get("run_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    for id in [&instance, &clone, &run].into_iter().flatten() {
+        validate_id(id)?;
+    }
+    Ok(TargetIds {
+        instance,
+        clone,
+        run,
+    })
 }
 
 /// 整批校验参数，仅把解析目标所需的标识交给阻塞线程。
@@ -123,12 +221,19 @@ pub(super) async fn resolve_batch(
         .iter()
         .map(|call| {
             let args = &call.arguments;
-            let ids = validate(tools, &call.name, args).map(|()| TargetIds {
-                instance: args["instance_id"].as_str().map(str::to_owned),
-                clone: args["clone_id"].as_str().map(str::to_owned),
-                run: args["run_id"].as_str().map(str::to_owned),
+            let cmd = tools.command_for_tool(&call.name);
+            let is_mcp = tools.mcp_binding(&cmd).is_some();
+            let ids = validate(tools, &call.name, args).and_then(|()| {
+                if is_mcp {
+                    return Ok(TargetIds::default());
+                }
+                if cmd == "launcher.invoke" {
+                    let inner = args.get("command").and_then(Value::as_str).unwrap_or("");
+                    policy::validate_launcher_command(tools, inner)?;
+                }
+                extract_target_ids(&cmd, args)
             });
-            (command(call), ids)
+            (cmd, ids)
         })
         .collect();
     crate::blocking::run(move || {
@@ -154,6 +259,14 @@ fn resolve(core: &AppCore, name: &str, ids: TargetIds) -> DmcResult<Target> {
             .db()?
             .get_run(run_id)?
             .ok_or_else(|| DmcError::not_found("未找到指定运行"))?;
+        if instance.as_ref().is_some_and(|id| *id != run.instance_id)
+            || clone
+                .as_ref()
+                .is_some_and(|id| run.clone_id.as_ref() != Some(id))
+            || (instance.is_some() && clone.is_none() && run.clone_id.is_some())
+        {
+            return Err(DmcError::invalid_params("指定的运行不属于所选版本或副本。"));
+        }
         instance = Some(run.instance_id);
         clone = run.clone_id;
     }
@@ -184,49 +297,6 @@ fn resolve(core: &AppCore, name: &str, ids: TargetIds) -> DmcResult<Target> {
         instance,
         clone,
     })
-}
-
-/// 判定实际目标路径的风险等级。
-pub(super) fn risk(
-    core: &AppCore,
-    name: &str,
-    args: &Value,
-    target: &Target,
-) -> DmcResult<RiskLevel> {
-    if name == "goal.update" {
-        return Ok(RiskLevel::Safe);
-    }
-    let Some(instance) = target.instance.as_deref() else {
-        return evaluate_risk(name, RiskTarget::NoPath);
-    };
-    let root = match &target.clone {
-        Some(id) => clone_root_for_instance(&core.paths()?.data_root, instance, id)?,
-        None => core.resolve_instance_subdir(instance, InstanceSubdirKind::Root)?,
-    };
-    let relative = args["rel_path"].as_str().map(Path::new);
-    if matches!(name, "mod.toggle" | "mod.remove")
-        && relative.is_some_and(|path| {
-            path.strip_prefix("mods").ok().is_none_or(|rest| {
-                rest.components().count() != 1 || rest.to_string_lossy().contains(['/', '\\'])
-            })
-        })
-    {
-        return Err(DmcError::sandbox_violation("模组路径必须位于 mods 目录下"));
-    }
-    let level = evaluate_risk(
-        name,
-        RiskTarget::Instance {
-            root: &root,
-            relative,
-            is_clone: target.clone.is_some(),
-        },
-    )?;
-    if level == RiskLevel::Safe
-        && (name == "instance.apply_clone" || (name == "mod.remove" && target.clone.is_none()))
-    {
-        return Ok(RiskLevel::Confirm);
-    }
-    Ok(level)
 }
 
 #[cfg(test)]

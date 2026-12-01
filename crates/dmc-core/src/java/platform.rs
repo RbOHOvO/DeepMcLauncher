@@ -1,9 +1,12 @@
-//! 宿主机操作系统、CPU 架构描述与 Apple Silicon Rosetta 2 状态探测。
+//! 为 Java 匹配、启动参数和脚本导出提供宿主机平台、物理内存与 Rosetta 状态。
 //!
 //! 负责将当前运行环境统一映射为 Mojang / Adoptium 所需的平台标识，并在 Apple Silicon
 //! Mac 上探测 Rosetta 2 转译层是否就绪（供 `MC <= 1.18.2` 旧版兼容提示使用）。
 
-use std::{path::Path, sync::OnceLock};
+use std::{
+    path::Path,
+    sync::{LazyLock, OnceLock},
+};
 
 use crate::types::TargetArch;
 
@@ -78,12 +81,16 @@ impl HostPlatform {
     }
 
     /// 返回当前宿主机真实的操作系统与 CPU 架构。
-    pub const fn current() -> Self {
-        let arch = if cfg!(target_arch = "aarch64") {
-            TargetArch::Arm64
-        } else {
-            TargetArch::X86_64
-        };
+    pub fn current() -> Self {
+        static ARCH: LazyLock<TargetArch> = LazyLock::new(|| {
+            #[cfg(target_os = "macos")]
+            let native_arm =
+                sysctl_flag(c"hw.optional.arm64") || sysctl_flag(c"sysctl.proc_translated");
+            #[cfg(not(target_os = "macos"))]
+            let native_arm = false;
+            hardware_arch(cfg!(target_arch = "aarch64"), native_arm)
+        });
+        let arch = *ARCH;
         Self {
             os: HostOs::current(),
             arch,
@@ -94,6 +101,42 @@ impl HostPlatform {
     pub const fn is_apple_silicon(self) -> bool {
         matches!(self.os, HostOs::MacOs) && matches!(self.arch, TargetArch::Arm64)
     }
+}
+
+fn hardware_arch(compiled_arm: bool, native_arm: bool) -> TargetArch {
+    if compiled_arm || native_arm {
+        TargetArch::Arm64
+    } else {
+        TargetArch::X86_64
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn sysctl_flag(name: &std::ffi::CStr) -> bool {
+    use std::ffi::{c_char, c_int, c_void};
+    unsafe extern "C" {
+        fn sysctlbyname(
+            name: *const c_char,
+            value: *mut c_void,
+            len: *mut usize,
+            new_value: *mut c_void,
+            new_len: usize,
+        ) -> c_int;
+    }
+    let mut value: c_int = 0;
+    let size = std::mem::size_of_val(&value);
+    let mut len = size;
+    // SAFETY: name is NUL-terminated, value and len remain valid for this read-only call.
+    let rc = unsafe {
+        sysctlbyname(
+            name.as_ptr(),
+            (&raw mut value).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    rc == 0 && len == size && value == 1
 }
 
 /// Apple Silicon Mac 上 Rosetta 2（x86_64 转译层）的安装状态。
@@ -112,6 +155,22 @@ pub enum RosettaStatus {
 
 /// macOS 官方安装 Rosetta 2 的终端命令。
 pub const ROSETTA_INSTALL_CMD: &str = "softwareupdate --install-rosetta";
+
+/// 进程内仅查询一次物理总内存（MiB）。启动堆预算取决于总容量，无需随空闲内存刷新。
+pub fn cached_total_memory_mb() -> Option<u64> {
+    static TOTAL_MIB: LazyLock<Option<u64>> = LazyLock::new(|| {
+        let mut system = sysinfo::System::new();
+        system.refresh_memory();
+        let mib = system.total_memory() / (1024 * 1024);
+        (mib > 0).then_some(mib)
+    });
+    *TOTAL_MIB
+}
+
+/// 兼容既有宿主机快照接口：查询不到内存时沿用零值。
+pub fn host_total_memory_mib() -> u64 {
+    cached_total_memory_mb().unwrap_or_default()
+}
 
 /// 探测 Apple Silicon 宿主机是否已安装 Rosetta 2。
 ///
@@ -171,3 +230,7 @@ fn rosetta_available() -> bool {
 
     false
 }
+
+#[cfg(test)]
+#[path = "platform_tests.rs"]
+mod tests;

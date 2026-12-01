@@ -3,7 +3,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { dmcCall } from "@/api/dmc";
 import type { InstanceRecord } from "@/api/types";
 import { fetchCached, peekCached, setCached, snapshotListKey, syncAfterInstanceMutation } from "@/state/dataCache";
-import { useAppStore } from "@/state/store";
+import { useAppActions } from "@/state/store";
 import { formatModError } from "./modActions";
 import { useOperation, useQuery } from "./operations";
 
@@ -51,18 +51,24 @@ const deleteQueues = new Map<string, Promise<void>>();
 export default function SnapshotsTab({ instance }: { instance: InstanceRecord }) {
   const instance_id = instance.id;
   const snapshots = useQuery(() => dmcCall<Snapshot[]>("snapshot.list", { instance_id }),
-    [instance_id], snapshotListKey(instance_id));
+    snapshotListKey(instance_id));
   const { busy, error, run } = useOperation();
-  const { pushToast, refreshAll } = useAppStore();
+  const { pushToast, refreshAll } = useAppActions();
   const [missing, setMissing] = useState<Preflight | null>(null);
   const [recovery, setRecovery] = useState("");
   const [creating, setCreating] = useState(false);
   const [actionError, setActionError] = useState("");
-  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [selected, setSelected] = useState<Set<string>>(() => new Set());
+  const aliveRef = useRef(true);
   const lastClickedIdx = useRef<number | null>(null);
   const items = useMemo(() => snapshots.data ?? [], [snapshots.data]);
   const picked = items.filter((item) => selected.has(item.snapshot_id));
   const disabled = Boolean(busy);
+
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => { aliveRef.current = false; };
+  }, []);
 
   useEffect(() => {
     setSelected(new Set());
@@ -79,6 +85,7 @@ export default function SnapshotsTab({ instance }: { instance: InstanceRecord })
         setRecovery(`检测到中断写入需人工核对。已更改：${unknown_files.join("、") || "无"}。缺少备份：${missing_backups.join("、") || "无"}。`);
       }
     }).catch(() => {});
+    return () => { alive = false; };
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [instance_id]);
 
@@ -117,9 +124,9 @@ export default function SnapshotsTab({ instance }: { instance: InstanceRecord })
       );
       pushToast({ tone: "success", message: "已记录当前配置" });
     } catch (failure) {
-      setActionError(formatModError(failure));
+      if (aliveRef.current) setActionError(formatModError(failure));
     } finally {
-      setCreating(false);
+      if (aliveRef.current) setCreating(false);
     }
   }
 
@@ -143,7 +150,7 @@ export default function SnapshotsTab({ instance }: { instance: InstanceRecord })
           await dmcCall("snapshot.delete", { instance_id, snapshot_id });
         }
       } catch (failure) {
-        setActionError(formatModError(failure));
+        if (aliveRef.current) setActionError(formatModError(failure));
         await fetchCached(
           snapshotListKey(instance_id),
           () => dmcCall<Snapshot[]>("snapshot.list", { instance_id }),

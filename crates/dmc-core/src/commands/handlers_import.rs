@@ -1,20 +1,23 @@
 //! 本地整合包（Modrinth / CurseForge / MCBBS / MultiMC）导入处理器。
 //!
-//! 严格遵循 INV-03（显式宿主机路径经 `RiskTarget::HostPath` 走桌面 L3 60s 审批）、
-//! 防 Zip Slip / 防解压炸弹解包、多源并发下载校验与失败自动回滚清理半残实例目录。
+//! 严格遵循 INV-03（普通导入与原生拖放导入均经 `RiskTarget::HostPath` 走桌面 L3 60s 审批）、
+//! 防 Zip Slip / 防解压炸弹解包、多源并发下载校验与失败回滚错误上报及待清理标记。
 
-use std::fs::File;
-use std::path::Path;
+#[path = "handlers_import_cf.rs"]
+mod cf_ops;
+
+use std::path::{Path, PathBuf};
 
 use chrono::Utc;
 use serde_json::Value;
-use sha2::{Digest, Sha512};
+use tokio_util::sync::CancellationToken;
 use ulid::Ulid;
 use uuid::Uuid;
 
+use crate::commands::path_utils::expand_tilde;
 use crate::commands::schema::result;
 use crate::commands::schema_gui::{ImportModpackParams, InstallInstanceParams};
-use crate::commands::{check_cancel, Invocation};
+use crate::commands::{check_cancel, DispatchChannel, Invocation};
 use crate::content::mods::hash_mod_stream;
 use crate::content::search::public_mod_url;
 use crate::error::{DmcError, DmcResult};
@@ -22,18 +25,24 @@ use crate::mc::modpack::{
     extract_modpack_overrides, parse_modpack_archive, ModpackImportReport, ModpackRemoteFile,
     ParsedModpack,
 };
+use crate::net::downloader::DownloadPlan;
 use crate::security::{evaluate_risk, RiskTarget};
+use crate::storage::dir_handle::BoundDir;
 use crate::types::{AssetKind, DownloadItem, GameSpec, HashSpec, InstanceConfig};
+use crate::AppCore;
+
+use cf_ops::resolve_curseforge_pack_files;
 
 /// 从宿主机整合包归档创建全新独立版本、解包覆盖目录、下载校验远端模组并补齐游戏核心。
 pub(in crate::commands) async fn import_instance(
     ctx: Invocation<'_>,
-    p: ImportModpackParams,
+    mut p: ImportModpackParams,
 ) -> DmcResult<Value> {
     check_cancel(&ctx.cancel)?;
     if p.archive_path.as_os_str().is_empty() {
         return Err(DmcError::invalid_params("archive_path 不能为空。"));
     }
+    p.archive_path = expand_tilde(&p.archive_path)?;
     let risk = evaluate_risk("instance.import", RiskTarget::HostPath(&p.archive_path))?;
     let target_label = p.archive_path.to_string_lossy().into_owned();
     ctx.authorize(
@@ -47,44 +56,103 @@ pub(in crate::commands) async fn import_instance(
 }
 
 impl crate::commands::CommandDispatcher {
-    /// 仅供桌面宿主在核验操作系统原生拖放路径后调用，绝不经由 HTTP/CLI/AI 命令派发暴露。
+    /// 仅供桌面宿主在核验操作系统原生拖放票据后调用，仍强制触发桌面 L3 60 秒红框确认（INV-03）。
     pub async fn import_os_dropped_modpack(
         &self,
-        archive_path: std::path::PathBuf,
+        archive_path: PathBuf,
         name: Option<String>,
         install_core: bool,
-        cancel: tokio_util::sync::CancellationToken,
+        cancel: CancellationToken,
     ) -> DmcResult<ModpackImportReport> {
-        if self.channel != crate::commands::DispatchChannel::DesktopUi {
+        self.import_os_dropped_modpack_with_call_id(archive_path, name, install_core, cancel, None)
+            .await
+    }
+
+    /// 仅供桌面宿主在核验操作系统原生拖放票据后调用（支持透传 `call_id` 精确取消），统一走标准 L3 60s 审批。
+    pub async fn import_os_dropped_modpack_with_call_id(
+        &self,
+        archive_path: PathBuf,
+        name: Option<String>,
+        install_core: bool,
+        cancel: CancellationToken,
+        call_id: Option<&str>,
+    ) -> DmcResult<ModpackImportReport> {
+        let display = archive_path.clone();
+        self.import_os_dropped_modpack_with_display(
+            archive_path,
+            &display,
+            name,
+            install_core,
+            cancel,
+            call_id,
+        )
+        .await
+    }
+
+    /// 仅供桌面宿主在核验并暂存操作系统拖放票据后调用：L3 弹窗展示用户原始拖放路径 `display_path`，解包读取已验真暂存副本 `archive_path`。
+    pub async fn import_os_dropped_modpack_with_display(
+        &self,
+        archive_path: PathBuf,
+        display_path: &Path,
+        name: Option<String>,
+        install_core: bool,
+        cancel: CancellationToken,
+        call_id: Option<&str>,
+    ) -> DmcResult<ModpackImportReport> {
+        if self.channel != DispatchChannel::DesktopUi {
             return Err(DmcError::approval_denied(
-                "仅桌面窗口原生拖放通道可免弹窗导入整合包。",
+                "仅桌面窗口原生拖放通道可调用整合包拖放导入。",
             ));
         }
+        if archive_path.as_os_str().is_empty() || display_path.as_os_str().is_empty() {
+            return Err(DmcError::invalid_params("archive_path 不能为空。"));
+        }
+        let expanded = expand_tilde(&archive_path)?;
         let dummy_req = crate::CallRequest {
             command: "instance.import".into(),
             params: Value::Null,
             confirm_token: None,
         };
+        let normalized_call_id = call_id.map(str::trim).filter(|id| !id.is_empty());
         let ctx = Invocation {
             dispatcher: self,
             request: &dummy_req,
             cancel,
             confirmed: false,
             session_id: None,
+            call_id: normalized_call_id,
         };
-        import_instance_authorized(
-            ctx,
-            ImportModpackParams {
-                archive_path,
-                name,
-                install_core,
-            },
-        )
-        .await
+        let run = async {
+            let risk = evaluate_risk("instance.import", RiskTarget::HostPath(display_path))?;
+            let target_label = display_path.to_string_lossy().into_owned();
+            ctx.authorize(
+                risk,
+                &target_label,
+                "读取本地整合包文件并创建全新独立版本，不会改动现有版本与存档。",
+            )
+            .await?;
+            import_instance_authorized(
+                ctx,
+                ImportModpackParams {
+                    archive_path: expanded,
+                    name,
+                    install_core,
+                },
+            )
+            .await
+        };
+        match run.await {
+            Ok(report) => Ok(report),
+            Err(mut err) => {
+                err.message = self.redact(&err.message);
+                err.hint = err.hint.map(|h| self.redact(&h));
+                Err(err)
+            }
+        }
     }
 }
 
-/// 在已完成授权（桌面 L3 审批或操作系统原生拖放核验）后执行完整整合包导入事务。
+/// 在已完成授权（如桌面 L3 审批或受控远端市场整合包临时下载）后执行完整整合包导入事务。
 pub(in crate::commands) async fn import_instance_authorized(
     ctx: Invocation<'_>,
     p: ImportModpackParams,
@@ -117,23 +185,43 @@ pub(in crate::commands) async fn import_instance_authorized(
     );
     config.validate()?;
 
-    {
+    let identity = {
         let _config_guard = ctx.lock_instance_config().await?;
-        ctx.core().create_instance(&config).await?;
-    }
+        ctx.core().create_instance_for_import(&config).await?
+    };
 
     let core_cleanup = ctx.core().clone();
-    let import_result = run_import_steps(ctx, &p, &instance_id, &display_name, &parsed).await;
+    let import_result: DmcResult<ModpackImportReport> = async {
+        let _install_guard = ctx.core().begin_instance_install(&instance_id)?;
+        run_import_steps(ctx, &p, &instance_id, &display_name, parsed).await
+    }
+    .await;
     match import_result {
         Ok(report) => Ok(report),
-        Err(err) => {
-            // 导入失败或中途取消时清理本次新建的半残实例，不污染版本列表。
-            let _ = core_cleanup
-                .delete_instance_after_approval(&instance_id)
-                .await;
-            Err(err)
-        }
+        Err(err) => Err(rollback_failed_import(&core_cleanup, &instance_id, identity, err).await),
     }
+}
+
+/// 导入或外部版本迁移中途失败时回滚删除新建的半成品版本；若清理本身失败，保留原始错误并附带清理错误与残留 `instance_id` 及待清理登记。
+pub(in crate::commands) async fn rollback_failed_import(
+    core: &AppCore,
+    instance_id: &str,
+    identity: crate::storage::instances::InstanceIdentity,
+    mut err: DmcError,
+) -> DmcError {
+    if let Err(cleanup_err) = core.cleanup_failed_import(instance_id, identity).await {
+        err.message = format!(
+            "{}（清理残留半成品版本 {instance_id} 失败：{}）",
+            err.message, cleanup_err.message
+        );
+        let extra_hint =
+            format!("请核实版本 {instance_id} 的运行状态；仅已隔离的残留目录可在重启后自动清理。");
+        err.hint = Some(match err.hint.take() {
+            Some(existing) if !existing.is_empty() => format!("{existing} {extra_hint}"),
+            _ => extra_hint,
+        });
+    }
+    err
 }
 
 async fn run_import_steps(
@@ -141,15 +229,14 @@ async fn run_import_steps(
     p: &ImportModpackParams,
     instance_id: &str,
     display_name: &str,
-    parsed: &ParsedModpack,
+    parsed: ParsedModpack,
 ) -> DmcResult<ModpackImportReport> {
     check_cancel(&ctx.cancel)?;
     let core = ctx.core().clone();
     let instance_root = core.instance_dir(instance_id)?;
 
-    // 1. 先安全解包 overrides / client-overrides（按覆盖优先级顺序写入）。
     let archive_for_extract = p.archive_path.clone();
-    let prefixes = parsed.override_prefixes.clone();
+    let prefixes = parsed.override_prefixes;
     let root_for_extract = instance_root.clone();
     let extracted_files = tokio::task::spawn_blocking(move || {
         extract_modpack_overrides(&archive_for_extract, &prefixes, &root_for_extract)
@@ -158,14 +245,29 @@ async fn run_import_steps(
     .map_err(|err| DmcError::internal(format!("整合包解包任务异常：{err}")))??;
     check_cancel(&ctx.cancel)?;
 
-    // 2. 并发下载整合包声明的远端文件（如 Modrinth .mrpack 的模组与资源）并核验哈希。
+    let (mut remote_files, mut skipped_curseforge_files) =
+        (parsed.remote_files, parsed.preview.skipped_curseforge_files);
+    if parsed.preview.format == crate::mc::modpack::ModpackFormat::Curseforge
+        && skipped_curseforge_files > 0
+    {
+        if let Some(cf_client) = ctx.core().curseforge_client()? {
+            let (cf_files, cf_skipped) = resolve_curseforge_pack_files(
+                &cf_client,
+                &p.archive_path,
+                &parsed.root_prefix,
+                ctx.cancel.clone(),
+            )
+            .await?;
+            remote_files.extend(cf_files);
+            skipped_curseforge_files = cf_skipped;
+        }
+    }
     let downloaded_pack_files =
-        download_pack_files(&ctx, &instance_root, &parsed.remote_files).await?;
+        download_pack_files(&ctx, instance_id, &instance_root, remote_files).await?;
     check_cancel(&ctx.cancel)?;
 
-    // 3. 补齐游戏客户端、加载器与资源索引至共享池，导入完成后即可直接启动。
     let (downloaded_core_files, required_java_major) = if p.install_core {
-        let core_val = super::mc_install_instance(
+        let core_val = super::mc_install_instance_inner(
             ctx,
             InstallInstanceParams {
                 instance_id: instance_id.to_owned(),
@@ -187,78 +289,76 @@ async fn run_import_steps(
         instance_id: instance_id.to_owned(),
         name: display_name.to_owned(),
         format: parsed.preview.format,
-        mc_version: parsed.preview.mc_version.clone(),
+        mc_version: parsed.preview.mc_version,
         loader: parsed.preview.loader,
-        loader_version: parsed.preview.loader_version.clone(),
+        loader_version: parsed.preview.loader_version,
         extracted_files,
         downloaded_pack_files,
         downloaded_core_files,
-        skipped_curseforge_files: parsed.preview.skipped_curseforge_files,
+        skipped_curseforge_files,
         required_java_major,
     })
 }
 
 async fn download_pack_files(
     ctx: &Invocation<'_>,
+    instance_id: &str,
     instance_root: &Path,
-    files: &[ModpackRemoteFile],
+    mut files: Vec<ModpackRemoteFile>,
 ) -> DmcResult<usize> {
     if files.is_empty() {
         return Ok(0);
     }
     let mut items = Vec::with_capacity(files.len());
-    for entry in files {
-        let dest = instance_root.join(&entry.rel_path);
-        if let Some(parent) = dest.parent() {
-            tokio::fs::create_dir_all(parent).await?;
-        }
-        items.push(DownloadItem {
-            url: entry.urls[0].clone(),
-            asset_kind: AssetKind::Mod,
-            dest_path: dest,
-            hash: entry.sha1.clone().map(HashSpec::Sha1),
-            expected_size: entry.file_size,
-            allow_mirrors: false,
+    for entry in &mut files {
+        let (first, fallbacks) = entry
+            .urls
+            .split_first()
+            .ok_or_else(|| DmcError::invalid_params("整合包缺少下载地址。"))?;
+        items.push(DownloadPlan {
+            item: DownloadItem {
+                url: first.clone(),
+                asset_kind: AssetKind::Mod,
+                dest_path: instance_root.join(&entry.rel_path),
+                hash: entry.sha1.take().map(HashSpec::Sha1),
+                expected_size: entry.file_size,
+                allow_mirrors: false,
+            },
+            fallback_urls: fallbacks.to_vec(),
+            sha512: entry.sha512.take(),
         });
     }
     let report = ctx
         .core()
         .downloader()
-        .download_batch(
+        .download_plans(
             format!("modpack_{}", Ulid::new()),
-            "instance.import",
+            "instance.import".into(),
+            Some(instance_id.to_owned()),
+            ctx.call_id_owned(),
             items,
             ctx.cancel.clone(),
         )
         .await?;
 
-    // 额外校验 SHA-512（若声明）并登记 mods/ 来源以支持后续快照溯源与回收区保护。
-    let db = ctx.core().db_opt().cloned();
+    let Some(db) = ctx.core().db_opt().cloned() else {
+        return Ok(report.completed_files);
+    };
     let root = instance_root.to_owned();
-    let files_owned = files.to_vec();
     tokio::task::spawn_blocking(move || -> DmcResult<()> {
-        for entry in &files_owned {
-            let dest = root.join(&entry.rel_path);
-            let mut file = File::open(&dest)?;
-            let mut sha512 = Sha512::new();
-            let (sha256, _) = hash_mod_stream(&mut file, |chunk| sha512.update(chunk))?;
-            if let Some(expected) = &entry.sha512 {
-                let actual = hex::encode(sha512.finalize());
-                if !actual.eq_ignore_ascii_case(expected) {
-                    let _ = std::fs::remove_file(&dest);
-                    return Err(DmcError::hash_mismatch(format!(
-                        "整合包文件 {} SHA-512 校验失败。",
-                        entry.rel_path
-                    )));
-                }
-            }
-            if entry.rel_path.starts_with("mods/") {
-                if let (Some(db), Some(url)) = (db.as_deref(), entry.urls.first()) {
-                    if public_mod_url(url) {
-                        let _ = db.set_with_ttl(&format!("mod_source:{sha256}"), url, None);
-                    }
-                }
-            }
+        let root = BoundDir::open(&root)?;
+        for entry in files.iter().filter(|e| e.rel_path.starts_with("mods/")) {
+            let Some(url) = entry.urls.iter().find(|u| public_mod_url(u)) else {
+                continue;
+            };
+            let (file, _) = root
+                .target(Path::new(&entry.rel_path), false)?
+                .open()?
+                .ok_or_else(|| {
+                    DmcError::not_found("Downloaded mod disappeared before source registration")
+                })?;
+            let (sha256, _) = hash_mod_stream(file, |_| {})?;
+            let _ = db.set_with_ttl(&format!("mod_source:{sha256}"), url, None);
         }
         Ok(())
     })

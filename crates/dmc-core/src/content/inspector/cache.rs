@@ -1,7 +1,9 @@
 //! 按文件路径、加载器和预算缓存根 JAR，按最近使用顺序淘汰。
 
 use std::collections::{BTreeMap, HashMap};
+#[cfg(test)]
 use std::fs;
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
@@ -35,13 +37,13 @@ impl Roots {
         if entry.fingerprint != fingerprint {
             return None;
         }
-        let key = self
+        let order_key = self
             .order
             .remove(&entry.last_used)
-            .expect("缓存访问序号已登记");
+            .unwrap_or_else(|| key.clone());
         self.clock += 1;
         entry.last_used = self.clock;
-        self.order.insert(self.clock, key);
+        self.order.insert(self.clock, order_key);
         Some(Arc::clone(&entry.jar))
     }
 
@@ -54,9 +56,10 @@ impl Roots {
         let removed = if let Some(previous) = self.entries.remove(&key) {
             self.order.remove(&previous.last_used);
             Some(previous)
-        } else if self.entries.len() == MAX_CACHE_ENTRIES {
-            let (_, oldest) = self.order.pop_first().expect("满缓存至少有一项");
-            self.entries.remove(&oldest)
+        } else if self.entries.len() >= MAX_CACHE_ENTRIES {
+            self.order
+                .pop_first()
+                .and_then(|(_, oldest)| self.entries.remove(&oldest))
         } else {
             None
         };
@@ -81,7 +84,7 @@ pub struct InspectorCache {
 }
 
 impl InspectorCache {
-    /// 读取缓存或解析普通文件，复核前后指纹一致后才存入缓存。
+    #[cfg(test)]
     pub(super) fn scan_cached(
         &self,
         loader: LoaderKind,
@@ -89,9 +92,27 @@ impl InspectorCache {
         name: &str,
         path: &Path,
     ) -> InspectedJar {
+        let (file, _) = crate::storage::open_regular_file_nofollow(path).unwrap();
+        self.scan_file(loader, budget, name, path, file)
+    }
+
+    /// Cache only stable reads from a file opened through the bound mods directory.
+    pub(super) fn scan_file(
+        &self,
+        loader: LoaderKind,
+        budget: JarScanBudgetConfig,
+        name: &str,
+        path: &Path,
+        file: File,
+    ) -> InspectedJar {
         let key = (path.to_owned(), loader, budget);
-        let before = fingerprint(path);
-        let cached = before.and_then(|fp| self.roots.lock().unwrap().get(&key, fp));
+        let before = fingerprint(&file);
+        let cached = before.and_then(|fp| {
+            self.roots
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&key, fp)
+        });
         if let Some(jar) = cached {
             return (*jar).clone();
         }
@@ -100,25 +121,27 @@ impl InspectorCache {
             nested_entries: Vec::new(),
         };
         let result =
-            scan_root(path, loader, budget, source.clone()).unwrap_or_else(|error| InspectedJar {
+            scan_root(&file, loader, budget, source.clone()).unwrap_or_else(|error| InspectedJar {
                 classification: JarClassification::CorruptedJar,
-                error: Some(format!("{}。建议移入回收区后重新下载", error.message)),
+                integrity_issue: Some(error.kind),
+                error: Some(error.error.message),
                 ..empty_jar(source)
             });
-        if let Some(before) = before.filter(|fp| fingerprint(path).as_ref() == Some(fp)) {
+        if let Some(before) = before.filter(|fp| fingerprint(&file).as_ref() == Some(fp)) {
             let jar = Arc::new(result.clone());
-            let evicted = self.roots.lock().unwrap().insert(key, before, jar);
+            let evicted = self
+                .roots
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key, before, jar);
             drop(evicted);
         }
         result
     }
 }
 
-fn fingerprint(path: &Path) -> Option<Fingerprint> {
-    let meta = fs::symlink_metadata(path).ok()?;
-    if !meta.is_file() {
-        return None;
-    }
+fn fingerprint(file: &File) -> Option<Fingerprint> {
+    let meta = file.metadata().ok()?;
     Some((meta.modified().ok()?, meta.len()))
 }
 

@@ -20,6 +20,31 @@ pub(in crate::commands) fn ensure_mc_mirror(mirrors: &MirrorRegistry) -> DmcResu
     }
 }
 
+/// 仅在本地组件缺失或失效时进入在线修复，并保留取消、暂停等结构化错误码。
+pub(super) async fn repair_missing<T>(
+    mirrors: &MirrorRegistry,
+    component: &str,
+    repair: impl Future<Output = DmcResult<T>>,
+) -> DmcResult<T> {
+    let result = match ensure_mc_mirror(mirrors) {
+        Ok(()) => repair.await,
+        Err(error) => Err(error),
+    };
+    result.map_err(|mut error| {
+        match error.code {
+            ErrorCode::Cancelled => {}
+            ErrorCode::PausedNoMirror => {
+                error.message =
+                    format!("缺少或需重新校验{component}。下载源均已关闭，请开启下载源后重试。");
+            }
+            _ => {
+                error.message = format!("无法补齐{component}。{}", error.message);
+            }
+        }
+        error
+    })
+}
+
 /// 按当前优先级尝试支持请求的镜像，任一源热关闭时立即推进至下一源。
 pub(super) async fn with_mc_mirror<T, F>(
     mirrors: &MirrorRegistry,

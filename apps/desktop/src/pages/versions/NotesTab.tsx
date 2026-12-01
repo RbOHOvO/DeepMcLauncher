@@ -3,7 +3,9 @@ import { useState } from "react";
 import { dmcCall, toDmcError } from "@/api/dmc";
 import type { InstanceRecord } from "@/api/types";
 import { SwSelect } from "@/components/SwSelect";
-import { useAppStore } from "@/state/store";
+import { setCached, workspaceListKey, workspaceReadKey } from "@/state/dataCache";
+import { useAppActions } from "@/state/store";
+import { textDigest } from "@/utils/textDigest";
 import { FileStatus } from "./FileStatus";
 import { useOperation, useQuery } from "./operations";
 
@@ -35,7 +37,7 @@ export default function NotesTab({ instance }: { instance: InstanceRecord }) {
       if (toDmcError(failure).code === "NOT_FOUND") return [];
       throw failure;
     }
-  }, [instance.id, folder], `workspace.list:${instance.id}:${folder}`);
+  }, workspaceListKey(instance.id, folder));
   const items = [
     { value: project, label: "版本笔记 · PROJECT.md" },
     ...(folder !== "config" ? [{ value: "..", label: "↑ 上级目录" }] : []),
@@ -64,10 +66,11 @@ export default function NotesTab({ instance }: { instance: InstanceRecord }) {
 
 function FileEditor({ id, path }: { id: string; path: string }) {
   const key = JSON.stringify([id, path]);
-  const query = useQuery(() => readText(id, path), [id, path], `workspace.read:${id}:${path}`);
+  const readKey = workspaceReadKey(id, path);
+  const query = useQuery(() => readText(id, path), readKey);
   const [draft, setDraft] = useState(() => drafts.get(key));
   const { busy, error, run } = useOperation();
-  const { pushToast, refreshAll } = useAppStore();
+  const { pushToast, refreshAll } = useAppActions();
   const original = query.data;
   const conflict = draft && original !== undefined && original !== draft.original;
   const masked = original != null && /<REDACTED:|<USER_HOME>/i.test(original);
@@ -90,15 +93,23 @@ function FileEditor({ id, path }: { id: string; path: string }) {
   function save() {
     if (!draft || readOnly || conflict) return;
     void run("正在保存文件…", async () => {
-      const current = await readText(id, path);
-      if (current !== draft.original) {
+      const expected = draft.original === null
+        ? { expected_absent: true }
+        : { expected_sha256: await textDigest(draft.original) };
+      try {
+        await dmcCall("workspace.write", { instance_id: id, rel_path: path, text: draft.text, ...expected });
+      } catch (failure) {
+        const { code } = toDmcError(failure);
+        if (code !== "CLONE_BASE_CONFLICT" && code !== "CONFLICT") throw failure;
         query.reload();
-        throw { code: "CONFLICT", message: "文件已在外部更改，草稿已保留。", retryable: false };
+        throw { code, message: "文件已在外部更改，草稿已保留。", retryable: false };
       }
-      await dmcCall("workspace.write", { instance_id: id, rel_path: path, text: draft.text });
-      if (drafts.get(key) === draft) drafts.delete(key);
-      setDraft(undefined);
-      query.reload();
+      setCached(readKey, draft.text);
+      const latest = drafts.get(key);
+      const pending = latest && latest !== draft ? { ...latest, original: draft.text } : undefined;
+      if (pending) drafts.set(key, pending);
+      else drafts.delete(key);
+      setDraft(pending);
       await refreshAll();
       pushToast({ tone: "success", message: `已保存 ${path}` });
     });

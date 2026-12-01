@@ -1,16 +1,19 @@
-/** 静态直载并常驻保活四大工作区，消除切页时的 Suspense 等待闪烁。 */
-import AssistantPage from "@/pages/assistant/AssistantPage";
-import DownloadsPage from "@/pages/downloads/DownloadsPage";
-import SettingsPage from "@/pages/settings/SettingsPage";
-import VersionsPage from "@/pages/versions/VersionsPage";
-import { useAppStore } from "@/state/store";
-import type { NavPage } from "@/state/types";
-import { NAV_ITEMS } from "./BrandRail";
+//! Keep page chrome synchronous and retain each workspace after its first visit.
+import { memo, Suspense } from "react";
+import { useActiveTaskCount, useAppActions, useAppSelector } from "@/state/store";
+import { RegistrationCross } from "./RegistrationCross";
+import { routes, type SubPage } from "./workspaceRoutes";
+
+const PAGE_LABELS: Record<SubPage, string> = {
+  versions: "版本",
+  downloads: "下载",
+  assistant: "助手",
+  settings: "设置",
+};
 
 interface PageSlotProps {
-  page: Exclude<NavPage, "home">;
+  page: SubPage;
   active: boolean;
-  tick: boolean;
 }
 
 function fromHomeVersions(): boolean {
@@ -18,16 +21,22 @@ function fromHomeVersions(): boolean {
   catch { return false; }
 }
 
-export function PageSlot({ page, active, tick }: PageSlotProps) {
-  const { state, navigate } = useAppStore();
-  const label = NAV_ITEMS.find((entry) => entry.page === page)?.label;
-  const suffix = tick ? " tick" : "";
-  const showBackHome = page === "versions" && fromHomeVersions();
-  const telemetry = page === "versions"
-    ? `${state.instances.length} 个版本${state.runningInstances.length ? ` · ${state.runningInstances.length} 个运行中` : ""}`
-    : page === "downloads" && state.tasks.size > 0 ? `${state.tasks.size} 个任务进行中`
-      : "";
+function DownloadsTelemetry() {
+  const count = useActiveTaskCount();
+  return count > 0 ? <span className="telemetry">{count} 个任务进行中</span> : null;
+}
 
+function VersionsTelemetry() {
+  const count = useAppSelector((s) => s.instances.length);
+  const running = useAppSelector((s) => s.runningInstances.length);
+  return <span className="telemetry">{count} 个版本{running ? ` · ${running} 个运行中` : ""}</span>;
+}
+
+export const PageSlot = memo(function PageSlot({ page, active }: PageSlotProps) {
+  const { navigate } = useAppActions();
+  const Page = routes[page].Component;
+  const label = PAGE_LABELS[page];
+  const showBackHome = page === "versions" && fromHomeVersions();
   function backHome() {
     try { sessionStorage.removeItem("dmc.versions.fromHome"); } catch { /* 仍可返回首页。 */ }
     navigate("home");
@@ -41,19 +50,17 @@ export function PageSlot({ page, active, tick }: PageSlotProps) {
       aria-hidden={!active}
       inert={!active}
     >
-      <i className={`cross cross-l${suffix}`} aria-hidden="true" />
+      <RegistrationCross className="cross cross-l" />
       <header className="sub-head">
         <h1 id={`${page}-title`}>{label}</h1>
-        {telemetry && <span className="telemetry">{telemetry}</span>}
+        {page === "versions" && <VersionsTelemetry />}
+        {page === "downloads" && <DownloadsTelemetry />}
         {showBackHome && <button type="button" className="btn back-home" onClick={backHome}>← 返回首页</button>}
         <strong lang="en">{page.toUpperCase()}</strong>
       </header>
       <div className="work">
-        {page === "versions" && <VersionsPage />}
-        {page === "downloads" && <DownloadsPage />}
-        {page === "assistant" && <AssistantPage />}
-        {page === "settings" && <SettingsPage />}
+        <Suspense fallback={null}><Page /></Suspense>
       </div>
     </section>
   );
-}
+});

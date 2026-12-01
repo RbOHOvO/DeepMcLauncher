@@ -1,17 +1,11 @@
 //! 离线调用方按运行表和操作系统身份停止已脱管的游戏进程。
 
 use std::time::Duration;
-#[cfg(all(unix, not(target_os = "macos")))]
-use std::time::Instant;
 
 use rusqlite::params;
 
 use super::{AppDb, DmcError, DmcResult, RunState};
 use crate::mc::launcher::process_identity::{observe_process, ProcessIdentity};
-
-#[cfg(target_os = "macos")]
-#[path = "runs_macos.rs"]
-mod macos;
 
 #[cfg(all(
     target_os = "linux",
@@ -47,11 +41,13 @@ impl AppDb {
             return Err(DmcError::conflict("Invalid detached process identity"));
         }
         let signaled = stop_process(pid, start, grace)?;
-        self.conn()?.execute(
+        let conn = self.conn()?;
+        conn.execute(
             "UPDATE active_runs SET state = 'EXITED', stopped_by_user = ?4, updated_at = unixepoch()
              WHERE run_id = ?1 AND pid = ?2 AND proc_start_time_ns = ?3 AND state != 'EXITED'",
             params![run_id, pid, start, signaled],
         )?;
+        self.sync_run_lease(&conn, run_id, false)?;
         signaled.then_some(()).ok_or_else(not_running)
     }
 }
@@ -75,11 +71,8 @@ fn start_time_matches(recorded: i64, current: i64) -> DmcResult<bool> {
     Ok(ProcessIdentity::matches_start(current, recorded))
 }
 
-#[cfg(target_os = "macos")]
-use macos::stop_process;
-
-#[cfg(all(unix, not(target_os = "macos")))]
-fn stop_process(pid: u32, start: i64, grace: Duration) -> DmcResult<bool> {
+#[cfg(unix)]
+fn stop_process(pid: u32, start: i64, _grace: Duration) -> DmcResult<bool> {
     #[cfg(all(
         target_os = "linux",
         any(
@@ -90,52 +83,15 @@ fn stop_process(pid: u32, start: i64, grace: Duration) -> DmcResult<bool> {
             target_arch = "riscv64"
         )
     ))]
-    if let Some(signaled) = linux::stop_with_pidfd(pid, start, grace)? {
+    if let Some(signaled) = linux::stop_with_pidfd(pid, start, _grace)? {
         return Ok(signaled);
     }
-    let signaled = signal_if_current(pid, start, false)?;
-    if signaled && !wait_for_exit(pid, start, grace)? {
-        signal_if_current(pid, start, true)?;
-        if !wait_for_exit(pid, start, Duration::from_secs(3))? {
-            return Err(DmcError::internal(
-                "Timed out waiting for detached process to exit",
-            ));
-        }
-    }
-    Ok(signaled)
-}
-
-#[cfg(all(unix, not(target_os = "macos")))]
-fn wait_for_exit(pid: u32, start: i64, delay: Duration) -> DmcResult<bool> {
-    let begin = Instant::now();
-    while is_current(pid, start)? {
-        let remaining = delay.saturating_sub(begin.elapsed());
-        if remaining.is_zero() {
-            return Ok(false);
-        }
-        std::thread::sleep(remaining.min(Duration::from_millis(25)));
-    }
-    Ok(true)
-}
-
-#[cfg(unix)]
-fn signal_if_current(pid: u32, start: i64, force: bool) -> DmcResult<bool> {
-    unsafe extern "C" {
-        fn kill(pid: i32, signal: i32) -> i32;
-    }
-    let signal = if force { 9 } else { 15 };
-    // 若没有 pidfd，在发送信号前再次核对当前 PID。
     if !is_current(pid, start)? {
         return Ok(false);
     }
-    if unsafe { kill(pid as i32, signal) } == 0 {
-        return Ok(true);
-    }
-    let err = std::io::Error::last_os_error();
-    if err.raw_os_error() == Some(3) {
-        return Ok(false);
-    }
-    Err(err.into())
+    Err(DmcError::conflict(
+        "This system cannot safely signal a detached process after launcher restart. Close the game window directly or verify that it has exited.",
+    ))
 }
 
 #[cfg(windows)]

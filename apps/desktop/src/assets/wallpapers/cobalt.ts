@@ -7,7 +7,7 @@ export default `
 </g>
   <g class="sc-layer" data-axis="diag" data-depth="2" data-plate="poster-shards">
 <g transform="translate(-264 34) scale(.68)">
-<path d="M836 0H1399L1135 269 898 135Z" fill="var(--wp-dark)" class="wp-rim"/>
+<path d="M896 0H1399L1135 269 942 135Z" fill="var(--wp-dark)" class="wp-rim"/>
 <path d="M1560 0H1576L1271 325 1260 320Z" fill="var(--wp-accent)"/>
 <path d="M1183 234 1360 348 1508 189V379L1406 380 1471 468 1557 380V395L1473 482 1458 476 1462 470 1437 432 1389 380 1326 384 1352 356 1241 298Z" fill="var(--wp-accent)"/>
 <path d="M1326 384 1389 380 1448 450Z M1406 380 1559 379 1464 458Z" fill="var(--wp-dark)" class="wp-rim"/>
@@ -70,7 +70,7 @@ export default `
 <path d="M1520 799.362 1557 820.724 1557 863.448 1520 842.086Z" fill="var(--wp-dark)"/>
 <path d="M1557 820.724 1594 799.362 1594 842.086 1557 863.448Z" fill="var(--wp-accent)"/>
 <path d="M1557 778 1594 799.362 1594 842.086 1557 863.448 1520 842.086 1520 799.362Z" fill="none" stroke="var(--wp-rim)" stroke-width="1.1"/></g>
-<path d="M1520 799.362V842.087L1557 863.448" fill="none" stroke="var(--wp-light)" stroke-width="1.65"/></g>
+<path d="M1520 799.362V842.087L1557 863.448" fill="none" stroke="var(--wp-cut)" stroke-width="1.65" stroke-linejoin="round"/></g>
 <path class="amb amb-beacon" style="--del:0s" d="M1478 155h25v25h-25Z" fill="var(--wp-accent)"/><path class="amb amb-beacon" style="--del:-0.55s" d="M1507 126h25v25h-25Z" fill="var(--wp-accent)"/><path class="amb amb-beacon" style="--del:-1.1s" d="M1536 97h25v25h-25Z" fill="var(--wp-accent)"/>
 </g>
 </g>

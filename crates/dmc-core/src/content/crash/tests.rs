@@ -273,7 +273,7 @@ fn golden_bundle_redacts_all_entries_and_structured_config() {
     redactor.register("api_key", r#"provider"key\value"#);
     let private = concat!(
         "key=sk-abc123XYZ999 --accessToken eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig_part_12345\n",
-        "proxy=http://user:p@ss@proxy:8080 Authorization: Bearer tok_98765\n",
+        "proxy=http://user:p'ass@p@ss@proxy:8080 Authorization: Bearer tok_98765\n",
         "C:\\Users\\张三\\mods {\"p\":\"C:\\\\Users\\\\张三\"} file:///C:/Users/%E5%BC%A0%E4%B8%89/a",
     );
     for file in [
@@ -328,7 +328,7 @@ fn golden_bundle_redacts_all_entries_and_structured_config() {
             "sk-abc123",
             "XYZ999",
             "provider",
-            "user:p@ss",
+            "user:p'ass",
             "tok_98765",
             "张三",
             "%E5%BC%A0%E4%B8%89",
@@ -731,4 +731,127 @@ fn explicit_run_bundle_omits_later_and_unattributed_reports() {
     req.run_id = Some("missing_run".into());
     let bundle = export_redacted_crash_bundle(&req, &redactor).unwrap();
     assert_eq!(bundle.file_count, 3);
+}
+
+#[test]
+fn crash_bundle_scrubs_multiline_secrets_across_utf8_utf16_and_window_boundaries() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let redactor = Redactor::with_home("");
+
+    let pem_line1 = "-----BEGIN DMC TEST KEY-----";
+    let pem_line2 = "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A_ROW_ALPHA";
+    let pem_line3 = "9f8e7d6c5b4a3210_ROW_OMEGA\r\n-----END DMC TEST KEY-----";
+    let multiline_secret = format!("{pem_line1}\n{pem_line2}\n{pem_line3}");
+    redactor.register("pem_key", &multiline_secret);
+
+    let straddle_l1 = "STRADDLE_MULTI_PART_ONE_9911";
+    let straddle_l2 = "STRADDLE_MULTI_PART_TWO_8822";
+    let straddle_secret = format!("{straddle_l1}\n{straddle_l2}");
+    redactor.register("straddle", &straddle_secret);
+
+    // 1. Head-clipped crash report (4 MiB): multiline secret straddles exact 4 MiB cut after `\n`.
+    let head_prefix_len = (4 * 1024 * 1024) - (straddle_l1.len() + 2);
+    let mut head_bytes = b"ok_line\n".repeat(head_prefix_len / 8);
+    while head_bytes.len() < head_prefix_len {
+        head_bytes.push(b'h');
+    }
+    head_bytes.push(b'\n');
+    head_bytes.extend_from_slice(straddle_secret.as_bytes());
+    head_bytes.extend_from_slice(b"\nafter_cut_line\n");
+    put(root, "crash-reports/straddle-head.txt", &head_bytes);
+
+    // 2. UTF-16LE crash report containing multiline secret.
+    let utf16_body = format!("Crash header 中文😀\r\n{multiline_secret}\r\nFooter line\r\n");
+    put(
+        root,
+        "crash-reports/utf16-multiline.txt",
+        encode_utf16(&utf16_body, true, true),
+    );
+
+    // 3. Tail-clipped latest.log (> 4 MiB): multiline secret straddles exact `size - 4 MiB` start!
+    // Put `straddle_l1\n` right BEFORE `size - 4 MiB` and `straddle_l2\n` right AT `size - 4 MiB`,
+    // plus `multiline_secret` inside the tail window.
+    let tail_body_after = format!(
+        "{straddle_l2}\nmid_line 中文边界\n{multiline_secret}\nOutOfMemoryError: Java heap space\n"
+    );
+    let pad_inside_tail = (4 * 1024 * 1024) - tail_body_after.len();
+    let mut latest = Vec::new();
+    latest.extend_from_slice(b"early_prefix_line\n");
+    latest.extend_from_slice(straddle_l1.as_bytes());
+    latest.push(b'\n');
+    latest.extend_from_slice(tail_body_after.as_bytes());
+    let filler_chunk = b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n";
+    while latest.len() < 18 + straddle_l1.len() + 1 + 4 * 1024 * 1024 {
+        let rem = (18 + straddle_l1.len() + 1 + 4 * 1024 * 1024) - latest.len();
+        if rem >= filler_chunk.len() {
+            latest.extend_from_slice(filler_chunk);
+        } else {
+            latest.extend(std::iter::repeat_n(b'z', rem.saturating_sub(1)));
+            latest.push(b'\n');
+        }
+    }
+    let _ = pad_inside_tail;
+    put(root, "logs/latest.log", &latest);
+    put(
+        root,
+        ".dmc/game_logs/run_multi.log",
+        format!("start\n{multiline_secret}\nend\n"),
+    );
+
+    let mut req = request(root, &redactor);
+    req.run_id = Some("run_multi".into());
+    req.analysis.summary_zh = format!("Summary with {multiline_secret}");
+    req.mods_report_text = Some(format!("Mods with {straddle_secret}\n"));
+    let exported = export_redacted_crash_bundle(&req, &redactor).unwrap();
+    let files = unzip(&exported.output_zip_path);
+
+    for (entry_name, content) in &files {
+        for forbidden in [
+            pem_line1,
+            pem_line2,
+            "9f8e7d6c5b4a3210_ROW_OMEGA",
+            "-----END DMC TEST KEY-----",
+            straddle_l1,
+            straddle_l2,
+        ] {
+            assert!(
+                !content.contains(forbidden),
+                "entry {entry_name} leaked multiline fragment {forbidden}"
+            );
+        }
+    }
+    assert!(
+        files["crash_and_logs/crash-reports/utf16-multiline.txt"].contains("<REDACTED:pem_key>")
+    );
+    assert!(files["crash_and_logs/game_log.txt"].contains("<REDACTED:pem_key>"));
+    assert!(files["crash_and_logs/logs/latest.log"].contains("<REDACTED:pem_key>"));
+    assert!(files["summary.txt"].contains("<REDACTED:pem_key>"));
+    assert!(files["mods_list.txt"].contains("<REDACTED:straddle>"));
+}
+
+#[test]
+fn detects_macos_jna_dispatch_abort_and_ignores_benign_mixin_class_warnings() {
+    let real_log = concat!(
+        "[18:19:50] [main/WARN] [mixin/]: Error loading class: betteradvancements/common/gui/BetterAdvancementsScreen (java.lang.ClassNotFoundException: betteradvancements.common.gui.BetterAdvancementsScreen)\n",
+        "[18:19:51] [main/WARN] [mixin/]: Error loading class: com/mojang/blaze3d/platform/OptionalTarget (java.lang.ClassNotFoundException: com.mojang.blaze3d.platform.OptionalTarget)\n",
+        "Assertion failed: (count <= len && \"snprintf() output has been truncated\"), function LOAD_ERROR, file dispatch.c, line 74.\n",
+    );
+    let out = findings(real_log);
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert_eq!(out[0].rule_id, CrashRuleId::MacOsThreadOrArchMismatch);
+    assert!(out[0].extracted.contains_key("jna_compat"));
+    assert!(out[0].summary_zh.contains("JNA"));
+
+    // Only benign mixin compat warnings must produce zero findings.
+    let warn_only = "[18:19:50] [main/WARN] [mixin/]: Error loading class: foo/Bar (java.lang.ClassNotFoundException: foo.Bar)\n";
+    assert!(findings(warn_only).is_empty());
+
+    // Genuine fatal ClassNotFoundException still triggers MissingClassOrMethod.
+    let fatal_cnf =
+        "[18:19:52] [main/ERROR]: java.lang.ClassNotFoundException: net.example.RequiredApi\n";
+    let fatal_out = findings(fatal_cnf);
+    assert_eq!(fatal_out.len(), 1);
+    assert_eq!(fatal_out[0].rule_id, CrashRuleId::MissingClassOrMethod);
+    assert_eq!(fatal_out[0].extracted["symbol"], "net.example.RequiredApi");
 }

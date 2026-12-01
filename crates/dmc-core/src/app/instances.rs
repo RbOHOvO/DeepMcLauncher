@@ -6,15 +6,18 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use serde::Deserialize;
-
-use crate::auth::{auth_client_builder_for_network, normalize_cred_key, normalize_proxy_cred_key};
+use crate::auth::{auth_client_builder_for_network, normalize_proxy_cred_key};
 use crate::error::{DmcError, DmcResult};
 use crate::events::{AppCapabilitiesEvent, UiSlotItem, TOPIC_APP_CAPABILITIES};
-use crate::net::ProxyCredentials;
-use crate::security::{CredentialVault, Redactor};
 use crate::storage::InstanceListOutcome;
-use crate::types::{AppConfig, InstanceConfig, NetworkSettings, RedactedSecret};
+use crate::types::{AppConfig, InstanceConfig};
+
+#[path = "pending_cleanup.rs"]
+mod pending_cleanup;
+#[path = "proxy_creds.rs"]
+mod proxy_creds;
+
+pub(super) use proxy_creds::{load_proxy_credentials, load_proxy_credentials_async};
 
 use super::AppCore;
 
@@ -23,7 +26,12 @@ impl AppCore {
 
     /// 读取当前内存中的全局配置快照（只读副本）。
     pub async fn config_snapshot(&self) -> AppConfig {
-        self.config.read().await.clone()
+        self.with_config(Clone::clone).await
+    }
+
+    /// 仅读取所需字段。同步回调确保读锁不会跨异步操作持有。
+    pub(crate) async fn with_config<T>(&self, read: impl FnOnce(&AppConfig) -> T) -> T {
+        read(&*self.config.read().await)
     }
 
     /// 原子校验、持久化并热应用全新配置 `next`（`save_config` 的语义别名）。
@@ -40,6 +48,7 @@ impl AppCore {
                 Ok(())
             },
             None,
+            true,
         )
         .await
         .map(drop)
@@ -65,6 +74,7 @@ impl AppCore {
                 Ok(())
             },
             Some((mirror_id, enabled)),
+            false,
         )
         .await
         .map(drop)
@@ -75,7 +85,7 @@ impl AppCore {
         &self,
         mutate: impl FnOnce(&mut AppConfig) -> DmcResult<()>,
     ) -> DmcResult<AppConfig> {
-        self.commit_config_mutation(mutate, None).await
+        self.commit_config_mutation(mutate, None, false).await
     }
 
     /// 串行验证、保存并热应用配置变更。
@@ -83,14 +93,26 @@ impl AppCore {
         &self,
         mutate: impl FnOnce(&mut AppConfig) -> DmcResult<()>,
         mirror_override: Option<(&str, bool)>,
+        force_net_reload: bool,
     ) -> DmcResult<AppConfig> {
         // 全局配置串行提交锁，防止并发保存导致旧配置覆盖新配置或与磁盘乱序。
-        let _commit_guard = self.config_commit_lock.lock().await;
+        let commit_guard = self.config_commit_lock.clone().lock_owned().await;
 
         let mut candidate = self.config.read().await.clone();
         mutate(&mut candidate)?;
-        self.commit_config_candidate(candidate, mirror_override)
+        let core = self.clone();
+        let mirror = mirror_override.map(|(id, enabled)| (id.to_owned(), enabled));
+        tokio::spawn(async move {
+            let _guard = commit_guard;
+            core.commit_config_candidate(
+                candidate,
+                mirror.as_ref().map(|(id, enabled)| (id.as_str(), *enabled)),
+                force_net_reload,
+            )
             .await
+        })
+        .await
+        .map_err(|err| DmcError::internal(format!("Config commit task failed: {err}")))?
     }
 
     /// 调用方持全局配置提交锁时保存并热应用已构建的配置。
@@ -98,65 +120,81 @@ impl AppCore {
         &self,
         mut candidate: AppConfig,
         mirror_override: Option<(&str, bool)>,
+        force_net_reload: bool,
     ) -> DmcResult<AppConfig> {
-        if let Some(key) = &mut candidate.network.proxy_cred_key {
+        let net_changed = {
             let current = self.config.read().await;
-            if current.network.proxy_cred_key.as_deref() != Some(key.as_str()) {
-                *key = normalize_proxy_cred_key(key)?.to_owned();
+            if let Some(key) = &mut candidate.network.proxy_cred_key {
+                if current.network.proxy_cred_key.as_deref() != Some(key.as_str()) {
+                    *key = normalize_proxy_cred_key(key)?.to_owned();
+                }
             }
-        }
+            force_net_reload || current.network != candidate.network
+        };
         candidate.validate()?;
 
-        // 阶段一（落盘前预构建）：把代理凭据读取、NetClient 与 Auth 客户端构造全部提前到写盘之前，
-        // 确保 100% 可失败分支在触碰 `config.toml` 前拦截，彻底杜绝半写脑裂。
-        let (prepared_net, prepared_auth) = if let Some(p) = &self.persistent {
-            let proxy_creds =
-                load_proxy_credentials_async(&p.vault, &self.redactor, &candidate.network).await?;
-            let prepared_net = self
-                .net_client
-                .prepare_network_rebuild(&candidate.network, proxy_creds.as_ref())?;
-
-            let auth_pair = proxy_creds
-                .as_ref()
-                .map(|c| (c.username.as_str(), &c.password));
-            let ms_builder = auth_client_builder_for_network(&candidate.network, auth_pair)?;
-            let ygg_builder = auth_client_builder_for_network(&candidate.network, auth_pair)?;
-            // 预演真实登录客户端参数（禁用自动重定向与 30s 超时），确保落盘后切换绝不失败。
-            let _preflight_auth = auth_client_builder_for_network(&candidate.network, auth_pair)?
-                .redirect(reqwest::redirect::Policy::none())
-                .referer(false)
-                .timeout(Duration::from_secs(30))
-                .build()
-                .map_err(|_| DmcError::network("无法初始化登录网络客户端。"))?;
-
-            p.config_store.save_async(candidate.clone()).await?;
-            (prepared_net, Some((proxy_creds, ms_builder, ygg_builder)))
+        // 阶段一（落盘前预构建）：仅在网络配置变更或强制重载时预构建代理与 HTTP/Auth 客户端，
+        // 避免 UI/账号/镜像变更触发无谓的凭据解密与热连接池销毁，同时确保可失败分支先于写盘拦截。
+        let (prepared_net, prepared_auth) = if net_changed {
+            if let Some(p) = &self.persistent {
+                let proxy_creds =
+                    load_proxy_credentials_async(&p.vault, &self.redactor, &candidate.network)
+                        .await?;
+                let prepared_net = self
+                    .net_client
+                    .prepare_network_rebuild(&candidate.network, proxy_creds.as_ref())?;
+                let auth_pair = proxy_creds
+                    .as_ref()
+                    .map(|c| (c.username.as_str(), &c.password));
+                let ms_builder = auth_client_builder_for_network(&candidate.network, auth_pair)?;
+                let ygg_builder = auth_client_builder_for_network(&candidate.network, auth_pair)?;
+                let _preflight_auth =
+                    auth_client_builder_for_network(&candidate.network, auth_pair)?
+                        .redirect(reqwest::redirect::Policy::none())
+                        .referer(false)
+                        .timeout(Duration::from_secs(30))
+                        .build()
+                        .map_err(|_| DmcError::network("无法初始化登录网络客户端。"))?;
+                p.config_store.save_async(candidate.clone()).await?;
+                (
+                    Some(prepared_net),
+                    Some((proxy_creds, ms_builder, ygg_builder)),
+                )
+            } else {
+                let prepared_net = self
+                    .net_client
+                    .prepare_network_rebuild(&candidate.network, None)?;
+                (Some(prepared_net), None)
+            }
         } else {
-            let prepared_net = self
-                .net_client
-                .prepare_network_rebuild(&candidate.network, None)?;
-            (prepared_net, None)
+            if let Some(p) = &self.persistent {
+                p.config_store.save_async(candidate.clone()).await?;
+            }
+            (None, None)
         };
 
         // 阶段二（落盘后提交）：磁盘已原子生效，以下全部内存态切换与能力广播均不返回业务错误。
-        let net_or_mirror_changed = {
+        let mirrors_changed = {
             let mut guard = self.config.write().await;
-            let changed = guard.mirrors != candidate.mirrors || guard.network != candidate.network;
+            let changed = guard.mirrors != candidate.mirrors;
             *guard = candidate.clone();
             changed
         };
 
-        self.mirrors.apply_settings(&candidate.mirrors);
-        if let Some((mid, en)) = mirror_override {
-            self.mirrors.set_mirror_enabled(mid, en);
+        if mirrors_changed || mirror_override.is_some() {
+            self.mirrors.apply_settings(&candidate.mirrors);
+            if let Some((mid, en)) = mirror_override {
+                self.mirrors.set_mirror_enabled(mid, en);
+            }
         }
-        if net_or_mirror_changed || mirror_override.is_some() {
+        if net_changed || mirrors_changed || mirror_override.is_some() {
             self.meta_cache.invalidate_mirror_and_network(self.db_opt());
         }
-        self.net_client.apply_network_rebuild(prepared_net);
-        self.downloader
-            .set_max_concurrency(candidate.network.max_concurrency);
-
+        if let Some(prepared_net) = prepared_net {
+            self.net_client.apply_network_rebuild(prepared_net);
+            self.downloader
+                .set_max_concurrency(candidate.network.max_concurrency);
+        }
         if let (Some(p), Some((proxy_creds, ms_builder, ygg_builder))) =
             (&self.persistent, prepared_auth)
         {
@@ -173,6 +211,8 @@ impl AppCore {
 
         let caps = Self::build_capabilities(&candidate);
         self.events.publish_typed(TOPIC_APP_CAPABILITIES, &caps);
+        self.events
+            .publish_typed(crate::events::TOPIC_CONFIG_CHANGED, &serde_json::json!({}));
         Ok(candidate)
     }
 
@@ -211,6 +251,16 @@ impl AppCore {
             .await
     }
 
+    pub(crate) async fn create_instance_for_import(
+        &self,
+        config: &InstanceConfig,
+    ) -> DmcResult<crate::storage::instances::InstanceIdentity> {
+        self.persistent()?
+            .instance_store
+            .create_instance_with_identity(config)
+            .await
+    }
+
     /// 扫描 `<DataRoot>/instances/` 返回全部正常可读的实例配置列表。
     pub fn list_instances(&self) -> DmcResult<Vec<InstanceConfig>> {
         self.persistent()?.instance_store.list_instances()
@@ -228,11 +278,26 @@ impl AppCore {
         self.persistent()?.instance_store.load_instance(id)
     }
 
+    /// 在阻塞池异步读取单个正式实例配置，避免阻塞 Tokio 工作线程。
+    pub(crate) async fn load_instance_async(&self, id: &str) -> DmcResult<InstanceConfig> {
+        let (store, id) = (self.persistent()?.instance_store.clone(), id.to_owned());
+        super::m2_content::m2_blocking(move || store.load_instance(&id)).await
+    }
+
     /// 读取单个正式实例配置及其原始 `instance.toml` 内容的 SHA-256 指纹（用于乐观锁 CAS）。
     pub fn load_instance_with_fingerprint(&self, id: &str) -> DmcResult<(InstanceConfig, String)> {
         self.persistent()?
             .instance_store
             .load_instance_with_fingerprint(id)
+    }
+
+    /// 在阻塞池异步读取单个正式实例配置与原始 TOML SHA-256 指纹。
+    pub(crate) async fn load_instance_with_fingerprint_async(
+        &self,
+        id: &str,
+    ) -> DmcResult<(InstanceConfig, String)> {
+        let (store, id) = (self.persistent()?.instance_store.clone(), id.to_owned());
+        super::m2_content::m2_blocking(move || store.load_instance_with_fingerprint(&id)).await
     }
 
     /// 在单实例写锁内原子保存 `instance.toml` 并自动递增 `mutation_rev`。
@@ -280,6 +345,27 @@ impl AppCore {
         res
     }
 
+    pub(crate) fn capture_instance_identity(
+        &self,
+        id: &str,
+    ) -> DmcResult<crate::storage::instances::InstanceIdentity> {
+        self.persistent()?.instance_store.capture_identity(id)
+    }
+
+    pub(crate) async fn delete_instance_checked(
+        &self,
+        id: &str,
+        expected: &crate::storage::instances::InstanceIdentity,
+    ) -> DmcResult<()> {
+        let result = self
+            .persistent()?
+            .instance_store
+            .delete_instance_checked(id, expected)
+            .await;
+        self.meta_cache.invalidate_inspection(id);
+        result
+    }
+
     /// 不可逆删除正式实例目录；调用方**必须**先完成桌面端内真人类 L3 60 秒红框审批（INV-03）。
     pub async fn delete_instance_after_approval(&self, id: &str) -> DmcResult<()> {
         let res = self
@@ -290,105 +376,4 @@ impl AppCore {
         self.meta_cache.invalidate_inspection(id);
         res
     }
-}
-
-/// 同步读取并注册代理凭据供网络客户端使用。
-pub(super) fn load_proxy_credentials(
-    vault: &CredentialVault,
-    redactor: &Redactor,
-    settings: &NetworkSettings,
-) -> DmcResult<Option<ProxyCredentials>> {
-    let Some(key) = settings
-        .proxy_cred_key
-        .as_deref()
-        .and_then(proxy_key_for_read)
-    else {
-        return Ok(None);
-    };
-
-    let bundle = vault.get_many([
-        format!("{key}:username"),
-        format!("{key}:password"),
-        key.to_string(),
-    ])?;
-    parse_proxy_bundle(key, &bundle, redactor)
-}
-
-/// 在阻塞池中读取代理凭据。
-pub(super) async fn load_proxy_credentials_async(
-    vault: &CredentialVault,
-    redactor: &Redactor,
-    settings: &NetworkSettings,
-) -> DmcResult<Option<ProxyCredentials>> {
-    let Some(key) = settings
-        .proxy_cred_key
-        .as_deref()
-        .and_then(proxy_key_for_read)
-    else {
-        return Ok(None);
-    };
-
-    let bundle = vault
-        .get_many_async(vec![
-            format!("{key}:username"),
-            format!("{key}:password"),
-            key.to_string(),
-        ])
-        .await?;
-    parse_proxy_bundle(key, &bundle, redactor)
-}
-
-fn proxy_key_for_read(raw: &str) -> Option<&str> {
-    let key = normalize_cred_key(raw).ok()?;
-    if key.starts_with("proxy:") {
-        return normalize_proxy_cred_key(key).ok();
-    }
-    (!["ai_profile:", "account:", "ms:", "ygg:"]
-        .iter()
-        .any(|prefix| key.starts_with(prefix)))
-    .then_some(key)
-}
-
-fn parse_proxy_bundle(
-    key: &str,
-    bundle: &BTreeMap<String, RedactedSecret>,
-    redactor: &Redactor,
-) -> DmcResult<Option<ProxyCredentials>> {
-    let user_key = format!("{key}:username");
-    let pass_key = format!("{key}:password");
-
-    if let (Some(u), Some(p)) = (bundle.get(&user_key), bundle.get(&pass_key)) {
-        redactor.register_batch(&[
-            ("proxy_user", u.expose_secret()),
-            ("proxy_auth", p.expose_secret()),
-        ]);
-        return Ok(Some(ProxyCredentials::new(
-            u.expose_secret(),
-            p.expose_secret(),
-        )));
-    }
-
-    if let Some(raw) = bundle.get(key) {
-        #[derive(Deserialize)]
-        struct RawProxyCreds {
-            username: String,
-            password: String,
-        }
-        if let Ok(parsed) = serde_json::from_str::<RawProxyCreds>(raw.expose_secret()) {
-            redactor.register_batch(&[
-                ("proxy_user", &parsed.username),
-                ("proxy_auth", &parsed.password),
-            ]);
-            return Ok(Some(ProxyCredentials::new(
-                parsed.username,
-                parsed.password,
-            )));
-        }
-        if let Some((user, pass)) = raw.expose_secret().split_once(':') {
-            redactor.register_batch(&[("proxy_user", user), ("proxy_auth", pass)]);
-            return Ok(Some(ProxyCredentials::new(user, pass)));
-        }
-    }
-
-    Ok(None)
 }

@@ -1,5 +1,8 @@
 //! 解析模组版本与加载器区间，并求缺失依赖的共同可用区间。
 
+#[path = "parsed_version.rs"]
+mod parsed_version;
+
 use std::cmp::Ordering;
 
 use schemars::JsonSchema;
@@ -7,82 +10,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::{DmcError, DmcResult};
-
-/// 忽略构建元数据的版本比较键，支持任意位数的数字核心和预发行标识。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct ParsedVersion {
-    numbers: Vec<u64>,
-    prerelease: Vec<Identifier>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
-#[serde(untagged)]
-enum Identifier {
-    Numeric(u64),
-    Text(String),
-}
-
-impl ParsedVersion {
-    /// 解析数字版本或可供精确匹配的非标准版本标识。
-    pub fn parse(version: &str) -> Option<Self> {
-        let version = version.trim();
-        if version.is_empty()
-            || !version
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b".-_+".contains(&byte))
-        {
-            return None;
-        }
-        let (version, _) = version.split_once('+').unwrap_or((version, ""));
-        let (core, pre) = version.split_once('-').unwrap_or((version, ""));
-        let Some(numbers) = numeric_core(core) else {
-            return Some(Self {
-                numbers: Vec::new(),
-                prerelease: vec![Identifier::Text(version.into())],
-            });
-        };
-        let prerelease = pre
-            .split('.')
-            .filter(|part| !part.is_empty())
-            .map(|part| {
-                part.parse()
-                    .map_or_else(|_| Identifier::Text(part.into()), Identifier::Numeric)
-            })
-            .collect();
-        Some(Self::numeric(numbers, prerelease))
-    }
-
-    fn numeric(mut numbers: Vec<u64>, prerelease: Vec<Identifier>) -> Self {
-        while numbers.len() > 1 && numbers.last() == Some(&0) {
-            numbers.pop();
-        }
-        Self {
-            numbers,
-            prerelease,
-        }
-    }
-}
-
-impl Ord for ParsedVersion {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.numbers.cmp(&other.numbers).then_with(|| {
-            self.prerelease
-                .is_empty()
-                .cmp(&other.prerelease.is_empty())
-                .then_with(|| self.prerelease.cmp(&other.prerelease))
-        })
-    }
-}
-
-impl PartialOrd for ParsedVersion {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-fn numeric_core(core: &str) -> Option<Vec<u64>> {
-    core.split('.').map(|part| part.parse().ok()).collect()
-}
+pub use parsed_version::ParsedVersion;
+use parsed_version::{numeric_core, Identifier};
 
 type Bound = (ParsedVersion, bool);
 
@@ -173,7 +102,9 @@ impl VersionRange {
                         .or_else(|| (!high.trim().is_empty()).then(numeric_floor)),
                     upper: maven_bound(high, upper_closed)?,
                 },
-                None if lower_closed && upper_closed => Interval::exact(parse_bound(interval)?),
+                None if lower_closed && upper_closed => {
+                    Interval::exact(ParsedVersion::parse(interval).ok_or_else(invalid_range)?)
+                }
                 None => return Err(invalid_range()),
             });
             remaining = remaining[end + 1..].trim_start();
@@ -310,20 +241,15 @@ fn invalid_range() -> DmcError {
     DmcError::invalid_params("无法识别模组版本区间")
 }
 
-fn parse_bound(input: &str) -> DmcResult<ParsedVersion> {
-    ParsedVersion::parse(input).ok_or_else(invalid_range)
-}
-
 fn maven_bound(input: &str, inclusive: bool) -> DmcResult<Option<Bound>> {
     if input.trim().is_empty() {
-        Ok(None)
-    } else {
-        let version = parse_bound(input)?;
-        if version.numbers.is_empty() {
-            return Err(invalid_range());
-        }
-        Ok(Some((version, inclusive)))
+        return Ok(None);
     }
+    let version = ParsedVersion::parse(input).ok_or_else(invalid_range)?;
+    if version.numbers.is_empty() {
+        return Err(invalid_range());
+    }
+    Ok(Some((version, inclusive)))
 }
 
 fn semver_term(token: &str) -> DmcResult<Interval> {
@@ -349,7 +275,7 @@ fn semver_term(token: &str) -> DmcResult<Interval> {
         );
     }
 
-    let version = parse_bound(text)?;
+    let version = ParsedVersion::parse(text).ok_or_else(invalid_range)?;
     if !matches!(op, "" | "=") && version.numbers.is_empty() {
         return Err(invalid_range());
     }

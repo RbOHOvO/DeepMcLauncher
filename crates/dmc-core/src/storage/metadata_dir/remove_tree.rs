@@ -2,8 +2,32 @@
 
 use std::io;
 
-use super::{file_identity, is_link, MetadataDir};
+use super::{is_link, MetadataDir};
 use crate::{DmcError, DmcResult, ErrorCode};
+
+/// 读取已打开文件的设备与 inode，或 Windows 卷序列号与文件索引。
+pub(in crate::storage) fn file_identity(file: &std::fs::File) -> DmcResult<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata()?;
+        Ok((meta.dev(), meta.ino()))
+    }
+    #[cfg(windows)]
+    {
+        use std::{mem::MaybeUninit, os::windows::io::AsRawHandle};
+        use windows_sys::Win32::Storage::FileSystem::GetFileInformationByHandle;
+        let mut info = MaybeUninit::uninit();
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        let info = unsafe { info.assume_init() };
+        Ok((
+            u64::from(info.dwVolumeSerialNumber),
+            (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+        ))
+    }
+}
 
 /// 绑定目录内单段条目的安全探测结果。
 pub(in crate::storage) enum BoundEntry {
@@ -14,6 +38,15 @@ pub(in crate::storage) enum BoundEntry {
     /// 目标为真实普通文件。
     File,
     /// 目标为真实子目录（附已打开句柄，避免再次按路径打开）。
+    Dir(MetadataDir),
+}
+
+/// 绑定目录枚举子项时的详细句柄分类（同时返回已打开的普通文件句柄与长度）。
+pub(in crate::storage) enum RawBoundChild {
+    Missing,
+    SkippedLink,
+    Special,
+    File(std::fs::File, u64),
     Dir(MetadataDir),
 }
 
@@ -37,7 +70,7 @@ impl MetadataDir {
             Err(err) => return Err(err.into()),
         };
         #[cfg(windows)]
-        let file = match super::windows_open(std::fs::OpenOptions::new().read(true))
+        let file = match super::windows_open_file_read(std::fs::OpenOptions::new().read(true))
             .open(self.path.join(name))
         {
             Ok(file) => file,
@@ -50,23 +83,61 @@ impl MetadataDir {
         }
         if meta.is_dir() {
             #[cfg(unix)]
-            let dir = MetadataDir { file };
+            return Ok(BoundEntry::Dir(MetadataDir { file }));
             #[cfg(windows)]
-            let dir = {
-                let mut ancestors = self.ancestors.clone();
-                ancestors.push(self.file.clone());
-                MetadataDir {
-                    file: file.into(),
-                    path: self.path.join(name),
-                    ancestors,
-                }
-            };
-            return Ok(BoundEntry::Dir(dir));
+            {
+                drop(file);
+                return Ok(BoundEntry::Dir(self.child(name)?));
+            }
         }
         if meta.is_file() {
             return Ok(BoundEntry::File);
         }
         Ok(BoundEntry::Skipped)
+    }
+
+    /// 通过绑定句柄单次打开子项并返回目录句柄或普通文件句柄（Windows 对文件使用 `share_mode(7)`）。
+    pub(in crate::storage) fn open_child_raw(&self, name: &str) -> DmcResult<RawBoundChild> {
+        #[cfg(unix)]
+        let file = match super::relative_io::open(&self.file, name, false) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(RawBoundChild::Missing),
+            Err(err) if is_symlink_open_error(&err) => return Ok(RawBoundChild::SkippedLink),
+            Err(err) => return Err(err.into()),
+        };
+        #[cfg(windows)]
+        let file = {
+            use std::os::windows::fs::OpenOptionsExt;
+            match std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(7)
+                .custom_flags(0x0220_0000) // BACKUP_SEMANTICS | OPEN_REPARSE_POINT
+                .open(self.path.join(name))
+            {
+                Ok(file) => file,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    return Ok(RawBoundChild::Missing)
+                }
+                Err(err) => return Err(err.into()),
+            }
+        };
+        let meta = file.metadata()?;
+        if is_link(&meta) {
+            return Ok(RawBoundChild::SkippedLink);
+        }
+        if meta.is_dir() {
+            #[cfg(unix)]
+            return Ok(RawBoundChild::Dir(MetadataDir { file }));
+            #[cfg(windows)]
+            {
+                drop(file);
+                return Ok(RawBoundChild::Dir(self.child(name)?));
+            }
+        }
+        if meta.is_file() {
+            return Ok(RawBoundChild::File(file, meta.len()));
+        }
+        Ok(RawBoundChild::Special)
     }
 
     /// 按父目录句柄递归清理子树；缺失视为已经清理，拒绝链接和特殊文件。
@@ -85,14 +156,31 @@ impl MetadataDir {
                 "Save restore cleanup directory was replaced",
             ));
         }
-        child.remove_contents()?;
+        child.remove_contents(None)?;
         drop(child);
         self.remove_checked(name, true, identity)?;
         self.sync()
     }
 
-    fn remove_contents(&self) -> DmcResult<()> {
+    pub(in crate::storage) fn remove_marked_child(
+        &self,
+        name: &str,
+        child: Self,
+        marker: &str,
+    ) -> DmcResult<()> {
+        let identity = child.identity()?;
+        child.remove_contents(Some(marker))?;
+        child.unlink(marker)?;
+        drop(child);
+        self.remove_checked(name, true, identity)?;
+        self.sync()
+    }
+
+    fn remove_contents(&self, preserve: Option<&str>) -> DmcResult<()> {
         for name in self.names()? {
+            if Some(name.as_str()) == preserve {
+                continue;
+            }
             #[cfg(unix)]
             let file = super::relative_io::open(&self.file, &name, false)?;
             #[cfg(windows)]
@@ -120,7 +208,12 @@ impl MetadataDir {
     }
 
     #[cfg(unix)]
-    fn remove_checked(&self, name: &str, directory: bool, identity: (u64, u64)) -> DmcResult<()> {
+    pub(in crate::storage) fn remove_checked(
+        &self,
+        name: &str,
+        directory: bool,
+        identity: (u64, u64),
+    ) -> DmcResult<()> {
         #[cfg(target_os = "macos")]
         const AT_REMOVEDIR: i32 = 0x80;
         #[cfg(target_os = "linux")]
@@ -140,7 +233,12 @@ impl MetadataDir {
     }
 
     #[cfg(windows)]
-    fn remove_checked(&self, name: &str, directory: bool, identity: (u64, u64)) -> DmcResult<()> {
+    pub(in crate::storage) fn remove_checked(
+        &self,
+        name: &str,
+        directory: bool,
+        identity: (u64, u64),
+    ) -> DmcResult<()> {
         use std::fs::OpenOptions;
         use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
         use windows_sys::Win32::Storage::FileSystem::{
@@ -175,9 +273,14 @@ impl MetadataDir {
         Ok(())
     }
 
-    #[cfg(windows)]
     pub(in crate::storage) fn names(&self) -> DmcResult<Vec<String>> {
+        self.names_limited(usize::MAX)
+    }
+
+    #[cfg(windows)]
+    pub(in crate::storage) fn names_limited(&self, limit: usize) -> DmcResult<Vec<String>> {
         std::fs::read_dir(&self.path)?
+            .take(limit)
             .map(|entry| {
                 entry?
                     .file_name()
@@ -188,7 +291,7 @@ impl MetadataDir {
     }
 
     #[cfg(unix)]
-    pub(in crate::storage) fn names(&self) -> DmcResult<Vec<String>> {
+    pub(in crate::storage) fn names_limited(&self, limit: usize) -> DmcResult<Vec<String>> {
         use std::ffi::{c_char, c_void, CStr};
         use std::os::fd::{AsRawFd, IntoRawFd};
         use std::ptr::NonNull;
@@ -238,7 +341,7 @@ impl MetadataDir {
         // 复位目录流偏移，保证对同一绑定目录句柄重复枚举时始终从首项开始。
         unsafe { rewinddir(stream.0.as_ptr()) };
         let mut names = Vec::new();
-        loop {
+        while names.len() < limit {
             // 只有 readdir 返回空才读取 errno，以区分遍历结束和读取失败。
             let entry = unsafe {
                 *errno() = 0;
@@ -259,5 +362,6 @@ impl MetadataDir {
                 names.push(name.to_owned());
             }
         }
+        Ok(names)
     }
 }

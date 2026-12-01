@@ -3,63 +3,28 @@
 //! 守住核心安全边界：正式实例与隔离副本分锁互不干扰，正式实例启动与改写共用同一把单实例锁，
 //! 锁内拦截未完成的 `.dmc/pending_op.json`、校验配置乐观锁指纹，并先落盘 `STARTING` 再拉起进程。
 
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::Duration;
+use std::borrow::Cow;
+use std::future::Future;
 
-use sysinfo::System;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{DmcError, DmcResult, ErrorCode};
-use crate::events::TOPIC_MC_PROCESS_STATE;
-use crate::java::platform::detect_rosetta_status_async;
-use crate::java::{ensure_rosetta_ready, HostPlatform};
-use crate::mc::{
-    build_launch_command, LaunchBuildInput, LaunchCommandSpec, SharedPool, VersionJson,
-};
-use crate::storage::{validate_id, AppDb};
-use crate::types::{
-    InstanceConfig, JavaMode, LaunchHandle, LaunchRequest, LoaderProfilePatch, RunState,
-};
+use crate::events::LaunchStage;
+use crate::java::platform::cached_total_memory_mb;
+use crate::java::HostPlatform;
+use crate::mc::launcher::{build_launch_command_with_natives_dir, new_run_id};
+use crate::mc::{LaunchBuildInput, LaunchCommandSpec, SharedPool, VersionJson};
+use crate::storage::validate_id;
+use crate::types::{LaunchHandle, LaunchRequest, LoaderProfilePatch};
 
-use super::java_tools::verify_javaagent_jar_present;
 use super::{AppCore, PersistentState};
+use target::{recover_saves_before_launch, resolve_trusted_target_async};
+
+#[path = "launch_target.rs"]
+mod target;
 
 #[path = "launch_trial.rs"]
 mod trial;
-
-const DEFAULT_STOP_GRACE_TIMEOUT: Duration = Duration::from_secs(2);
-
-/// 从受信任根目录解析目标配置、原始 TOML SHA-256 指纹与受限游戏目录；
-/// 副本启动时同时校验登记来源和配置 ID，防止跨实例借用副本。
-fn resolve_trusted_target(
-    p: &PersistentState,
-    instance_id: &str,
-    clone_id: Option<&str>,
-) -> DmcResult<(InstanceConfig, String, PathBuf)> {
-    validate_id(instance_id)?;
-    match clone_id {
-        None => {
-            let (cfg, fp) = p
-                .instance_store
-                .load_instance_with_fingerprint(instance_id)?;
-            let dir = p.paths.instances_dir().join(&cfg.id);
-            Ok((cfg, fp, dir))
-        }
-        Some(cid) => {
-            let dir =
-                crate::mc::clones::clone_root_for_instance(&p.paths.data_root, instance_id, cid)?;
-            let (clone_cfg, fp) = p.instance_store.load_clone_with_fingerprint(cid)?;
-            if clone_cfg.id != instance_id {
-                return Err(DmcError::invalid_params(format!(
-                    "Clone '{cid}' belongs to instance '{}', not '{instance_id}'",
-                    clone_cfg.id
-                )));
-            }
-            Ok((clone_cfg, fp, dir))
-        }
-    }
-}
 
 impl AppCore {
     /// 在单实例/单副本锁保护下为指定实例或已登记副本拉起自定义命令：
@@ -74,24 +39,15 @@ impl AppCore {
     ) -> DmcResult<LaunchHandle> {
         let p = self.persistent()?;
         validate_id(instance_id)?;
-        // 副本走独立锁以免阻塞玩家玩正式实例；正式实例默认走 `acquire_for_write` 与改写共用同把锁。
-        let guard = match clone_id {
-            Some(cid) => self.instance_locks.acquire_for_clone(cid, &p.db).await?,
-            None if !force_multi_launch => {
-                self.instance_locks
-                    .acquire_for_write(instance_id, &p.db)
-                    .await?
-            }
-            None => self.instance_locks.acquire(instance_id).await?,
-        };
+        self.require_no_install_in_progress(instance_id, clone_id)?;
+        let guard = self
+            .acquire_launch_lock(instance_id, clone_id, force_multi_launch, &p.db)
+            .await?;
 
         // 正式实例若存在未清理的 `.dmc/pending_op.json`（上次改写中断），必须拒绝启动防脏读。
-        if clone_id.is_none() {
-            p.instance_store.require_no_pending_op(instance_id)?;
-        }
-
-        let (_target_cfg, _fp, trusted_game_dir) =
-            resolve_trusted_target(p, instance_id, clone_id)?;
+        let trusted_game_dir = resolve_trusted_target_async(p, instance_id, clone_id, true)
+            .await?
+            .game_dir;
 
         if clone_id.is_none() {
             recover_saves_before_launch(trusted_game_dir.clone(), &p.db, instance_id).await?;
@@ -108,14 +64,17 @@ impl AppCore {
         }
         effective_spec.working_dir = trusted_game_dir;
 
-        self.spawn_tracked_process(
+        self.spawn_tracked_process_with_run_id(
             p,
+            new_run_id(),
             instance_id,
             clone_id,
             effective_spec,
             extra_secrets,
             guard,
             CancellationToken::new(),
+            false,
+            None,
         )
         .await
     }
@@ -144,24 +103,44 @@ impl AppCore {
         expected_toml_sha256: Option<&str>,
         cancel: CancellationToken,
     ) -> DmcResult<LaunchHandle> {
+        self.launch_instance_with_preflight(request, version, expected_toml_sha256, cancel, async {
+            Ok(loader_patch.map(Cow::Borrowed))
+        })
+        .await
+    }
+
+    /// 认证和匹配 Java 后补齐启动文件，随后在实例锁内复核配置并准备原生库。
+    pub(crate) async fn launch_instance_with_preflight<'a>(
+        &self,
+        request: &LaunchRequest,
+        version: &VersionJson,
+        expected_toml_sha256: Option<&str>,
+        cancel: CancellationToken,
+        preflight: impl Future<Output = DmcResult<Option<Cow<'a, LoaderProfilePatch>>>>,
+    ) -> DmcResult<LaunchHandle> {
         if cancel.is_cancelled() {
             return Err(DmcError::cancelled("Launch cancelled before preparation"));
         }
 
         let p = self.persistent()?;
         let clone_id = request.clone_id.as_deref();
-        let (target_instance, baseline_fp, trusted_game_dir) =
-            resolve_trusted_target(p, &request.instance_id, clone_id)?;
-        if expected_toml_sha256.is_some_and(|exp| exp != baseline_fp) {
-            return Err(DmcError::new(
-                ErrorCode::CloneBaseConflict,
-                "Instance configuration changed during launch preparation; please retry launch",
-            ));
-        }
+        self.require_no_install_in_progress(&request.instance_id, clone_id)?;
+        let target = resolve_trusted_target_async(p, &request.instance_id, clone_id, false).await?;
+        target.verify_expected_fingerprint(expected_toml_sha256)?;
 
+        let mut progress = clone_id.is_none().then(|| LaunchProgress {
+            events: self.events().clone(),
+            instance_id: request.instance_id.clone(),
+            run_id: None,
+            complete: false,
+        });
+        if clone_id.is_none() {
+            self.events()
+                .publish_launch_stage(&request.instance_id, None, LaunchStage::Auth);
+        }
         let auth = self
             .prepare_launch_auth_for_instance(
-                &target_instance,
+                &target.config,
                 request.account_id_override.as_deref(),
                 cancel.child_token(),
             )
@@ -170,58 +149,22 @@ impl AppCore {
             return Err(DmcError::cancelled("Launch cancelled after authentication"));
         }
 
-        verify_javaagent_jar_present(&auth.extra_jvm_args)?;
+        self.prepare_launch_javaagents(&auth.extra_jvm_args, &cancel)
+            .await?;
 
         let host = HostPlatform::current();
-        let java_path = if target_instance.runtime.java_mode == JavaMode::Custom
-            && !target_instance.runtime.java_path.trim().is_empty()
-        {
-            PathBuf::from(&target_instance.runtime.java_path)
-        } else {
-            let installed = tokio::select! {
-                biased;
-                () = cancel.cancelled() => {
-                    return Err(DmcError::cancelled("Launch cancelled during Java runtime scan"));
-                }
-                res = self.probe_local_java() => res?,
-            };
-            let plan = self.match_java_with_installed(
-                &target_instance.game.mc_version,
-                version.required_java_major(),
-                version.java_component(),
-                &installed,
-            )?;
-            if plan.requires_rosetta {
-                let status = detect_rosetta_status_async(host).await?;
-                ensure_rosetta_ready(&plan, &status)?;
-            }
-            plan.existing_match.map(|j| j.path).ok_or_else(|| {
-                DmcError::not_found(format!(
-                    "No local Java {} ({:?}) runtime found for Minecraft {}",
-                    plan.required_major, plan.target_arch, target_instance.game.mc_version
-                ))
-            })?
-        };
+        if clone_id.is_none() {
+            self.events()
+                .publish_launch_stage(&request.instance_id, None, LaunchStage::Java);
+        }
+        let java_path = self
+            .resolve_launch_java(&target.config, version, host, &cancel)
+            .await?;
+        let loader_patch = preflight.await?;
+        self.ensure_macos_jna_patch(version, &p.paths.data_root, host, cancel.child_token())
+            .await?;
 
-        let pool = SharedPool::from_data_root(&p.paths.data_root);
-        let mut sys = System::new();
-        sys.refresh_memory();
-        let system_total_memory_mb = Some(sys.total_memory() / (1024 * 1024));
-
-        let mut spec = build_launch_command(&LaunchBuildInput {
-            instance: &target_instance,
-            game_dir: &trusted_game_dir,
-            is_clone: clone_id.is_some(),
-            java_path,
-            pool: &pool,
-            version,
-            loader_patch,
-            auth: &auth,
-            host,
-            system_total_memory_mb,
-            quick_play_override: request.quick_play_server.as_deref(),
-        })?;
-        spec.working_dir = trusted_game_dir.clone();
+        let global_mem = self.config.read().await.default_memory_mb;
 
         let extra_secrets = if auth.access_token.is_empty() || auth.access_token == "0" {
             Vec::new()
@@ -229,146 +172,124 @@ impl AppCore {
             vec![auth.access_token.clone()]
         };
 
-        let lock_fut = async {
-            match clone_id {
-                Some(cid) => self.instance_locks.acquire_for_clone(cid, &p.db).await,
-                None if !request.force_multi_launch => {
-                    self.instance_locks
-                        .acquire_for_write(&request.instance_id, &p.db)
-                        .await
-                }
-                None => self.instance_locks.acquire(&request.instance_id).await,
-            }
-        };
-        let guard = tokio::select! {
-            biased;
-            () = cancel.cancelled() => {
-                return Err(DmcError::cancelled("Launch cancelled while waiting for instance lock"));
-            }
-            res = lock_fut => res?,
-        };
+        let guard = target.lock_for_spawn(self, p, request, &cancel).await?;
 
-        if cancel.is_cancelled() {
-            return Err(DmcError::cancelled("Launch cancelled before process spawn"));
+        // 必须在持有实例锁且运行状态、pending_op 与配置指纹全部核验通过后，才通过 BoundDir 解包原生库。
+        let run_id = new_run_id();
+        if let Some(progress) = &mut progress {
+            progress.run_id = Some(run_id.clone());
         }
-
-        // 锁内拦截半残标记，并对 `mutation_rev` 与原始 TOML SHA-256 做乐观锁复核，防止准备期间配置已被改写。
+        let run_isolation_id =
+            (clone_id.is_none() && request.force_multi_launch).then(|| run_id.clone());
+        let pool = SharedPool::from_data_root(&p.paths.data_root);
         if clone_id.is_none() {
-            p.instance_store
-                .require_no_pending_op(&request.instance_id)?;
-            recover_saves_before_launch(trusted_game_dir, &p.db, &request.instance_id).await?;
+            self.events().publish_launch_stage(
+                &request.instance_id,
+                Some(&run_id),
+                LaunchStage::Natives,
+            );
         }
+        let natives_dir = crate::mc::launcher::natives::prepare_guarded(
+            version.clone(),
+            pool.clone(),
+            host,
+            target.game_dir.clone(),
+            run_isolation_id.clone(),
+        )
+        .await?;
 
-        let (latest_cfg, latest_fp, _) = resolve_trusted_target(p, &request.instance_id, clone_id)?;
-        if latest_cfg.mutation_rev != target_instance.mutation_rev || latest_fp != baseline_fp {
-            return Err(DmcError::new(
-                ErrorCode::CloneBaseConflict,
-                "Instance configuration changed during launch preparation; please retry launch",
-            ));
-        }
+        let mut spec = build_launch_command_with_natives_dir(
+            &LaunchBuildInput {
+                instance: &target.config,
+                game_dir: &target.game_dir,
+                is_clone: clone_id.is_some(),
+                java_path,
+                pool: &pool,
+                version,
+                loader_patch: loader_patch.as_deref(),
+                auth: &auth,
+                host,
+                system_total_memory_mb: cached_total_memory_mb(),
+                global_memory_mb: (global_mem >= 512).then_some(global_mem),
+                quick_play_override: request.quick_play_server.as_deref(),
+                quick_play_singleplayer: request.quick_play_singleplayer.as_deref(),
+            },
+            Some(&natives_dir.path),
+        )?;
+        natives_dir.transfer();
+        spec.working_dir = target.game_dir;
 
-        self.spawn_tracked_process(
+        self.spawn_tracked_process_with_run_id(
             p,
+            run_id,
             &request.instance_id,
             clone_id,
             spec,
             extra_secrets,
             guard,
             cancel,
+            run_isolation_id.is_some(),
+            progress,
         )
         .await
     }
 
-    /// 使用默认宽限期（2 秒）优雅停止运行中的游戏进程，并等待退出状态落库。
-    pub async fn stop_run(&self, run_id: &str) -> DmcResult<()> {
-        self.stop_run_with_timeout(run_id, DEFAULT_STOP_GRACE_TIMEOUT)
-            .await
-    }
-
-    /// 在指定宽限期内停止进程并确认 SQLite `active_runs` 已持久化为 `EXITED`：
-    /// 仅把事件总线作为即时唤醒信号，数据库报错如实向上透传，必要时触发 OS 进程重对账。
-    pub async fn stop_run_with_timeout(
+    /// 在 macOS 上为受影响的 MC 1.17–1.20.4 版本自动补齐 JNA 5.14.0 兼容库；离线失败仅告警并降级。
+    async fn ensure_macos_jna_patch(
         &self,
-        run_id: &str,
-        grace_timeout: Duration,
+        version: &VersionJson,
+        data_root: &std::path::Path,
+        host: HostPlatform,
+        cancel: CancellationToken,
     ) -> DmcResult<()> {
-        let mut rx = self.events.subscribe();
-        match self.process_manager.stop_run(run_id, grace_timeout).await {
-            Ok(()) => {}
-            Err(err) if err.code == ErrorCode::ProcessNotFound => {
-                let Some(p) = &self.persistent else {
-                    return Err(err);
-                };
-                let (db, run_id) = (Arc::clone(&p.db), run_id.to_owned());
-                return tokio::task::spawn_blocking(move || {
-                    db.stop_detached_run(&run_id, grace_timeout)
-                })
-                .await
-                .map_err(|err| DmcError::internal(format!("Detached stop task failed: {err}")))?;
-            }
-            Err(err) => return Err(err),
+        if !matches!(host.os, crate::java::HostOs::MacOs) {
+            return Ok(());
         }
-
-        let deadline = tokio::time::Instant::now() + grace_timeout + Duration::from_secs(3);
-        loop {
-            if self.is_run_fully_exited(run_id).await? {
-                return Ok(());
-            }
-
-            let now = tokio::time::Instant::now();
-            if now >= deadline {
-                return Err(DmcError::internal(format!(
-                    "Timed out waiting for run '{run_id}' to exit and persist EXITED state"
-                )));
-            }
-
-            let wait_slice = (deadline - now).min(Duration::from_millis(50));
-            if let Ok(Ok(env)) = tokio::time::timeout(wait_slice, rx.recv()).await {
-                if env.topic == TOPIC_MC_PROCESS_STATE {
-                    continue;
-                }
-            }
+        let version = version.clone();
+        let pool = SharedPool::from_data_root(data_root);
+        let missing = tokio::task::spawn_blocking(move || {
+            crate::mc::macos_jna::collect_missing_macos_jna_items(&version, &pool, host)
+        })
+        .await
+        .map_err(|err| DmcError::internal(format!("Check macOS JNA patch task failed: {err}")))??;
+        if missing.is_empty() {
+            return Ok(());
         }
-    }
-
-    async fn is_run_fully_exited(&self, run_id: &str) -> DmcResult<bool> {
-        if self
-            .process_manager
-            .active_run_ids()
+        let task_id = format!("macos_jna_{}", ulid::Ulid::new());
+        match self
+            .downloader
+            .download_batch(task_id, "补齐 macOS JNA 5.14.0 兼容库", missing, cancel)
             .await
-            .iter()
-            .any(|id| id == run_id)
         {
-            return Ok(false);
-        }
-
-        if let Some(p) = &self.persistent {
-            let db = Arc::clone(&p.db);
-            let rid = run_id.to_owned();
-            let exited = tokio::task::spawn_blocking(move || -> DmcResult<bool> {
-                let mut record = db.get_run(&rid)?;
-                if record.as_ref().is_some_and(|r| r.state != RunState::Exited) {
-                    db.reconcile_active_runs()?;
-                    record = db.get_run(&rid)?;
-                }
-                Ok(!record.is_some_and(|r| r.state != RunState::Exited))
-            })
-            .await
-            .map_err(|err| DmcError::internal(format!("DB get_run task failed: {err}")))??;
-            if !exited {
-                return Ok(false);
+            Ok(_) => Ok(()),
+            Err(err) if err.code == ErrorCode::Cancelled => Err(err),
+            Err(err) => {
+                tracing::warn!(
+                    code = %err.code,
+                    "macOS JNA 5.14.0 compatibility download failed, falling back to manifest JNA"
+                );
+                Ok(())
             }
         }
-
-        Ok(true)
     }
 }
 
-async fn recover_saves_before_launch(root: PathBuf, db: &Arc<AppDb>, id: &str) -> DmcResult<()> {
-    let (db, id) = (Arc::clone(db), id.to_owned());
-    tokio::task::spawn_blocking(move || {
-        crate::mc::saves::recover_save_restore_if_idle(&root, &db, &id)
-    })
-    .await
-    .map_err(|err| DmcError::internal(format!("Save restore recovery task failed: {err}")))?
+/// A started launch attempt must close its UI stages even when its caller goes away.
+pub(super) struct LaunchProgress {
+    events: crate::EventBus,
+    instance_id: String,
+    run_id: Option<String>,
+    complete: bool,
+}
+
+impl Drop for LaunchProgress {
+    fn drop(&mut self) {
+        if !self.complete {
+            self.events.publish_launch_stage(
+                &self.instance_id,
+                self.run_id.as_deref(),
+                LaunchStage::Failed,
+            );
+        }
+    }
 }

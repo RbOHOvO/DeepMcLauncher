@@ -26,6 +26,8 @@ pub(super) struct ReadArtifact {
     offset_line: usize,
     #[serde(default = "default_lines")]
     limit_lines: usize,
+    #[serde(default)]
+    query: Option<String>,
 }
 
 fn default_lines() -> usize {
@@ -38,7 +40,36 @@ fn default_files() -> usize {
 
 /// 从已存在的正式实例创建测试副本。
 pub(super) async fn create_clone(ctx: Invocation<'_>, p: InstanceId) -> DmcResult<Value> {
-    result(ctx.core().create_instance_clone(&p.instance_id).await?)
+    result(
+        ctx.core()
+            .create_instance_clone_cancellable(&p.instance_id, ctx.cancel.clone())
+            .await?,
+    )
+}
+
+/// Reconcile durable process identity before returning the active snapshot.
+pub(super) async fn list_active_runs(
+    ctx: Invocation<'_>,
+    _: super::schema::Empty,
+) -> DmcResult<Value> {
+    let db = ctx.core().db()?.clone();
+    tokio::task::spawn_blocking(move || {
+        db.reconcile_active_runs()?;
+        result(db.list_non_exited_runs()?)
+    })
+    .await
+    .map_err(|err| DmcError::internal(format!("Active run snapshot failed: {err}")))?
+}
+
+/// Return tracked progress alongside installs that may still be resolving metadata.
+pub(super) async fn list_active_tasks(
+    ctx: Invocation<'_>,
+    _: super::schema::Empty,
+) -> DmcResult<Value> {
+    Ok(serde_json::json!({
+        "tasks": ctx.core().events().active_tasks(),
+        "installing_instances": ctx.core().installing_instances(),
+    }))
 }
 
 /// 返回副本与正式实例的三方差异。
@@ -57,16 +88,27 @@ pub(super) async fn discard_clone(ctx: Invocation<'_>, p: CloneId) -> DmcResult<
     Ok(Value::Null)
 }
 
-/// 使用可信调用方绑定的会话读取产物。
+/// 使用可信调用方绑定的会话读取产物（支持可选不区分大小写关键词过滤）。
 pub(super) async fn read_artifact(ctx: Invocation<'_>, p: ReadArtifact) -> DmcResult<Value> {
     let session = ctx
         .session_id
-        .ok_or_else(|| DmcError::sandbox_violation("读取产物需要由调用方绑定可信会话。"))?;
-    result(
-        ctx.core()
-            .read_artifact_page(session, &p.artifact_id, p.offset_line, p.limit_lines)
-            .await?,
-    )
+        .ok_or_else(|| DmcError::sandbox_violation("读取产物需要由调用方绑定可信会话。"))?
+        .to_owned();
+    let store = ctx.core().artifact_store()?;
+    let (artifact_id, offset_line, limit_lines, query) =
+        (p.artifact_id, p.offset_line, p.limit_lines, p.query);
+    let page = tokio::task::spawn_blocking(move || {
+        store.read_artifact_page_filtered(
+            &session,
+            &artifact_id,
+            offset_line,
+            limit_lines,
+            query.as_deref(),
+        )
+    })
+    .await
+    .map_err(|err| DmcError::internal(format!("读取产物任务异常：{err}")))??;
+    result(page)
 }
 
 // 统一目标字段，同时保留各命令对未知字段的拒绝。

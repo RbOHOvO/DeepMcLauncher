@@ -85,6 +85,16 @@ pub async fn apply_batch_mod_updates_zero_ai(
     plan: BatchUpdatePlan,
     cancel: CancellationToken,
 ) -> DmcResult<ModMutationResult> {
+    apply_batch_mod_updates_zero_ai_with_call_id(target, plan, None, cancel).await
+}
+
+/// 下载并校验计划中的更新，同时向任务中心进度帧透传可选命令 `call_id`。
+pub async fn apply_batch_mod_updates_zero_ai_with_call_id(
+    target: ModApplyTarget,
+    plan: BatchUpdatePlan,
+    call_id: Option<String>,
+    cancel: CancellationToken,
+) -> DmcResult<ModMutationResult> {
     let files = plan
         .updatable
         .iter()
@@ -94,6 +104,8 @@ pub async fn apply_batch_mod_updates_zero_ai(
         target,
         files,
         "batch_mod_update",
+        "mod.batch_update",
+        call_id,
         plan.updatable
             .iter()
             .map(|item| (item.installed.rel_path.clone(), old_remote(item)))
@@ -117,9 +129,10 @@ pub(super) fn selected_changes(
         .iter()
         .map(|item| item.installed.file_name.as_str())
         .collect();
-    let installed: BTreeMap<_, _> = read_installed_mods(root, Some(&selected))?
-        .into_iter()
-        .map(|entry| (entry.file_name.clone(), entry))
+    let entries = read_installed_mods(root, Some(&selected))?;
+    let installed: BTreeMap<_, _> = entries
+        .iter()
+        .map(|entry| (entry.file_name.as_str(), entry))
         .collect();
     let mut changes = Vec::new();
     for (item, (path, sha)) in items.iter().zip(files) {
@@ -131,7 +144,7 @@ pub(super) fn selected_changes(
         };
         let rel = mod_rel(&name)?;
         if installed
-            .get(&item.installed.file_name)
+            .get(item.installed.file_name.as_str())
             .is_none_or(|actual| !matches_installed_file(actual, &item.installed))
             || !item
                 .latest
@@ -144,19 +157,19 @@ pub(super) fn selected_changes(
                 "Update provenance could not be verified",
             ));
         }
-        let remote = Some(old_remote(item));
+        let mut remote = Some(old_remote(item));
         let mut old = Some(item.installed.sha256.clone());
         if old_rel != rel {
             changes.push(Change {
                 rel: old_rel,
                 old: old.take(),
                 new: None,
-                remote: remote.clone(),
+                remote: remote.take(),
             });
         }
         changes.push(Change {
             rel,
-            remote: old.is_some().then_some(remote).flatten(),
+            remote,
             old,
             new: Some(Replacement::File(path.clone(), sha.clone())),
         });

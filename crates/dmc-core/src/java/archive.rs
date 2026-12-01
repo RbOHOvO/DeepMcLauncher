@@ -2,18 +2,26 @@
 //! 校验 SHA-256、拦截 Zip-Slip/硬链接/两跳软链逃逸，并恢复 Unix `bin/*` 与 `lib/jspawnhelper` `+x` 权限。
 
 use std::collections::HashSet;
-use std::ffi::OsString;
 use std::fs::File;
 use std::io::Read;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use flate2::read::GzDecoder;
 use tar::Archive;
 use zip::ZipArchive;
 
 use crate::error::{DmcError, DmcResult};
+#[path = "archive_paths.rs"]
+mod paths;
+pub(crate) use paths::{safe_join_relative, validate_symlink_target_in_root};
+
+#[cfg(test)]
+#[path = "archive_tests.rs"]
+mod tests;
+
 use crate::java::platform::HostOs;
 pub(crate) use crate::net::downloader::verify::compute_file_sha256_sync as compute_file_sha256;
+use crate::storage::paths::is_symlink_or_reparse;
 
 /// Adoptium 或自定义 Java 运行时压缩包格式（`Zip` 常见于 Windows，`TarGz` 常见于 macOS/Linux）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,65 +118,6 @@ pub(crate) fn commit_staging_dir(staging_dir: &Path, dest_dir: &Path) -> DmcResu
     Ok(())
 }
 
-pub(crate) fn safe_join_relative(base: &Path, rel: &Path) -> DmcResult<PathBuf> {
-    let mut out = base.to_path_buf();
-    for comp in rel.components() {
-        match comp {
-            Component::Normal(seg) => out.push(seg),
-            Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(DmcError::sandbox_violation(format!(
-                    "unsafe archive entry path rejected: {}",
-                    rel.display()
-                )));
-            }
-        }
-    }
-    Ok(out)
-}
-
-/// 词法路径栈模拟校验相对软链：拒绝绝对目标与任何弹出越出 `root_dir` 的 `..` 跳转。
-pub(crate) fn validate_symlink_target_in_root(
-    root_dir: &Path,
-    link_path: &Path,
-    raw_target: &str,
-) -> DmcResult<()> {
-    if raw_target.trim().is_empty() {
-        return Err(DmcError::sandbox_violation("empty symlink target rejected"));
-    }
-    let rel_link = link_path.strip_prefix(root_dir).map_err(|_| {
-        DmcError::sandbox_violation(format!("symlink outside root: {}", link_path.display()))
-    })?;
-    let mut stack: Vec<OsString> = rel_link
-        .parent()
-        .into_iter()
-        .flat_map(Path::components)
-        .filter_map(|c| match c {
-            Component::Normal(s) => Some(s.to_os_string()),
-            _ => None,
-        })
-        .collect();
-
-    for comp in Path::new(raw_target).components() {
-        match comp {
-            Component::CurDir => {}
-            Component::Normal(seg) => stack.push(seg.to_os_string()),
-            Component::ParentDir if stack.pop().is_none() => {
-                return Err(DmcError::sandbox_violation(format!(
-                    "symlink target `{raw_target}` escapes runtime directory"
-                )));
-            }
-            Component::ParentDir => {}
-            Component::RootDir | Component::Prefix(_) => {
-                return Err(DmcError::sandbox_violation(format!(
-                    "absolute symlink target `{raw_target}` rejected"
-                )));
-            }
-        }
-    }
-    Ok(())
-}
-
 fn ensure_no_symlink_ancestors(
     root_dir: &Path,
     dir: &Path,
@@ -181,7 +130,7 @@ fn ensure_no_symlink_ancestors(
     for comp in rel.components() {
         cur.push(comp);
         if symlink_set.contains(&cur)
-            || std::fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink())
+            || std::fs::symlink_metadata(&cur).is_ok_and(|m| is_symlink_or_reparse(&m))
         {
             return Err(DmcError::sandbox_violation(format!(
                 "symlink ancestor traversal rejected at {}",
@@ -196,7 +145,7 @@ fn write_regular_entry(target: &Path, reader: &mut impl Read, mode: Option<u32>)
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let mut out = File::create(target)?;
+    let mut out = File::options().write(true).create_new(true).open(target)?;
     std::io::copy(reader, &mut out)?;
     drop(out);
     if mode.is_some_and(|m| m & 0o111 != 0) {
@@ -294,9 +243,6 @@ fn finalize_symlinks(dest_dir: &Path, deferred: &[(PathBuf, PathBuf)]) -> DmcRes
                 &canon_parent.join(name),
                 &link_dest.to_string_lossy(),
             )?;
-            if std::fs::symlink_metadata(target).is_ok() {
-                let _ = std::fs::remove_file(target);
-            }
             std::os::unix::fs::symlink(link_dest, target)?;
         }
         #[cfg(not(unix))]
@@ -354,10 +300,9 @@ pub(crate) fn collect_java_binaries_under(
 }
 
 pub(crate) fn apply_unix_executable_permissions(root: &Path) -> DmcResult<()> {
+    let _ = root;
     #[cfg(unix)]
     mark_runtime_executables(root, 0, 6)?;
-    #[cfg(not(unix))]
-    let _ = root;
     Ok(())
 }
 
@@ -387,6 +332,7 @@ fn mark_runtime_executables(dir: &Path, depth: usize, max_depth: usize) -> DmcRe
 }
 
 pub(crate) fn set_unix_executable(path: &Path) -> DmcResult<()> {
+    let _ = path;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -394,7 +340,5 @@ pub(crate) fn set_unix_executable(path: &Path) -> DmcResult<()> {
         perms.set_mode(perms.mode() | 0o755);
         std::fs::set_permissions(path, perms)?;
     }
-    #[cfg(not(unix))]
-    let _ = path;
     Ok(())
 }

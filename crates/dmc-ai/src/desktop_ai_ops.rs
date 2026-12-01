@@ -1,13 +1,18 @@
-//! 桌面端 `ai.*` 指令路由与模型档案 CRUD / 连通探针实现。
+//! 分发桌面端 `ai.*` 指令，并在互斥锁内同步更新模型档案和凭据。
 
+mod harness_ops;
+mod memory_ops;
+mod models_fetch;
 mod pending_vault;
+mod plugins_ops;
+mod presets_ops;
+mod profile_probe;
+mod search_ops;
 mod sessions;
+mod skills_ops;
 
-use std::time::{Duration, Instant};
-
-use dmc_core::security::RedactionExit;
 use dmc_core::storage::validate_id;
-use dmc_core::{AiProfileMeta, DmcError, DmcResult, ErrorCode, RedactedSecret};
+use dmc_core::{AiProfileMeta, DmcError, DmcResult, ErrorCode};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
@@ -17,13 +22,9 @@ use crate::desktop_bridge::DesktopBridge;
 use crate::desktop_schema::*;
 use pending_vault::{drain_pending_vault_deletes, enqueue_profile_key, PROFILE_LOCK};
 
-use crate::profile_credentials::{
-    canonical_origin, completion_url, key_presence, load_key, save_key,
-};
+use crate::profile_credentials::{canonical_origin, key_presence, load_key_async, save_key};
 /// 在桌面桥接启动时重试未完成的密钥删除。
 pub(crate) use pending_vault::retry_at_startup;
-
-const PROBE_TIMEOUT_SECS: u64 = 15;
 
 /// 将工作台桌面命令分发给类型化的处理函数。
 pub(crate) async fn dispatch_ai_command(
@@ -36,6 +37,12 @@ pub(crate) async fn dispatch_ai_command(
         return Err(DmcError::cancelled("命令已取消。"));
     }
     match command {
+        "ai.presets_list" => {
+            let _: EmptyAiParams = decode(params)?;
+            presets_ops::list(bridge).await
+        }
+        "ai.presets_upsert" => presets_ops::upsert(bridge, decode(params)?).await,
+        "ai.presets_delete" => presets_ops::delete(bridge, decode(params)?).await,
         "ai.profile_list" => {
             let _: EmptyAiParams = decode(params)?;
             profile_list(bridge).await
@@ -54,14 +61,38 @@ pub(crate) async fn dispatch_ai_command(
                 .await
                 .map_err(|_| DmcError::internal("模型档案删除任务异常结束"))?
         }
-        "ai.profile_test" => profile_test(bridge, decode(params)?, cancel).await,
+        "ai.profile_test" => profile_probe::profile_test(bridge, decode(params)?, cancel).await,
+        "ai.profile_models" => models_fetch::profile_models(bridge, decode(params)?, cancel).await,
         "ai.session_list" => sessions::session_list(bridge, decode(params)?).await,
         "ai.session_open" => sessions::session_open(bridge, decode(params)?).await,
         "ai.session_fork" => sessions::session_fork(bridge, decode(params)?).await,
+        "ai.session_delete" => harness_ops::session_delete(bridge, decode(params)?).await,
+        "ai.session_compact" => harness_ops::session_compact(bridge, decode(params)?, cancel).await,
+        "ai.session_search" => search_ops::session_search(bridge, decode(params)?).await,
+        "ai.read_image" => search_ops::read_image(bridge, decode(params)?).await,
+        "ai.memory_get" => memory_ops::memory_get(bridge, decode(params)?).await,
+        "ai.memory_set" => memory_ops::memory_set(bridge, decode(params)?).await,
         "ai.send_message" => sessions::send_message(bridge, decode(params)?, cancel).await,
         "ai.cancel" => sessions::cancel_session(bridge, decode(params)?).await,
+        "ai.undo_status" => sessions::undo_status(bridge, decode(params)?).await,
         "ai.undo_turn" => sessions::undo_turn(bridge, decode(params)?).await,
         "ai.evaluate_clone_diff_card" => sessions::evaluate_diff(bridge, decode(params)?).await,
+        "ai.workspace_files" => harness_ops::workspace_files(bridge, decode(params)?).await,
+        "ai.tools_list" => {
+            let _: EmptyAiParams = decode(params)?;
+            Ok(harness_ops::tools_list())
+        }
+        "ai.plugins_get" => {
+            let _: EmptyAiParams = decode(params)?;
+            plugins_ops::plugins_get(bridge).await
+        }
+        "ai.mcp_upsert" => plugins_ops::mcp_upsert(bridge, decode(params)?).await,
+        "ai.mcp_delete" => plugins_ops::mcp_delete(bridge, decode(params)?).await,
+        "ai.mcp_toggle" => plugins_ops::mcp_toggle(bridge, decode(params)?).await,
+        "ai.mcp_test" => plugins_ops::mcp_test(bridge, decode(params)?, cancel).await,
+        "ai.skill_upsert" => skills_ops::skill_upsert(bridge, decode(params)?).await,
+        "ai.skill_delete" => skills_ops::skill_delete(bridge, decode(params)?).await,
+        "ai.skill_toggle" => skills_ops::skill_toggle(bridge, decode(params)?).await,
         _ => Err(DmcError::not_found(format!("未知 AI 桌面命令 {command}。"))),
     }
 }
@@ -89,7 +120,7 @@ async fn profile_list(bridge: &DesktopBridge) -> DmcResult<Value> {
     let cfg = bridge.core.config_snapshot().await;
     let core = bridge.core.clone();
     let profiles = crate::blocking::run(move || {
-        let present = key_presence(&cfg.ai_profiles, |keys| core.vault()?.get_many(keys));
+        let present = key_presence(&cfg.ai_profiles, |keys| core.vault()?.get_many(keys))?;
         Ok(cfg
             .ai_profiles
             .into_iter()
@@ -148,7 +179,7 @@ async fn profile_upsert(
     } else if let Some(prev) =
         previous.filter(|prev| canonical_origin(&prev.base_url).is_ok_and(|old| old == origin))
     {
-        match load_key(core, prev, &record.base_url) {
+        match load_key_async(core, prev, &record.base_url).await {
             Ok(Some(_)) => record.cred_key.clone_from(&prev.cred_key),
             Ok(None) => {}
             Err(error) if error.code == ErrorCode::InvalidParams => {}
@@ -191,7 +222,9 @@ async fn profile_upsert(
     if core.paths().is_ok() {
         drain_pending_vault_deletes(core).await?;
     }
-    let has_key = load_key(core, &record, &record.base_url).is_ok_and(|key| key.is_some());
+    let has_key = load_key_async(core, &record, &record.base_url)
+        .await
+        .is_ok_and(|key| key.is_some());
     Ok(serde_json::to_value(to_safe_view(record, has_key))?)
 }
 
@@ -226,107 +259,4 @@ async fn profile_delete(
         drain_pending_vault_deletes(core).await?;
     }
     Ok(json!({ "id": p.id, "deleted": previous.is_some() }))
-}
-
-async fn profile_test(
-    bridge: &DesktopBridge,
-    p: AiProfileTestParams,
-    cancel: CancellationToken,
-) -> DmcResult<Value> {
-    let cfg = bridge.core.config_snapshot().await;
-    let saved = match p.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(id) => Some(
-            cfg.ai_profiles
-                .into_iter()
-                .find(|item| item.id == id)
-                .ok_or_else(|| DmcError::not_found("未找到指定的模型配置"))?,
-        ),
-        None => None,
-    };
-    let base_url = p
-        .base_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .or_else(|| saved.as_ref().map(|s| s.base_url.clone()))
-        .ok_or_else(|| DmcError::invalid_params("缺少 base_url"))?;
-    let model_id = p
-        .model_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .or_else(|| saved.as_ref().map(|s| s.model_id.clone()))
-        .ok_or_else(|| DmcError::invalid_params("缺少 model_id"))?;
-    let secret = match p
-        .api_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(raw) => Some(RedactedSecret::new(raw)),
-        None => match saved.as_ref().filter(|s| !s.cred_key.is_empty()) {
-            Some(s) => load_key(&bridge.core, s, &base_url)?,
-            None => None,
-        },
-    };
-    if let Some(sec) = &secret {
-        bridge
-            .core
-            .redactor()
-            .register("api_key", sec.expose_secret());
-    }
-    let url = completion_url(&base_url)?;
-    let client = bridge.core.net_client().build_http_client_with(
-        Some(Duration::from_secs(PROBE_TIMEOUT_SECS)),
-        reqwest::redirect::Policy::none(),
-    )?;
-    let mut req = client.post(url).json(&json!({
-        "model": model_id,
-        "messages": [{"role": "user", "content": "ping"}],
-        "max_tokens": 1,
-        "stream": false,
-    }));
-    if let Some(sec) = &secret {
-        req = req.bearer_auth(sec.expose_secret());
-    }
-    let started = Instant::now();
-    let send_res = tokio::select! {
-        biased;
-        () = cancel.cancelled() => return Err(DmcError::cancelled("已取消连通性测试")),
-        res = tokio::time::timeout(Duration::from_secs(PROBE_TIMEOUT_SECS), req.send()) => res,
-    };
-    let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let redactor = bridge.core.redactor();
-    let outcome = match send_res {
-        Ok(Ok(resp)) if resp.status().is_success() => AiProfileTestOutcome {
-            ok: true,
-            latency_ms,
-            model_id,
-            message: format!("连接成功（HTTP {}）", resp.status().as_u16()),
-        },
-        Ok(Ok(resp)) => AiProfileTestOutcome {
-            ok: false,
-            latency_ms,
-            model_id,
-            message: format!("模型服务端返回 HTTP {}", resp.status().as_u16()),
-        },
-        Ok(Err(err)) => AiProfileTestOutcome {
-            ok: false,
-            latency_ms,
-            model_id,
-            message: redactor.redact_for_exit(
-                RedactionExit::ToolResult,
-                &format!("无法连接模型服务：{err}"),
-            ),
-        },
-        Err(_) => AiProfileTestOutcome {
-            ok: false,
-            latency_ms,
-            model_id,
-            message: "模型连接超时（15 秒）".to_owned(),
-        },
-    };
-    Ok(serde_json::to_value(outcome)?)
 }

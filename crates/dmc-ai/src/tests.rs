@@ -1,6 +1,7 @@
 //! M3 核心子系统离线单元测试与共用测试数据。
 
 mod diary;
+mod dsh_practical;
 mod llm;
 mod profile_list;
 mod prompt;
@@ -28,12 +29,15 @@ fn user(turn: &str, text: &str) -> DiaryEvent {
         turn_id: turn.to_owned(),
         text: text.to_owned(),
         attached_run_id: None,
+        mode: None,
+        images: Vec::new(),
         created_at: 1,
     }
 }
 
 fn reply(turn: &str, text: &str) -> DiaryEvent {
     DiaryEvent::AssistantText {
+        finish_reason: None,
         turn_id: turn.to_owned(),
         text: text.to_owned(),
         usage: None,
@@ -86,7 +90,7 @@ fn card() -> WorkingMemoryCard {
     }
 }
 
-fn profile(policy: ReasoningReplayPolicy) -> AiProfileMeta {
+pub(super) fn profile(policy: ReasoningReplayPolicy) -> AiProfileMeta {
     AiProfileMeta {
         id: "provider".into(),
         name: "DeepSeek".into(),
@@ -100,7 +104,7 @@ fn profile(policy: ReasoningReplayPolicy) -> AiProfileMeta {
     }
 }
 
-fn instance(id: &str) -> InstanceConfig {
+pub(super) fn instance(id: &str) -> InstanceConfig {
     InstanceConfig::new(
         id,
         "测试版本",

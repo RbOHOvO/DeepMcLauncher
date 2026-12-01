@@ -10,7 +10,9 @@ use serde_json::json;
 use url::Url;
 use uuid::Uuid;
 
-use super::{launch_tokens, MicrosoftAuthProvider, MicrosoftLoginOutcome};
+use super::refresh::launch_tokens;
+use super::token_errors::{minecraft_login_error, oauth_error, xbox_error, OAuthError};
+use super::{MicrosoftAuthProvider, MicrosoftLoginOutcome};
 use crate::auth::{account_uuid, json, send, unexpected_status};
 use crate::error::{DmcError, DmcResult};
 use crate::traits::AuthProvider;
@@ -65,6 +67,27 @@ impl MicrosoftAuthProvider {
             })?;
 
         let ticket = self.xbox_ticket(&oauth.access_token).await?;
+        let (access_token, expires_at) = self.exchange_minecraft_ticket(&ticket).await?;
+        let profile = self.minecraft_profile(&access_token).await?;
+        let (uuid, account) =
+            self.verified_account(profile, existing.map(|(account, _)| account))?;
+        let tokens = launch_tokens(
+            account.username.clone(),
+            uuid,
+            access_token,
+            self.client_id.clone(),
+        );
+
+        Ok(MicrosoftLoginOutcome {
+            account,
+            tokens,
+            refresh_token,
+            expires_at,
+            profile_id: uuid,
+        })
+    }
+
+    async fn exchange_minecraft_ticket(&self, ticket: &RedactedSecret) -> DmcResult<(String, i64)> {
         // 以发起请求前的 `started_at` 计算过期时刻，宁可保守提前过期也绝不因网络往返耗时高估令牌剩余寿命。
         let started_at = Utc::now().timestamp();
         let response = send(
@@ -75,7 +98,7 @@ impl MicrosoftAuthProvider {
         )
         .await?;
         if !response.status().is_success() {
-            return Err(unexpected_status("Minecraft 登录", response.status()));
+            return Err(minecraft_login_error(response).await);
         }
         let minecraft: MinecraftToken = json(response, "Minecraft 登录").await?;
         let expires_at = started_at
@@ -85,13 +108,19 @@ impl MicrosoftAuthProvider {
         if minecraft.access_token.is_empty() {
             return Err(DmcError::auth_failed("Minecraft 未返回访问令牌。"));
         }
+        Ok((minecraft.access_token, expires_at))
+    }
 
-        let profile = self.minecraft_profile(&minecraft.access_token).await?;
+    fn verified_account(
+        &self,
+        profile: MinecraftProfile,
+        existing: Option<&AccountRecord>,
+    ) -> DmcResult<(Uuid, AccountRecord)> {
         if profile.name.trim().is_empty() || profile.name.chars().any(char::is_control) {
             return Err(DmcError::auth_failed("Minecraft 返回的角色名有误。"));
         }
         let uuid = account_uuid(&profile.id)?;
-        let mut account = if let Some((account, _)) = existing {
+        let mut account = if let Some(account) = existing {
             if account_uuid(&account.uuid)? != uuid {
                 return Err(DmcError::auth_failed(
                     "微软账号返回了不同的 Minecraft 角色，请重新登录。",
@@ -121,15 +150,7 @@ impl MicrosoftAuthProvider {
         account.uuid = uuid.simple().to_string();
         account.skin_url = active_skin_url(&profile.skins);
         account.updated_at = Utc::now().to_rfc3339();
-        let tokens = launch_tokens(account.username.clone(), uuid, minecraft.access_token);
-
-        Ok(MicrosoftLoginOutcome {
-            account,
-            tokens,
-            refresh_token,
-            expires_at,
-            profile_id: uuid,
-        })
+        Ok((uuid, account))
     }
 
     async fn xbox_ticket(&self, oauth_token: &str) -> DmcResult<RedactedSecret> {
@@ -206,84 +227,6 @@ impl MicrosoftAuthProvider {
     }
 }
 
-/// 微软设备码轮询和 OAuth 换票的内部错误分类。
-pub(super) enum OAuthError {
-    /// 设备授权仍在等待用户确认。
-    Pending,
-    /// 服务端要求降低轮询频率。
-    SlowDown,
-    /// 一次性设备码已经过期。
-    Expired,
-    /// 微软换票请求超时。
-    Timeout,
-    /// 其他已映射为应用错误的失败。
-    Other(DmcError),
-}
-
-impl OAuthError {
-    /// 转换成调用方可展示的登录错误。
-    pub(super) fn into_error(self) -> DmcError {
-        match self {
-            Self::Pending => DmcError::auth_failed("微软授权尚未完成。"),
-            Self::SlowDown => DmcError::network("微软授权请求过于频繁，请稍后重试。"),
-            Self::Expired => DmcError::auth_failed("微软设备码已过期，请重新获取设备码。"),
-            Self::Timeout => DmcError::network("微软授权换票超时，请检查网络后重试。"),
-            Self::Other(error) => error,
-        }
-    }
-}
-
-/// 从微软的 OAuth 错误响应中识别授权失败原因。
-pub(super) async fn oauth_error(response: reqwest::Response, stage: &str) -> OAuthError {
-    let status = response.status();
-    let body = response.json::<OAuthErrorResponse>().await.ok();
-    let error = body.as_ref().map(|body| body.error.as_str());
-    match error {
-        Some("authorization_pending") => OAuthError::Pending,
-        Some("slow_down") => OAuthError::SlowDown,
-        Some("expired_token") => OAuthError::Expired,
-        Some("authorization_declined" | "access_denied") => {
-            OAuthError::Other(DmcError::auth_failed("微软登录授权被拒绝，请重新登录。"))
-        }
-        Some("invalid_grant") => {
-            OAuthError::Other(DmcError::auth_failed("微软登录授权已失效，请重新登录。"))
-        }
-        Some("invalid_client" | "unauthorized_client" | "invalid_scope") => OAuthError::Other(
-            DmcError::auth_failed("微软应用配置不正确或尚未获准访问所需服务。")
-                .with_hint("请检查 Client ID、公共客户端设置和 Minecraft API 权限。"),
-        ),
-        _ => OAuthError::Other(unexpected_status(stage, status)),
-    }
-}
-
-async fn xbox_error(response: reqwest::Response, stage: &str) -> DmcError {
-    let status = response.status();
-    let body = response.json::<XboxErrorResponse>().await.ok();
-    body.and_then(|body| body.xerr)
-        .and_then(xbox_error_message)
-        .map_or_else(|| unexpected_status(stage, status), DmcError::auth_failed)
-}
-
-/// 将 Xbox / XSTS 返回的十进制 `XErr` 业务码精准映射为可操作的中文处置指引，避免玩家面对一串长数字无从下手。
-pub(super) fn xbox_error_message(xerr: u64) -> Option<&'static str> {
-    match xerr {
-        2148916233 => Some("该微软账号尚未创建 Xbox 档案，请先登录 Xbox 网站创建档案后重试。"),
-        2148916235 => Some("该账号所在的国家或地区不支持 Xbox 服务，请检查微软账号的地区设置。"),
-        2148916236 | 2148916237 => {
-            Some("该账号需要先完成 Xbox 要求的年龄验证，请登录 Xbox 网站处理。")
-        }
-        2148916238 => {
-            Some("该账号是未成年人账号，请让家长将它加入微软家庭组并允许 Xbox 在线游戏。")
-        }
-        _ => None,
-    }
-}
-
-#[derive(Deserialize)]
-struct OAuthErrorResponse {
-    error: String,
-}
-
 #[derive(Deserialize)]
 /// 微软 OAuth 响应中的访问及刷新令牌。
 pub(super) struct OAuthToken {
@@ -295,12 +238,6 @@ pub(super) struct OAuthToken {
 struct XboxUserToken {
     #[serde(rename = "Token")]
     token: String,
-}
-
-#[derive(Deserialize)]
-struct XboxErrorResponse {
-    #[serde(rename = "XErr")]
-    xerr: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -345,18 +282,13 @@ struct MinecraftProfileSkin {
 fn active_skin_url(skins: &[MinecraftProfileSkin]) -> Option<String> {
     skins
         .iter()
-        .find(|skin| {
-            skin.state
+        .filter(|s| {
+            s.state
                 .as_deref()
-                .is_some_and(|state| state.eq_ignore_ascii_case("ACTIVE"))
-                && normalize_skin_url(&skin.url).is_some()
+                .is_some_and(|st| st.eq_ignore_ascii_case("ACTIVE"))
         })
-        .or_else(|| {
-            skins
-                .iter()
-                .find(|skin| normalize_skin_url(&skin.url).is_some())
-        })
-        .and_then(|skin| normalize_skin_url(&skin.url))
+        .chain(skins.iter())
+        .find_map(|s| normalize_skin_url(&s.url))
 }
 
 fn normalize_skin_url(raw: &str) -> Option<String> {
@@ -366,15 +298,15 @@ fn normalize_skin_url(raw: &str) -> Option<String> {
     }
     match url.scheme() {
         "https" => Some(url.into()),
-        "http"
+        "http" => {
             if url
                 .host_str()
-                .is_some_and(|host| host.eq_ignore_ascii_case("textures.minecraft.net")) =>
-        {
-            url.set_scheme("https").ok()?;
+                .is_some_and(|h| h.eq_ignore_ascii_case("textures.minecraft.net"))
+            {
+                url.set_scheme("https").ok()?;
+            }
             Some(url.into())
         }
-        "http" => Some(url.into()),
         _ => None,
     }
 }

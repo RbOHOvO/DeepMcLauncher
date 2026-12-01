@@ -43,6 +43,9 @@ fn version(
         game_versions: vec![MC.into()],
         loaders: vec!["fabric".into()],
         files: vec![file],
+        source: "modrinth".into(),
+        third_party_download_allowed: true,
+        website_url: None,
     }
 }
 
@@ -122,6 +125,7 @@ async fn impossible_and_virtual_dependencies_need_no_network() {
                 required_by: vec![],
                 required_ranges: vec![">2".into(), "<1".into()],
                 intersected_range: None,
+                alternatives: Vec::new(),
             },
         );
     }
@@ -160,6 +164,7 @@ fn update_plan_keeps_local_only_and_requires_current_file_hash_and_project() {
         description: None,
         authors: Vec::new(),
         icon_data_url: None,
+        icon_url: None,
         mcmod_url: None,
         modrinth_url: None,
     };
@@ -213,6 +218,7 @@ fn newer_mod_with_multiple_non_primary_jars_needs_manual_selection() {
         description: None,
         authors: Vec::new(),
         icon_data_url: None,
+        icon_url: None,
         mcmod_url: None,
         modrinth_url: None,
     };
@@ -300,22 +306,13 @@ async fn mod_toggle_remove_and_rollback_share_snapshots_and_revisions() {
     assert_eq!(toggle.mutation_rev, 1);
     assert!(!root.join("mods/a.jar").exists());
     assert_eq!(fs::read(root.join("mods/a.jar.disabled")).unwrap(), b"abc");
-    #[cfg(unix)]
-    let old_inode = {
-        use std::os::unix::fs::MetadataExt;
-        fs::metadata(root.join("mods/a.jar.disabled"))
-            .unwrap()
-            .ino()
-    };
     let removed = core
         .remove_instance_mod(ID, "a.jar.disabled", false)
         .await
         .unwrap();
     assert_eq!(removed.mutation_rev, 2);
     assert!(!root.join(".dmc/pending_op.json").exists());
-    #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
         let blobs = core.db().unwrap().list_trash_entries().unwrap();
         let moved = blobs
             .iter()
@@ -327,7 +324,9 @@ async fn mod_toggle_remove_and_rollback_share_snapshots_and_revisions() {
             .data_root
             .join("trash/blobs")
             .join(&moved.blob_filename);
-        assert_eq!(fs::metadata(blob).unwrap().ino(), old_inode);
+        let bytes = fs::read(blob).unwrap();
+        assert_eq!(bytes, b"abc");
+        assert_eq!(compute_toml_fingerprint(&bytes), moved.sha256);
         assert!(!moved.has_remote_source);
     }
     let snapshot = removed.pre_snapshot_id.unwrap();
@@ -710,4 +709,26 @@ mod selective;
 
 pub(super) fn record_installed_hash() {
     selective::HASHED.set(selective::HASHED.get() + 1);
+}
+
+#[test]
+fn matching_project_without_a_primary_file_still_blocks_automatic_resolution() {
+    let ready = candidate("a", "dep", "1.1.0", 1);
+    let mut ambiguous = candidate("b", "dep", "1.2.0", 2);
+    ambiguous.version.files[0].primary = false;
+    let mut other = ambiguous.version.files[0].clone();
+    other.filename = "other.jar".into();
+    ambiguous.version.files.push(other);
+    let range = VersionRange::parse_semver(">=1.0.0").unwrap();
+    let result = evaluate_missing_dep_candidates(
+        "dep",
+        false,
+        Some(&range),
+        LoaderKind::Fabric,
+        MC,
+        &[ready, ambiguous],
+    );
+    assert!(
+        matches!(result, MissingDepDecision::Ambiguous(ref item) if item.reason == "多个项目同时匹配模组标识")
+    );
 }

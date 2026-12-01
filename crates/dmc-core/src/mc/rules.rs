@@ -201,3 +201,15 @@ pub fn maven_coord_to_rel_path(coord: &str) -> DmcResult<String> {
     let group_path = group.replace('.', "/");
     Ok(format!("{group_path}/{artifact}/{version}/{filename}"))
 }
+
+/// 提取 Maven 坐标的去重键 `group:artifact:classifier:ext`（忽略版本号，用于加载器库覆盖同库旧版）。
+pub fn maven_coord_identity_key(coord: &str) -> Option<String> {
+    let trimmed = coord.trim();
+    let (main, ext) = trimmed.split_once('@').unwrap_or((trimmed, "jar"));
+    let parts: Vec<&str> = main.split(':').collect();
+    if parts.len() < 3 || parts.len() > 4 {
+        return None;
+    }
+    let classifier = parts.get(3).copied().unwrap_or("");
+    Some(format!("{}:{}:{classifier}:{ext}", parts[0], parts[1]))
+}

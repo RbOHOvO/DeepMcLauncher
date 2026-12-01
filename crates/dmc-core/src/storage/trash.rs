@@ -1,25 +1,27 @@
 //! 本地 Mod 回收区管理、完整性校验、回滚租约与日志保护淘汰（INV-06）。
 
+mod eviction;
 #[path = "trash_stage.rs"]
 mod trash_stage;
 
-use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use ulid::Ulid;
 
 use super::api_endpoint::{copy_verified, digest_stream, rename_with_retry};
+use super::dir_handle::{BoundDir, BoundTarget};
 use super::metadata_dir::MetadataDir;
-use super::paths::{ensure_tree, is_link, sync_dir};
-use super::snapshots_io::read_pending_op;
+use super::paths::{ensure_tree, sync_dir};
 use super::workspace::BoundFile;
 use super::{AppDb, FsPaths, TrashEntryRecord};
 use crate::error::{DmcError, DmcResult, ErrorCode};
 
+/// 回收区保护租约与淘汰结果。
+pub use eviction::{TrashEvictionReport, TrashLease};
 /// 回滚预检提供给调用方的来源分类。
 pub use trash_stage::RollbackPreflight;
 /// 回滚下载准备和远端来源校验。
@@ -31,26 +33,6 @@ pub const TRASH_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 pub const TRASH_MAX_AGE_SECS: i64 = 14 * 24 * 3600;
 const BLOB_PREFIX: &str = "trash/blobs/";
 static TRASH_MUTATION: Mutex<()> = Mutex::new(());
-static PINNED_BLOBS: LazyLock<Mutex<BTreeMap<String, usize>>> =
-    LazyLock::new(|| Mutex::new(BTreeMap::new()));
-
-/// 回滚期间在内存中锁定所需回收块指纹的 RAII 租约，防止异步远端下载窗口被淘汰误删。
-#[derive(Debug)]
-pub struct TrashLease(Vec<String>);
-
-impl Drop for TrashLease {
-    fn drop(&mut self) {
-        let mut pinned = PINNED_BLOBS.lock().unwrap_or_else(|e| e.into_inner());
-        for sha in &self.0 {
-            if let Some(count) = pinned.get_mut(sha) {
-                *count = count.saturating_sub(1);
-                if *count == 0 {
-                    pinned.remove(sha);
-                }
-            }
-        }
-    }
-}
 
 /// 在同一数据卷保存旧 Mod 的回收区句柄。
 #[derive(Clone, Debug)]
@@ -59,20 +41,10 @@ pub struct TrashStore {
     db: Arc<AppDb>,
 }
 
-/// 一轮回收区淘汰的结果。
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct TrashEvictionReport {
-    /// 已移除的回收记录数。
-    pub evicted_entries: usize,
-    /// 已腾出的登记容量（字节）。
-    pub evicted_bytes: u64,
-    /// 淘汰完成后的登记容量（字节）。
-    pub remaining_bytes: u64,
-}
-
 impl TrashStore {
     /// 使用同一个数据根与应用数据库构造回收区。
     pub fn new(paths: FsPaths, db: Arc<AppDb>) -> Self {
+        let db = Arc::new(db.with_trash_root(&paths.data_root));
         Self { paths, db }
     }
 
@@ -138,109 +110,6 @@ impl TrashStore {
         Ok(false)
     }
 
-    /// 为一组 SHA-256 指纹增加引用计数租约，租约存活期间 `evict` 绝不清理对应回收块。
-    pub fn pin_hashes(&self, hashes: impl IntoIterator<Item = String>) -> DmcResult<TrashLease> {
-        let mut pinned = PINNED_BLOBS
-            .lock()
-            .map_err(|_| DmcError::internal("Trash pin lock was poisoned"))?;
-        let mut keys = Vec::new();
-        for sha in hashes {
-            *pinned.entry(sha.clone()).or_insert(0) += 1;
-            keys.push(sha);
-        }
-        Ok(TrashLease(keys))
-    }
-
-    /// 收集全部未完成实例日志引用的回收区文件名，跳过清理墓碑与损坏日志。
-    pub fn collect_protected_trash_blobs(&self) -> DmcResult<HashSet<String>> {
-        let mut protected = HashSet::new();
-        let entries = match fs::read_dir(self.paths.instances_dir()) {
-            Ok(entries) => entries,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(protected),
-            Err(err) => return Err(err.into()),
-        };
-        for entry in entries {
-            let path = entry?.path();
-            if path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with(".deleting-"))
-            {
-                continue;
-            }
-            let meta = match fs::symlink_metadata(&path) {
-                Ok(meta) => meta,
-                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-                Err(err) => return Err(err.into()),
-            };
-            if !meta.is_dir() || is_link(&meta) {
-                continue;
-            }
-            match read_pending_op(&path) {
-                Ok(Some(journal)) => {
-                    protected.extend(journal.items.into_iter().filter_map(|item| {
-                        blob_name(item.old_backup_ref.as_deref()?).map(str::to_owned)
-                    }));
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    tracing::warn!(
-                        instance_dir = %path.display(),
-                        error = %err,
-                        "Skipping malformed pending_op.json during trash eviction"
-                    );
-                    salvage_raw_blob_refs(&path, &mut protected);
-                }
-            }
-        }
-        Ok(protected)
-    }
-
-    /// 按远端来源及登记时间清理超龄或超额回收文件，跳过所有未完成操作与在途回滚租约。
-    pub fn evict(
-        &self,
-        max_bytes: u64,
-        max_age_secs: i64,
-        now_unix: i64,
-    ) -> DmcResult<TrashEvictionReport> {
-        let _guard = self.lock()?;
-        let protected = self.collect_protected_trash_blobs()?;
-        let pinned = PINNED_BLOBS
-            .lock()
-            .map_err(|_| DmcError::internal("Trash pin lock was poisoned"))?
-            .clone();
-        let mut report = TrashEvictionReport {
-            remaining_bytes: self.db.total_trash_bytes()?,
-            ..Default::default()
-        };
-        for entry in self.db.list_eviction_candidates()? {
-            if protected.contains(&entry.blob_filename)
-                || pinned.contains_key(&entry.sha256)
-                || (report.remaining_bytes <= max_bytes
-                    && now_unix.saturating_sub(entry.created_at) <= max_age_secs)
-            {
-                continue;
-            }
-            if !valid_blob_name(&entry.blob_filename) {
-                return Err(DmcError::sandbox_violation("Invalid blob name"));
-            }
-            match self
-                .blob_dir()
-                .and_then(|dir| dir.unlink(&entry.blob_filename))
-            {
-                Ok(()) => {}
-                Err(err) if err.code == ErrorCode::NotFound => {}
-                Err(err) => return Err(err),
-            }
-            if self.db.delete_trash_entry(&entry.id)? {
-                report.evicted_entries += 1;
-                report.evicted_bytes += entry.size_bytes;
-                report.remaining_bytes = report.remaining_bytes.saturating_sub(entry.size_bytes);
-            }
-        }
-        Ok(report)
-    }
-
     /// 取得回滚与淘汰共用的文件事务锁。
     pub(crate) fn lock(&self) -> DmcResult<MutexGuard<'static, ()>> {
         TRASH_MUTATION
@@ -277,20 +146,34 @@ impl TrashStore {
         Ok(format!("{BLOB_PREFIX}{}", record.blob_filename))
     }
 
-    /// 将已刷盘的回收备份绑定为正式旧文件的同卷改名目标。
-    pub(crate) fn retirement_target(
-        &self,
-        reference: &str,
-    ) -> DmcResult<Option<super::dir_handle::BoundTarget>> {
-        let Some(name) = blob_name(reference) else {
-            return Ok(None);
-        };
-        let data = super::dir_handle::BoundDir::open(&self.paths.data_root.canonicalize()?)?;
-        let target = data.target(&Path::new(BLOB_PREFIX).join(name), false)?;
-        target
-            .open()?
-            .ok_or_else(|| DmcError::rollback_missing_files("Trash backup missing"))?;
-        Ok(Some(target))
+    /// Check the actual directory containing the mod before a retirement journal is published.
+    pub(crate) fn require_retirement_volume(&self, source: &BoundTarget) -> DmcResult<()> {
+        let ((volume, _), _) = source.directory_identity_and_name();
+        check_retirement_volume(volume, self.blob_dir()?.identity()?.0)
+    }
+
+    /// 将退役文件移到独立暂存名。仅当它与已刷盘备份一致时才清理重复副本。
+    pub(crate) fn retire_file(&self, source: &BoundTarget, backup: &str) -> DmcResult<()> {
+        let name = blob_name(backup)
+            .ok_or_else(|| DmcError::invalid_params("Invalid retirement backup reference"))?;
+        // blob_name validated the digest and the entire filename.
+        let expected = &name[..64];
+        let data = BoundDir::open_trusted_root(&self.paths.data_root)?;
+        let blob = data.target(&Path::new(BLOB_PREFIX).join(name), false)?;
+        if blob.sha()?.as_deref() != Some(expected) {
+            return Err(DmcError::rollback_missing_files(
+                "Trash backup missing or damaged",
+            ));
+        }
+        let staging_name = format!(".retire-{}", Ulid::new());
+        let staging = blob.sibling(Path::new(&staging_name))?;
+        source.rename_to(&staging)?;
+        if staging.sha()?.as_deref() != Some(expected) {
+            return Err(DmcError::conflict(format!(
+                "Retired file changed before removal. Its contents were preserved in trash/blobs/{staging_name}."
+            )));
+        }
+        staging.unlink()
     }
 
     /// 查找一份完整备份，跳过指纹相同但损坏或已经缺失的副本。
@@ -339,6 +222,15 @@ impl TrashStore {
     }
 }
 
+pub(super) fn check_retirement_volume(source: u64, trash: u64) -> DmcResult<()> {
+    if source != trash {
+        return Err(DmcError::invalid_params(
+            "The file to retire and trash/blobs must share a volume",
+        ));
+    }
+    Ok(())
+}
+
 /// 解析日志中的单段回收区文件引用。
 pub(super) fn blob_name(reference: &str) -> Option<&str> {
     reference
@@ -346,7 +238,7 @@ pub(super) fn blob_name(reference: &str) -> Option<&str> {
         .filter(|name| valid_blob_name(name))
 }
 
-fn valid_blob_name(name: &str) -> bool {
+pub(super) fn valid_blob_name(name: &str) -> bool {
     name.strip_suffix(".bin")
         .and_then(|stem| stem.split_once('_'))
         .is_some_and(|(sha, id)| {
@@ -368,26 +260,5 @@ fn new_record(id: &str, rel: &str, remote: bool, sha: String, size: u64) -> Tras
         size_bytes: size,
         has_remote_source: remote,
         created_at: chrono::Utc::now().timestamp(),
-    }
-}
-
-fn salvage_raw_blob_refs(instance_root: &Path, protected: &mut HashSet<String>) {
-    let path = instance_root.join(".dmc/pending_op.json");
-    let Ok(meta) = fs::symlink_metadata(&path) else {
-        return;
-    };
-    if !meta.is_file() || is_link(&meta) {
-        return;
-    }
-    let Ok(file) = File::open(&path) else { return };
-    let mut raw = Vec::new();
-    if file.take(1024 * 1024).read_to_end(&mut raw).is_err() {
-        return;
-    }
-    let text = String::from_utf8_lossy(&raw);
-    for rest in text.split(BLOB_PREFIX).skip(1) {
-        if let Some(candidate) = rest.get(..95).filter(|s| valid_blob_name(s)) {
-            protected.insert(candidate.to_owned());
-        }
     }
 }

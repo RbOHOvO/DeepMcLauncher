@@ -1,6 +1,6 @@
 //! 将 Java、实例、快照、存档及停机指令接入应用层。
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use chrono::Utc;
 use schemars::schema_for;
@@ -11,16 +11,41 @@ use crate::security::{evaluate_risk, resolve_in_sandbox, RiskTarget};
 use crate::storage::locks::validate_version_segment;
 use crate::storage::validate_id;
 use crate::{
-    AppConfig, DmcError, DmcResult, ErrorCode, GameSpec, InstanceConfig, LoaderKind,
+    AppConfig, DmcError, DmcResult, ErrorCode, GameSpec, InstanceConfig, LoaderKind, RiskLevel,
     SandboxAccessMode,
 };
 
 use super::schema::*;
-use super::{authorize_instance, Invocation};
+use super::Invocation;
 
 /// 读取当前能力快照。
 pub(super) async fn status(ctx: Invocation<'_>, _: Empty) -> DmcResult<Value> {
-    result(ctx.core().capabilities_snapshot().await)
+    let mut status = result(ctx.core().capabilities_snapshot().await)?;
+    if let Ok(paths) = ctx.core().paths() {
+        status["data_root_id"] =
+            serde_json::to_value(crate::storage::data_root_identity(&paths.data_root)?)?;
+    }
+    Ok(status)
+}
+
+/// 校验共享池中的外置登录组件，缺失或损坏时按固定的官方摘要下载修复。
+pub(super) async fn prepare_yggdrasil_injector(ctx: Invocation<'_>, _: Empty) -> DmcResult<Value> {
+    let core = ctx.core();
+    let cached = core.cached_default_authlib_injector().await?;
+    let already_present = cached.is_some();
+    let path = match cached {
+        Some(path) => path,
+        None => {
+            core.ensure_default_authlib_injector_jar(ctx.cancel.child_token())
+                .await?
+        }
+    };
+    Ok(serde_json::json!({
+        "path": path,
+        "version": crate::app::AUTHLIB_INJECTOR_VERSION,
+        "sha256": crate::app::AUTHLIB_INJECTOR_SHA256,
+        "already_present": already_present,
+    }))
 }
 
 /// 读取当前全局配置。
@@ -61,7 +86,7 @@ pub(super) async fn list_instances(ctx: Invocation<'_>, _: Empty) -> DmcResult<V
 
 /// 读取单个实例的配置。
 pub(super) async fn get_instance(ctx: Invocation<'_>, p: InstanceId) -> DmcResult<Value> {
-    result(ctx.core().load_instance(&p.instance_id)?)
+    result(ctx.core().load_instance_async(&p.instance_id).await?)
 }
 
 /// 判级并创建实例。
@@ -94,7 +119,7 @@ pub(super) async fn create_instance(ctx: Invocation<'_>, p: CreateInstance) -> D
         "instance.create",
         RiskTarget::CreateInstance { proposed: &config },
     )?;
-    ctx.authorize(risk, &config.id, "该实例的钩子会在游戏启动前或退出后运行。")
+    ctx.authorize(risk, &config.id, "该版本的钩子会在游戏启动前或退出后运行。")
         .await?;
     let _config_guard = ctx.lock_instance_config().await?;
     ctx.core().create_instance(&config).await?;
@@ -105,13 +130,16 @@ pub(super) async fn create_instance(ctx: Invocation<'_>, p: CreateInstance) -> D
 pub(super) async fn update_instance(ctx: Invocation<'_>, p: UpdateInstance) -> DmcResult<Value> {
     let _config_guard = ctx.lock_instance_config().await?;
     let p = p.into_patch();
-    let (current, fingerprint) = ctx.core().load_instance_with_fingerprint(&p.instance_id)?;
+    let (current, fingerprint) = ctx
+        .core()
+        .load_instance_with_fingerprint_async(&p.instance_id)
+        .await?;
     if p.mutation_rev
         .is_some_and(|rev| rev != current.mutation_rev)
     {
         return Err(DmcError::new(
             ErrorCode::CloneBaseConflict,
-            "实例修订号已变更。",
+            "版本修订号已变更。",
         ));
     }
     let mut proposed = InstanceConfig {
@@ -120,10 +148,17 @@ pub(super) async fn update_instance(ctx: Invocation<'_>, p: UpdateInstance) -> D
         starred: p.starred.unwrap_or(current.starred),
         icon: p.icon.unwrap_or_else(|| current.icon.clone()),
         game: p.game.unwrap_or_else(|| current.game.clone()),
-        runtime: p.runtime.unwrap_or_else(|| current.runtime.clone()),
+        runtime: p.runtime.map_or_else(
+            || current.runtime.clone(),
+            |patch| patch.apply_to(&current.runtime),
+        ),
         account: p.account.unwrap_or_else(|| current.account.clone()),
         hooks: p.hooks.unwrap_or_else(|| current.hooks.clone()),
-        ..current.clone()
+        schema_version: current.schema_version,
+        id: current.id.clone(),
+        created_at: current.created_at.clone(),
+        mutation_rev: current.mutation_rev,
+        stats: current.stats.clone(),
     };
     validate_version_segment(&proposed.game.mc_version)?;
     if !proposed.game.loader_version.is_empty() {
@@ -137,7 +172,7 @@ pub(super) async fn update_instance(ctx: Invocation<'_>, p: UpdateInstance) -> D
             is_clone: false,
         },
     )?;
-    ctx.authorize(risk, &p.instance_id, "该变更会修改实例的启动或退出钩子。")
+    ctx.authorize(risk, &p.instance_id, "该变更会修改版本的启动或退出钩子。")
         .await?;
     ctx.core()
         .save_instance_with_fingerprint(&mut proposed, Some(&fingerprint))
@@ -147,10 +182,13 @@ pub(super) async fn update_instance(ctx: Invocation<'_>, p: UpdateInstance) -> D
 
 /// 审批后删除正式实例。
 pub(super) async fn delete_instance(ctx: Invocation<'_>, p: InstanceId) -> DmcResult<Value> {
-    authorize_instance(&ctx, &p.instance_id, None, "永久删除正式实例及其中的存档。").await?;
+    validate_id(&p.instance_id)?;
+    ctx.dispatcher.require_approval_channel()?;
+    let identity = ctx.core().capture_instance_identity(&p.instance_id);
+    authorize_instance(&ctx, &p.instance_id, None, "永久删除正式版本及其中的存档。").await?;
     let _config_guard = ctx.lock_instance_config().await?;
     ctx.core()
-        .delete_instance_after_approval(&p.instance_id)
+        .delete_instance_checked(&p.instance_id, &identity?)
         .await?;
     Ok(Value::Null)
 }
@@ -184,10 +222,19 @@ pub(super) async fn preflight_rollback(ctx: Invocation<'_>, p: SnapshotId) -> Dm
 
 /// 应用选定快照。
 pub(super) async fn rollback_snapshot(ctx: Invocation<'_>, p: Rollback) -> DmcResult<Value> {
-    let _config_guard = ctx.lock_instance_config().await?;
-    ctx.core()
-        .rollback_instance_snapshot(&p.instance_id, &p.snapshot_id, p.skip_missing)
+    let skipped = ctx
+        .core()
+        .rollback_instance_snapshot_cancellable(
+            &p.instance_id,
+            &p.snapshot_id,
+            p.skip_missing,
+            p.expected_rev,
+            ctx.cancel.clone(),
+        )
         .await?;
+    if p.skip_missing {
+        return Ok(serde_json::json!({ "skipped_paths": skipped }));
+    }
     Ok(Value::Null)
 }
 
@@ -232,24 +279,45 @@ pub(super) async fn delete_save(ctx: Invocation<'_>, p: SaveName) -> DmcResult<V
 
 /// 校验备份来源，审批后还原。
 pub(super) async fn restore_save(ctx: Invocation<'_>, p: RestoreSave) -> DmcResult<Value> {
-    let input = &p.backup_zip_path;
+    let input = p.backup_zip_path.clone();
     let name = input
         .file_name()
         .and_then(|name| name.to_str())
         .filter(|name| name.ends_with(".zip"))
-        .ok_or_else(|| DmcError::invalid_params("备份必须是 ZIP 文件。"))?;
-    let root = ctx
-        .core()
-        .resolve_instance_subdir(&p.instance_id, InstanceSubdirKind::Root)?;
-    let relative = Path::new(".dmc/save_backups").join(name);
-    let expected = root.join(&relative);
-    if (input != Path::new(name) && input != &expected)
-        || resolve_in_sandbox(&root, relative, SandboxAccessMode::CoreInternal)? != expected
-    {
-        return Err(DmcError::sandbox_violation(
-            "备份必须位于此实例的存档备份目录。",
-        ));
+        .ok_or_else(|| DmcError::invalid_params("备份必须是 ZIP 文件。"))?
+        .to_owned();
+    validate_id(&p.instance_id)?;
+    save_relative_target(&p.target_save_name)?;
+    if input != Path::new(&name) {
+        let relative = Path::new("instances")
+            .join(&p.instance_id)
+            .join(".dmc/save_backups")
+            .join(&name);
+        let data_root = &ctx.core().paths()?.data_root;
+        if input != data_root.join(&relative) && input != data_root.canonicalize()?.join(&relative)
+        {
+            return Err(DmcError::sandbox_violation(
+                "备份必须位于此版本的存档备份目录。",
+            ));
+        }
     }
+    ctx.dispatcher.require_approval_channel()?;
+    let (core, id) = (ctx.core().clone(), p.instance_id.clone());
+    tokio::task::spawn_blocking(move || -> DmcResult<()> {
+        let root = core.resolve_instance_subdir(&id, InstanceSubdirKind::Root)?;
+        let relative = Path::new(".dmc/save_backups").join(&name);
+        let expected = root.join(&relative);
+        if (input != Path::new(&name) && input != expected)
+            || resolve_in_sandbox(&root, relative, SandboxAccessMode::CoreInternal)? != expected
+        {
+            return Err(DmcError::sandbox_violation(
+                "备份必须位于此版本的存档备份目录。",
+            ));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|err| DmcError::internal(format!("存档备份路径校验任务异常：{err}")))??;
     authorize_instance(
         &ctx,
         &p.instance_id,
@@ -272,5 +340,46 @@ pub(super) async fn stop(ctx: Invocation<'_>, p: RunId) -> DmcResult<Value> {
 
 /// 解析标准实例子目录。
 pub(super) async fn subdir(ctx: Invocation<'_>, p: Subdir) -> DmcResult<Value> {
-    result(ctx.core().resolve_instance_subdir(&p.instance_id, p.kind)?)
+    result(
+        ctx.core()
+            .resolve_instance_subdir_async(&p.instance_id, p.kind)
+            .await?,
+    )
+}
+
+async fn authorize_instance(
+    ctx: &Invocation<'_>,
+    id: &str,
+    save: Option<&str>,
+    summary: &str,
+) -> DmcResult<()> {
+    validate_id(id)?;
+    let relative = save.map(save_relative_target).transpose()?;
+    ctx.dispatcher.require_approval_channel()?;
+    let (core, id_owned, cmd) = (
+        ctx.core().clone(),
+        id.to_owned(),
+        ctx.request.command.clone(),
+    );
+    let (risk, target) = tokio::task::spawn_blocking(move || -> DmcResult<(RiskLevel, PathBuf)> {
+        let root = core.resolve_instance_subdir(&id_owned, InstanceSubdirKind::Root)?;
+        let target = RiskTarget::Instance {
+            root: &root,
+            relative: relative.as_deref(),
+            is_clone: false,
+        };
+        let risk = evaluate_risk(&cmd, target)?;
+        Ok((risk, relative.map_or(root.clone(), |r| root.join(r))))
+    })
+    .await
+    .map_err(|err| DmcError::internal(format!("版本风险校验任务异常：{err}")))??;
+    ctx.authorize(risk, &target.display().to_string(), summary)
+        .await
+}
+
+fn save_relative_target(name: &str) -> DmcResult<PathBuf> {
+    if name.is_empty() || name.contains(['/', '\\']) || matches!(name, "." | "..") {
+        return Err(DmcError::sandbox_violation("存档名必须是单个目录名。"));
+    }
+    Ok(Path::new("saves").join(name))
 }

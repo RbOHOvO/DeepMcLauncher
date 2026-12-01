@@ -38,3 +38,29 @@ const fn default_schema_version() -> u32 {
 const fn default_true() -> bool {
     true
 }
+
+/// 校验启动器自更新源地址：仅允许 HTTPS 或本机回环 HTTP（`localhost`/`127.0.0.1`/`::1`），禁止夹带账密。
+pub fn validate_update_feed_url(raw: &str) -> crate::error::DmcResult<url::Url> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(crate::error::DmcError::invalid_params(
+            "更新源地址格式无效。",
+        ));
+    }
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|_| crate::error::DmcError::invalid_params("更新源地址格式无效。"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(crate::error::DmcError::invalid_params(
+            "更新源地址不得包含明文账号密码。",
+        ));
+    }
+    let is_loopback = parsed
+        .host_str()
+        .is_some_and(|h| matches!(h, "localhost" | "127.0.0.1" | "::1" | "[::1]"));
+    if parsed.scheme() != "https" && !(parsed.scheme() == "http" && is_loopback) {
+        return Err(crate::error::DmcError::invalid_params(
+            "更新源地址仅允许 HTTPS 或本机回环 HTTP 地址。",
+        ));
+    }
+    Ok(parsed)
+}

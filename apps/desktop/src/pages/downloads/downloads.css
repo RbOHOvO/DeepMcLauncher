@@ -1,8 +1,10 @@
-/** 下载工作台的六大页签状态胶囊、四栏筛选、简约旋环等待与取消布局。 */
+/** 下载工作台的七大页签状态胶囊、四栏筛选、保活页签容器与取消布局。 */
+.downloads-work {margin-left:-10px;padding-left:10px;margin-right:-18px;padding-right:18px}
 .downloads-work .d-detail,.downloads-work .d-index {min-width:0}
+.downloads-work .dl-tab-panel {display:flex;flex-direction:column;flex:1;min-height:0;margin-left:-10px;padding-left:10px;margin-right:-18px;padding-right:18px}
+.downloads-work .dl-tab-panel[hidden] {display:none}
 .downloads-work .flat {width:100%}
-.downloads-work .rec.sel,.downloads-work .loader-card.sel,.downloads-work .flat.sel,
-.downloads-work .dl-rel-item.sel,.downloads-work .sw-menu {box-shadow:none}
+.downloads-work .sw-menu {box-shadow:none}
 .downloads-work .dl-tab-ico {display:inline-flex;align-items:center}
 .downloads-work .dl-tab-badge {
   display:inline-grid;place-items:center;min-width:20px;height:20px;padding:0 5px;
@@ -13,7 +15,9 @@
   display:inline-flex;align-items:center;gap:6px;height:32px;padding:0 11px;
   border:1.5px solid var(--rule-soft);border-radius:4px;background:var(--surface-2);white-space:nowrap;
 }
-.downloads-work .mirror-pill .dot {width:7px;height:7px;border-radius:50%;background:currentColor}
+/* [POLISH:P1-13] 镜像状态点严格改为 0px 方块 */
+.downloads-work .mirror-pill .dot {width:7px;height:7px;border-radius:0;background:currentColor}
+/* [/POLISH:P1-13] */
 .downloads-work .mirror-pill.good {color:var(--ok);border-color:var(--ok)}
 .downloads-work .mirror-pill.bad {color:var(--danger);border-color:var(--danger);background:var(--danger-bg)}
 .downloads-work .dl-top-alert {margin-top:10px;flex:none}
@@ -27,10 +31,17 @@
 .downloads-work .core-row-tags {display:inline-flex;align-items:center;justify-content:flex-end;gap:6px;white-space:nowrap}
 .downloads-work .core-badge {
   font:700 12px/1 "IBM Plex Mono",monospace;padding:4px 7px;border-radius:3px;white-space:nowrap;
-  border:1px solid var(--sig);color:var(--sig);background:var(--surface-2);
+  border:1px solid var(--sig);color:var(--sig-text);background:var(--surface-2);
 }
-.downloads-work .core-detail {overflow:hidden;gap:8px}
-.downloads-work .dl-detail-body {flex:1;min-height:0;display:flex;flex-direction:column;gap:8px;padding-right:2px}
+.downloads-work .core-layout,
+.downloads-work .resource-layout {grid-template-columns:63% 37%;margin-right:0}
+.downloads-work .core-list,
+.downloads-work .dl-result-scroll {margin-left:-10px;padding-left:10px;margin-right:-10px;padding-right:10px;overflow-y:auto;overflow-x:hidden;scrollbar-gutter:auto}
+.downloads-work .core-detail {overflow:hidden;margin-right:-8px;padding-right:8px;gap:8px;scrollbar-gutter:auto}
+.downloads-work .d-detail:not(.core-detail) {margin-right:-8px;padding-right:8px;scrollbar-gutter:auto}
+.downloads-work .d-detail > .scroll:not(.dl-detail-body):not(.dl-release-scroll) {padding-right:4px;overflow-y:auto;overflow-x:hidden;scrollbar-gutter:auto}
+.downloads-work .d-detail > .dl-release-scroll {margin-left:-8px;padding-left:8px;margin-right:-8px;padding-right:8px;scrollbar-gutter:auto}
+.downloads-work .core-detail > .dl-detail-body {flex:1;min-height:0;display:flex;flex-direction:column;gap:8px;margin-left:-10px;padding-left:10px;margin-right:-8px;padding-right:8px;scrollbar-gutter:auto}
 .downloads-work .core-detail .dl-head-card {padding-bottom:7px;gap:11px}
 .downloads-work .core-detail .dl-head-card > div {min-width:0}
 .downloads-work .core-detail .dl-head-card h2 {font-size:22px;line-height:1.15;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -68,7 +79,9 @@
 .downloads-work .core-detail .dl-check-row > span {display:flex;flex-direction:column;min-width:0}
 .downloads-work .core-detail .dl-check-row > span b {font-size:13.5px;line-height:1.2;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .downloads-work .core-detail .dl-check-row > span small {margin:1px 0 0;font-size:12px;line-height:1.2;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.downloads-work .core-detail .dl-spec-grid {padding:7px 11px;gap:4px 12px}
+/* [POLISH:P1-10] 右栏摘要卡自动贴底紧贴安装 CTA，消除操作断裂死区 */
+.downloads-work .core-detail .dl-spec-grid {margin-top:auto;padding:7px 11px;gap:4px 12px}
+/* [/POLISH:P1-10] */
 .downloads-work .d-detail .tail {display:flex;flex-direction:column;gap:8px}
 .downloads-work .core-detail .tail {margin-top:0;padding-top:8px;border-top:1px solid var(--rule-soft)}
 .downloads-work .dl-outcome-row {display:flex;align-items:center;justify-content:space-between;gap:10px;min-width:0}
@@ -80,7 +93,18 @@
 .downloads-work .proj-icon svg,.downloads-work .proj-icon-lg svg {display:block;width:100%;height:100%}
 .downloads-work .proj-icon {border-radius:4px}
 .downloads-work .dl-rel-item,.downloads-work .dl-spec-grid {border-radius:6px}
-.downloads-work .dl-link {color:var(--sig);text-decoration:underline;white-space:nowrap}
+/* [POLISH:P2-11] 项目抽屉支持加载器与适配游戏紧凑等宽徽标，消除折行破碎感 */
+.downloads-work .dl-spec-list {display:flex;flex-wrap:wrap;gap:3px;margin-top:4px}
+.downloads-work .dl-spec-tok {
+  display:inline-flex;align-items:center;height:19px;padding:0 4px;
+  border:1px solid var(--rule-soft);border-radius:2px;background:var(--surface-1);
+  font:600 var(--fs-xs)/1 var(--numeric);font-style:normal;color:var(--ink);white-space:nowrap;
+}
+/* [/POLISH:P2-11] */
+/* [POLISH:P2-6] 构成主义字块占位图标 */
+.proj-monogram {display:block;overflow:hidden}
+/* [/POLISH:P2-6] */
+.downloads-work .dl-link {color:var(--sig-text);text-decoration:underline;white-space:nowrap}
 .downloads-work .dl-index-heading {margin:14px 0 6px}
 .downloads-work .dl-task {padding:10px 0;border-bottom:1px solid var(--rule-soft)}
 .downloads-work progress {width:100%;height:7px;accent-color:var(--sig)}
@@ -93,7 +117,7 @@
   height:34px;min-height:34px;padding:0 13px;border-radius:6px;
   display:inline-flex;align-items:center;gap:7px;font-size:15px;font-weight:700;
 }
-.downloads-work .dl-ext-ico {width:15px;height:15px;flex:none;color:var(--sig)}
+.downloads-work .dl-ext-ico {width:15px;height:15px;flex:none;color:var(--sig-text)}
 .downloads-work .pcl-drop {margin:12px 0}
 .pack-preview-card {display:flex;flex-direction:column;gap:10px;padding:12px 14px;border:1.5px solid var(--rule-strong);border-radius:8px;background:var(--surface-2)}
 .pack-preview-head {display:flex;align-items:center;gap:8px;font-size:16px}
@@ -112,25 +136,39 @@
 .downloads-work .dl-task-cancel {height:28px;min-height:28px;padding:0 10px;font-size:14px;border-radius:4px}
 .downloads-work .dl-warn-note {color:var(--warn);font-size:13px;font-weight:700;line-height:1;white-space:nowrap;min-width:0;overflow:hidden;text-overflow:ellipsis}
 .downloads-work .dl-err-note {color:var(--danger)}
-.downloads-work .dl-inline-retry {color:var(--sig);font-weight:700;text-decoration:underline;cursor:pointer}
+.downloads-work .dl-inline-retry {color:var(--sig-text);font-weight:700;text-decoration:underline;cursor:pointer}
+.downloads-work .dl-filter-row.cols-4 {grid-template-columns:repeat(4,minmax(0,1fr))}
+.downloads-work .dl-filter-row.cols-5 {grid-template-columns:repeat(5,minmax(0,1fr))}
+/* [POLISH:P0-4] CF 提示横幅左侧 3px 直角消除渗色 */
+.downloads-work .dl-cf-banner {
+  display:flex;align-items:center;justify-content:space-between;gap:12px;margin:8px 0 4px;
+  padding:10px 13px;border:1.5px solid var(--rule-strong);border-left:3px solid var(--sig);
+  border-radius:0 6px 6px 0;background:var(--surface-2);
+}
+/* [/POLISH:P0-4] */
+.downloads-work .dl-cf-banner p {margin:0;font-size:13.5px;line-height:1.45;color:var(--ink)}
+.downloads-work .dl-cf-banner .btn {flex:none;height:32px;min-height:32px;padding:0 12px;font-size:13px;white-space:nowrap}
+.downloads-work .dl-rel-warn {
+  font:600 11.5px/1 "IBM Plex Mono","PingFang SC",sans-serif;padding:3px 6px;border-radius:3px;
+  border:1px solid var(--warn);background:var(--warn-bg);color:var(--ink);white-space:nowrap;
+}
 .downloads-work .dl-reset-btn {
   height:36px;min-height:36px;padding:0 13px;border:1.5px solid var(--rule-soft);border-radius:6px;
   font-size:13.5px;font-weight:700;color:var(--ink-muted);white-space:nowrap;flex:none;
-  transition:border-color .12s,color .12s,background .12s;
+  transition:border-color var(--dur-micro) var(--ease-out),color var(--dur-micro) var(--ease-out),background var(--dur-micro) var(--ease-out);
 }
 .downloads-work .dl-reset-btn.active {border-color:var(--rule-strong);color:var(--ink)}
-.downloads-work .dl-reset-btn.active:hover {border-color:var(--sig);color:var(--sig);background:var(--surface-2)}
+.downloads-work .dl-reset-btn.active:hover {border-color:var(--sig);color:var(--sig-text);background:var(--surface-2)}
 .downloads-work .dl-reset-btn:disabled {opacity:.42;cursor:default}
 .downloads-work .dl-result-shell {position:relative;flex:1;min-height:0;display:flex;flex-direction:column;margin-top:8px}
-.downloads-work .dl-result-scroll {margin-top:0;flex:1;min-height:0;transition:opacity 140ms ease}
-.downloads-work .dl-result-scroll.is-updating {opacity:.62}
+.downloads-work .dl-result-scroll {margin-top:0;flex:1;min-height:0}
 .downloads-work .dl-fetch-bar {
   position:absolute;top:0;left:0;right:0;height:2px;z-index:4;overflow:hidden;
   background:var(--surface-3);pointer-events:none;
 }
 .downloads-work .dl-fetch-bar::after {
   content:"";position:absolute;inset:0 auto 0 0;width:36%;background:var(--sig);
-  animation:dl-sweep 1s cubic-bezier(.4,0,.2,1) infinite;
+  animation:dl-sweep 1s var(--ease-out) infinite;
 }
 @keyframes dl-sweep {
   from { transform:translateX(-110%) }
@@ -149,11 +187,14 @@
 .downloads-work .dl-page-btn {
   height:30px;min-height:30px;padding:0 10px;border:1.5px solid var(--rule-soft);border-radius:5px;
   font-size:13px;font-weight:700;color:var(--ink);background:var(--surface-1);white-space:nowrap;
-  transition:border-color .12s,background .12s,color .12s;
+  transition:border-color var(--dur-micro) var(--ease-out),background var(--dur-micro) var(--ease-out),color var(--dur-micro) var(--ease-out);
 }
 .downloads-work .dl-page-btn.num {min-width:30px;padding:0 6px;font-family:"IBM Plex Mono",monospace}
 .downloads-work .dl-page-btn:hover:not(:disabled) {border-color:var(--ink);background:var(--surface-3)}
-.downloads-work .dl-page-btn.sel {border-color:var(--sig);background:var(--sig);color:var(--on-sig)}
+/* [POLISH:P0-7] 分页当前页去实心信号色，改墨线边框 + 底 3px 信号线（::after 避免沿倒角弯弧） */
+.downloads-work .dl-page-btn.sel {position:relative;border-color:var(--ink);background:transparent;color:var(--ink)}
+.downloads-work .dl-page-btn.sel::after {content:"";position:absolute;left:4px;right:4px;bottom:2px;height:3px;background:var(--sig);pointer-events:none}
+/* [/POLISH:P0-7] */
 .downloads-work .dl-page-btn:disabled {opacity:.42;cursor:default}
 .downloads-work .dl-page-ellipsis {padding:0 3px;color:var(--ink-muted);font-size:13px}
 
@@ -175,3 +216,57 @@
 .dl-inline-spin {display:inline-flex;align-items:center;gap:6px;padding:0;line-height:1;white-space:nowrap;color:var(--ink-muted)}
 @keyframes dl-spin { to { transform:rotate(360deg) } }
 @keyframes dl-arc { 0%,100% { stroke-dasharray:14 54 } 50% { stroke-dasharray:42 26 } }
+
+/* 整合包导入 / 外部 .minecraft 迁移双模式切换与版本扫描列表 */
+.downloads-work .import-tab-shell {min-height:0;margin-left:-10px;padding-left:10px;margin-right:-18px;padding-right:18px}
+.downloads-work .import-mode-bar {
+  display:flex;align-items:center;justify-content:space-between;gap:14px;flex:none;
+  padding:10px 0 8px;border-bottom:1px solid var(--rule-soft);
+}
+.downloads-work .import-mode-pills {height:34px}
+.downloads-work .import-mode-pills button {width:auto;padding:0 16px}
+.downloads-work .ext-preset-btn {height:32px;min-height:32px;padding:0 12px;font-size:13px;border-radius:6px}
+.downloads-work .ext-path-row {display:flex;align-items:center;gap:8px;margin:10px 0 8px;flex:none}
+.downloads-work .ext-path-row input {flex:1;min-width:0;height:36px!important;min-height:36px!important}
+.downloads-work .ext-scan-btn {height:36px;min-height:36px;padding:0 16px;flex:none}
+.downloads-work .ext-scan-btn.pri {background:var(--ink);border-color:var(--ink);color:var(--paper)}
+:root[data-theme^="oled"] .downloads-work .ext-scan-btn.pri {background:var(--surface-3);border-color:var(--sig);color:var(--ink)}
+.downloads-work .ext-mc-list {flex:1;min-height:0;margin-left:-10px;padding-left:10px;margin-right:-10px;padding-right:10px}
+.downloads-work .ext-mc-row {
+  display:grid;grid-template-columns:28px minmax(0,1fr) auto;align-items:center;gap:12px;
+  padding:10px 12px;border-bottom:1px solid var(--rule-soft);text-align:left;
+}
+.downloads-work .ext-mc-main {min-width:0;display:flex;flex-direction:column;gap:4px}
+.downloads-work .ext-mc-head {display:flex;align-items:center;gap:8px;min-width:0}
+.downloads-work .ext-mc-head b {font-size:15px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.downloads-work .ext-mc-sub {display:flex;align-items:center;flex-wrap:wrap;gap:6px;font-size:12px;color:var(--ink-muted)}
+.downloads-work .ext-mc-counts {display:inline-flex;align-items:center;gap:6px;flex:none}
+.downloads-work .ext-checks {display:flex;flex-direction:column;gap:8px}
+.downloads-work .ext-check-item {
+  display:flex;align-items:flex-start;gap:10px;padding:9px 11px;cursor:pointer;
+  border:1.5px solid var(--rule-soft);border-radius:6px;background:var(--surface-1);
+  transition:border-color .12s,background .12s;
+}
+.downloads-work .ext-check-item.sel {border-color:var(--sig);background:var(--surface-2)}
+.downloads-work .ext-check-item:hover {border-color:var(--ink)}
+.downloads-work .ext-check-item input[type="checkbox"] {
+  appearance:none;width:15px;height:15px;margin-top:2px;flex:none;display:grid;place-items:center;
+  border:1.5px solid var(--rule-strong);border-radius:2px;background:var(--paper);
+}
+.downloads-work .ext-check-item input[type="checkbox"]:checked {background:var(--sig);border-color:var(--sig)}
+.downloads-work .ext-check-item input[type="checkbox"]:checked::after {
+  content:"";width:5px;height:9px;border:solid var(--on-sig);border-width:0 2px 2px 0;
+  box-sizing:border-box;transform:translateY(-1px) rotate(45deg);
+}
+.downloads-work .ext-check-item > span {display:flex;flex-direction:column;gap:2px;min-width:0}
+.downloads-work .ext-check-item b {font-size:13.5px;line-height:1.25}
+.downloads-work .ext-check-item small {font-size:12px;color:var(--ink-muted);line-height:1.35}
+
+/* 核心安装收尾栏允许操作换行，逐项失败原因在栏内滚动。 */
+.downloads-work .dl-plan-actions {display:flex;align-items:stretch;flex-wrap:wrap;gap:6px}
+.downloads-work .dl-plan-actions > button {flex:1 1 auto;min-width:0;margin:0}
+.downloads-work .dl-plan-issues,.downloads-work .dl-rosetta-command {
+  margin:0;padding:0;font-size:13px;line-height:1.45;color:var(--ink-muted);overflow-wrap:anywhere;
+}
+.downloads-work .dl-plan-issues {list-style:none;max-height:5.8em;overflow-y:auto}
+.downloads-work .dl-rosetta-command code {display:block;user-select:text}

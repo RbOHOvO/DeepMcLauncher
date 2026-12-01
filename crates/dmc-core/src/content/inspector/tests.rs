@@ -389,6 +389,9 @@ fn version_semver_maven_and_unions_have_precise_boundaries() {
         ("[,2.0]", "2", "2.0.1"),
         ("[1.2.0]", "1.2.0+build", "1.2.1"),
         ("[1,2),[3,)", "3.1", "2.5"),
+        ("[1.20.1-1.2.2a,)", "1.20.1-1.2.8", "1.20.1-1.2.1"),
+        ("[1.20.1-1.2.2a,)", "1.20.1-1.2.2b", "1.20.1-1.2.2"),
+        ("[1.0.0-rc2,1.0.0)", "1.0.0-rc10", "1.0.0-rc1"),
     ] {
         let range = VersionRange::parse_maven(raw).unwrap();
         assert!(range.matches(yes), "{raw}: {yes}");
@@ -636,4 +639,245 @@ fn shared_nested_jij_libraries_do_not_trigger_duplicate_mod_id() {
         "nested JiJ libraries shared across mods must not report DUPLICATE_MOD_ID: {:?}",
         report.anomalies
     );
+}
+
+#[test]
+fn zero_regex_package_prefix_matches_legacy_regex_semantics() {
+    let legacy = regex::Regex::new(r"^([\w$]+(?:/[\w$]+){1,2})/").unwrap();
+    let samples = [
+        "Foo.class",
+        "single/Foo.class",
+        "com/example/Test.class",
+        "com/simibubi/create/internal/Renderer.class",
+        "a/b/c/d/Deep.class",
+        "net/foo_bar/mod$1/Main$Inner.class",
+        "a1/b_2/c$3/X.class",
+        "a/b/c-bad/Foo.class",
+        "a/b//Foo.class",
+        "a/b/c.d/Foo.class",
+        "/a/b/Foo.class",
+        "a//b/Foo.class",
+        "a/b-bad/c/Foo.class",
+        "a-bad/b/c/Foo.class",
+        "a/b/c",
+        "com/测试/模组/Main.class",
+        "org/über/café/App.class",
+        "net/minecraft/client/Client.class",
+        "net/minecraftx/Extra.class",
+    ];
+    for sample in samples {
+        let expected = legacy
+            .captures(sample)
+            .and_then(|caps| caps.get(1))
+            .map(|m| m.as_str());
+        assert_eq!(
+            zip_index::extract_package_prefix(sample),
+            expected,
+            "mismatch for `{sample}`"
+        );
+    }
+
+    let bytes = jar([
+        ("META-INF/versions/17/Foo.class", b"".as_slice()),
+        ("net/minecraft/client/Main.class", b"".as_slice()),
+        ("com/mojang/authlib/Auth.class", b"".as_slice()),
+        ("java/lang/Fake.class", b"".as_slice()),
+        ("javax/xml/Fake.class", b"".as_slice()),
+        ("jdk/internal/Fake.class", b"".as_slice()),
+        ("sun/misc/Unsafe.class", b"".as_slice()),
+        ("org/lwjgl/opengl/GL.class", b"".as_slice()),
+        ("net/minecraftx/mod/Entry.class", b"".as_slice()),
+        ("java2/custom/Entry.class", b"".as_slice()),
+        ("a/b/c-bad/Entry.class", b"".as_slice()),
+        ("com/nonclass/resource.json", b"{}".as_slice()),
+    ]);
+    let zip = BudgetedZipIndex::new(
+        Cursor::new(bytes),
+        JarScanBudget::new(JarScanBudgetConfig::default()),
+    )
+    .unwrap();
+    assert_eq!(
+        zip.collect_top_level_packages(),
+        ["a.b", "java2.custom", "net.minecraftx.mod"]
+    );
+}
+
+#[test]
+fn optional_server_only_language_loaders_and_quilt_or_unless_avoid_false_positives() {
+    // 1. Fabric server-only mod must not trigger missing deps on desktop client;
+    //    `fabric-api` satisfies legacy `fabric`, and hyphen/underscore IDs match.
+    let dir = tempdir().unwrap();
+    write(
+        dir.path(),
+        "server_only.jar",
+        &fabric(
+            json!({
+                "id": "srv_tool",
+                "version": "1.0.0",
+                "environment": "server",
+                "depends": {"missing_server_lib": "*"}
+            }),
+            &[],
+        ),
+    );
+    write(
+        dir.path(),
+        "fabric_api.jar",
+        &fabric(json!({"id": "fabric-api", "version": "0.115.0"}), &[]),
+    );
+    write(
+        dir.path(),
+        "cloth.jar",
+        &fabric(json!({"id": "cloth-config", "version": "15.0.140"}), &[]),
+    );
+    write(
+        dir.path(),
+        "consumer.jar",
+        &fabric(
+            json!({
+                "id": "consumer",
+                "version": "1.0.0",
+                "depends": {"fabric": "*", "cloth_config": ">=15.0.0"},
+                "recommends": {"optional_missing": "*"},
+                "suggests": {"another_optional": "*"}
+            }),
+            &[],
+        ),
+    );
+    let report = inspect_instance(&request(dir.path(), LoaderKind::Fabric)).unwrap();
+    assert!(
+        report.anomalies.is_empty(),
+        "unexpected anomalies: {:?}",
+        report.anomalies
+    );
+
+    // 2. Forge/NeoForge built-in language loaders (javafml/mclanguage), `discouraged`,
+    //    Forge ordering-only entries, and Sodium/Embeddium drop-in equivalence.
+    let forge_dir = tempdir().unwrap();
+    let addon = r#"
+[[mods]]
+modId = "shader_addon"
+version = "1.0.0"
+[[dependencies.shader_addon]]
+modId = "javafml"
+mandatory = true
+versionRange = "[47,)"
+[[dependencies.shader_addon]]
+modId = "rubidium"
+mandatory = true
+versionRange = "[0.7,)"
+[[dependencies.shader_addon]]
+modId = "ordering_only_opt"
+ordering = "AFTER"
+[[dependencies.shader_addon]]
+modId = "soft_discouraged"
+type = "discouraged"
+versionRange = "[1,)"
+"#;
+    let embeddium = "[[mods]]\nmodId = 'embeddium'\nversion = '0.3.31'\n";
+    write(
+        forge_dir.path(),
+        "addon.jar",
+        &jar([("META-INF/mods.toml", addon.as_bytes())]),
+    );
+    write(
+        forge_dir.path(),
+        "embeddium.jar",
+        &jar([("META-INF/mods.toml", embeddium.as_bytes())]),
+    );
+    let forge_report = inspect_instance(&request(forge_dir.path(), LoaderKind::Forge)).unwrap();
+    assert!(
+        forge_report.anomalies.is_empty(),
+        "embeddium + javafml + ordering-only should have 0 errors: {:?}",
+        forge_report.anomalies
+    );
+
+    // Without embeddium, Forge `rubidium` dependency advertises selectable alternatives.
+    fs::remove_file(forge_dir.path().join("embeddium.jar")).unwrap();
+    let missing_forge = inspect_instance(&request(forge_dir.path(), LoaderKind::Forge)).unwrap();
+    let Some(InspectionAnomaly::MissingDependency {
+        target_mod_id,
+        alternatives,
+        ..
+    }) = missing_forge.anomalies.first()
+    else {
+        panic!("expected MissingDependency: {:?}", missing_forge.anomalies);
+    };
+    assert_eq!(target_mod_id, "rubidium");
+    assert!(alternatives.contains(&"embeddium".to_owned()));
+    assert!(alternatives.contains(&"sodium".to_owned()));
+
+    // 3. Quilt OR-arrays (`depends: [[a, b]]`) and `unless` conditional clauses.
+    let quilt_dir = tempdir().unwrap();
+    let quilt_mod = br#"{
+        "quilt_loader": {
+            "id": "quilt_consumer",
+            "version": "1.0.0",
+            "depends": [
+                [{"id": "org.example:choice_a", "versions": ">=1.0"}, {"id": "choice_b", "versions": ">=2.0"}],
+                {"id": "skipped_when_b_present", "unless": "choice_b"},
+                [{"id": "either_opt_a"}, {"id": "either_opt_b", "optional": true}]
+            ]
+        }
+    }"#;
+    write(
+        quilt_dir.path(),
+        "quilt_consumer.jar",
+        &jar([("quilt.mod.json", quilt_mod.as_slice())]),
+    );
+    // Neither choice_a nor choice_b installed -> reports choice_a with alternatives=["choice_b"],
+    // skips optional OR group, and reports skipped_when_b_present.
+    let quilt_missing = inspect_instance(&request(quilt_dir.path(), LoaderKind::Quilt)).unwrap();
+    let choice_dep = quilt_missing.anomalies.iter().find(|a| {
+        matches!(a, InspectionAnomaly::MissingDependency { target_mod_id, .. } if target_mod_id == "choice_a")
+    });
+    assert!(
+        matches!(choice_dep, Some(InspectionAnomaly::MissingDependency { alternatives, .. }) if alternatives == &vec!["choice_b".to_owned()]),
+        "expected OR-group alternatives: {:?}",
+        quilt_missing.anomalies
+    );
+    assert!(!quilt_missing.anomalies.iter().any(|a| {
+        matches!(a, InspectionAnomaly::MissingDependency { target_mod_id, .. } if target_mod_id == "either_opt_a")
+    }));
+
+    // Installing `choice_b` satisfies BOTH the OR-group AND the `unless` condition!
+    write(
+        quilt_dir.path(),
+        "choice_b.jar",
+        &fabric(json!({"id": "choice_b", "version": "2.4.0"}), &[]),
+    );
+    let quilt_satisfied = inspect_instance(&request(quilt_dir.path(), LoaderKind::Quilt)).unwrap();
+    assert!(
+        quilt_satisfied.anomalies.is_empty(),
+        "installing choice_b must satisfy OR-group and unless clause: {:?}",
+        quilt_satisfied.anomalies
+    );
+}
+
+#[test]
+fn quilt_versioned_unless_agrees_between_validation_and_provider_proof() {
+    for (version, waived) in [("1.0", false), ("2.4", true), ("3.0", false)] {
+        let dir = tempdir().unwrap();
+        let manifest = br#"{"quilt_loader":{"id":"consumer","version":"1","depends":[{"id":"support","unless":{"id":"org.example:waiver","versions":{"all":[">=2","<3"]}}}]}}"#;
+        write(
+            dir.path(),
+            "consumer.jar",
+            &jar([("quilt.mod.json", manifest.as_slice())]),
+        );
+        write(
+            dir.path(),
+            "waiver.jar",
+            &fabric(json!({"id":"waiver", "version":version}), &[]),
+        );
+        let report = inspect_instance(&request(dir.path(), LoaderKind::Quilt)).unwrap();
+        assert_eq!(report.anomalies.is_empty(), waived);
+        let graph = RequiredProviderGraph::new(LoaderKind::Quilt, &report);
+        let edge = &graph.requirements()["mods/consumer.jar"][0];
+        assert_eq!(
+            edge.providers
+                .iter()
+                .any(|p| p.proof == ProviderProof::Unless),
+            waived
+        );
+    }
 }

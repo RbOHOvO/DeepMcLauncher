@@ -1,27 +1,20 @@
-//! 把市场、体检、模组、日志、崩报与工作区指令转发给 Wave 2 应用入口。
-
-use std::path::{Path, PathBuf};
+//! 将模组体检、列表、依赖规划与变更命令分派到实例服务。
 
 use schemars::JsonSchema;
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use crate::content::mods::{BatchUpdatePlan, MissingDepResolutionPlan};
-#[path = "handlers_search.rs"]
-mod market;
-use crate::mc::InstanceSubdirKind;
-use crate::security::{evaluate_risk, RiskTarget};
-use crate::{DmcError, DmcResult, RiskLevel};
-/// 中文词典与聚合市场查询命令。
-pub(super) use market::{search, search_zh, SearchZh};
+use crate::DmcResult;
 
-use super::schema::InstanceId;
-use super::{schema::result, Invocation};
+use super::schema::{result, InstanceId};
+use super::Invocation;
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 /// 模组体检目标与输出选项。
 pub(super) struct Inspect {
+    #[serde(alias = "id")]
     instance_id: String,
     #[serde(default)]
     compact: bool,
@@ -31,6 +24,7 @@ pub(super) struct Inspect {
 #[serde(deny_unknown_fields)]
 /// 单个模组与所需启用状态。
 pub(super) struct ToggleMod {
+    #[serde(alias = "id")]
     instance_id: String,
     file_name: String,
     #[serde(alias = "enabled")]
@@ -41,6 +35,7 @@ pub(super) struct ToggleMod {
 #[serde(deny_unknown_fields)]
 /// 待移除模组及远端来源标记。
 pub(super) struct RemoveMod {
+    #[serde(alias = "id")]
     instance_id: String,
     file_name: String,
     #[serde(default)]
@@ -63,105 +58,6 @@ pub(super) struct BatchUpdate {
     plan: BatchUpdatePlan,
 }
 
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-/// 日志读取目标与尾部行数。
-pub(super) struct LogRead {
-    instance_id: String,
-    run_id: String,
-    #[serde(default = "default_tail")]
-    tail_lines: usize,
-}
-
-fn default_tail() -> usize {
-    200
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-/// 离线崩报输入。
-pub(super) struct CrashAnalyze {
-    instance_id: String,
-    run_id: Option<String>,
-    exit_code: Option<i32>,
-    extra_log_tail: Option<String>,
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-/// 崩报与宿主机导出目标。
-pub(super) struct CrashExport {
-    instance_id: String,
-    run_id: Option<String>,
-    exit_code: Option<i32>,
-    #[serde(alias = "zip_path")]
-    output_zip_path: PathBuf,
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-/// 实例内工作区相对路径。
-pub(super) struct WorkspacePath {
-    instance_id: String,
-    #[serde(alias = "path")]
-    rel_path: String,
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-/// 工作区文本读取窗口。
-pub(super) struct WorkspaceRead {
-    instance_id: String,
-    #[serde(alias = "path")]
-    rel_path: String,
-    #[serde(default)]
-    offset_line: usize,
-    #[serde(default = "default_tail")]
-    limit_lines: usize,
-    max_bytes: Option<u64>,
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-/// 工作区文本替换内容。
-pub(super) struct WorkspaceWrite {
-    instance_id: String,
-    #[serde(alias = "path")]
-    rel_path: String,
-    text: String,
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-/// 工作区唯一文本替换。
-pub(super) struct WorkspaceEdit {
-    instance_id: String,
-    #[serde(alias = "path")]
-    rel_path: String,
-    old: String,
-    new: String,
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-/// 工作区搜索与资源边界。
-pub(super) struct WorkspaceSearch {
-    instance_id: String,
-    #[serde(alias = "path")]
-    rel_path: String,
-    query: String,
-    #[serde(default)]
-    case_insensitive: bool,
-    #[serde(default = "default_max_files")]
-    max_files: usize,
-    #[serde(default = "default_tail")]
-    max_hits: usize,
-}
-
-fn default_max_files() -> usize {
-    1000
-}
-
 /// 体检模组并选择报告格式。
 pub(super) async fn inspect(ctx: Invocation<'_>, p: Inspect) -> DmcResult<Value> {
     let report = ctx.core().inspect_instance_mods(&p.instance_id).await?;
@@ -177,203 +73,75 @@ pub(super) async fn list_mods(ctx: Invocation<'_>, p: InstanceId) -> DmcResult<V
     result(ctx.core().list_instance_mods(&p.instance_id).await?)
 }
 
+/// 联网补全缺失内嵌图标的模组远端图标。
+pub(super) async fn resolve_mod_icons(ctx: Invocation<'_>, p: InstanceId) -> DmcResult<Value> {
+    let res = ctx
+        .core()
+        .resolve_instance_mod_icons(&p.instance_id, ctx.cancel.clone())
+        .await?;
+    result(res)
+}
+
 /// 在现有写事务中启停模组。
 pub(super) async fn toggle_mod(ctx: Invocation<'_>, p: ToggleMod) -> DmcResult<Value> {
-    result(
-        ctx.core()
-            .toggle_instance_mod(&p.instance_id, &p.file_name, p.enable)
-            .await?,
-    )
+    let res = ctx
+        .core()
+        .toggle_instance_mod(&p.instance_id, &p.file_name, p.enable)
+        .await?;
+    result(res)
 }
 
 /// 将指定模组移入回收区。
 pub(super) async fn remove_mod(ctx: Invocation<'_>, p: RemoveMod) -> DmcResult<Value> {
-    result(
-        ctx.core()
-            .remove_instance_mod(&p.instance_id, &p.file_name, p.has_remote_source)
-            .await?,
-    )
+    let res = ctx
+        .core()
+        .remove_instance_mod(&p.instance_id, &p.file_name, p.has_remote_source)
+        .await?;
+    result(res)
 }
 
 /// 为缺失前置生成规划。
 pub(super) async fn plan_deps(ctx: Invocation<'_>, p: InstanceId) -> DmcResult<Value> {
-    result(
-        ctx.core()
-            .plan_instance_missing_deps(&p.instance_id, ctx.cancel.clone())
-            .await?,
-    )
+    let res = ctx
+        .core()
+        .plan_instance_missing_deps(&p.instance_id, ctx.cancel.clone())
+        .await?;
+    result(res)
 }
 
 /// 复核并安装所选前置。
 pub(super) async fn install_deps(ctx: Invocation<'_>, p: InstallDeps) -> DmcResult<Value> {
-    result(
-        ctx.core()
-            .apply_instance_missing_deps(&p.instance_id, p.plan, ctx.cancel.clone())
-            .await?,
-    )
+    let res = ctx
+        .core()
+        .apply_instance_missing_deps_with_call_id(
+            &p.instance_id,
+            p.plan,
+            ctx.call_id_owned(),
+            ctx.cancel.clone(),
+        )
+        .await?;
+    result(res)
 }
 
 /// 规划兼容模组更新。
 pub(super) async fn plan_updates(ctx: Invocation<'_>, p: InstanceId) -> DmcResult<Value> {
-    result(
-        ctx.core()
-            .plan_instance_mod_updates(&p.instance_id, ctx.cancel.clone())
-            .await?,
-    )
+    let res = ctx
+        .core()
+        .plan_instance_mod_updates(&p.instance_id, ctx.cancel.clone())
+        .await?;
+    result(res)
 }
 
 /// 复核并应用批量更新。
 pub(super) async fn update_mods(ctx: Invocation<'_>, p: BatchUpdate) -> DmcResult<Value> {
-    result(
-        ctx.core()
-            .apply_instance_mod_updates(&p.instance_id, p.plan, ctx.cancel.clone())
-            .await?,
-    )
-}
-
-/// 返回已脱敏运行日志和状态。
-pub(super) async fn read_log(ctx: Invocation<'_>, p: LogRead) -> DmcResult<Value> {
-    let lines = ctx
+    let res = ctx
         .core()
-        .read_run_log(&p.instance_id, &p.run_id, p.tail_lines)
+        .apply_instance_mod_updates_with_call_id(
+            &p.instance_id,
+            p.plan,
+            ctx.call_id_owned(),
+            ctx.cancel.clone(),
+        )
         .await?;
-    let state = ctx
-        .core()
-        .db()?
-        .get_run(&p.run_id)?
-        .filter(|run| run.instance_id == p.instance_id && run.clone_id.is_none())
-        .map(|run| run.state);
-    Ok(json!({"instance_id": p.instance_id, "run_id": p.run_id, "lines": lines, "state": state}))
-}
-
-/// 运行现有的离线诊断规则。
-pub(super) async fn analyze_crash(ctx: Invocation<'_>, p: CrashAnalyze) -> DmcResult<Value> {
-    result(
-        ctx.core()
-            .analyze_instance_crash(&p.instance_id, p.exit_code, p.run_id, p.extra_log_tail)
-            .await?,
-    )
-}
-
-/// 审批后把脱敏崩溃包写到指定路径。
-pub(super) async fn export_crash(ctx: Invocation<'_>, p: CrashExport) -> DmcResult<Value> {
-    let path = &p.output_zip_path;
-    if !path.is_absolute()
-        || !path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
-    {
-        return Err(DmcError::invalid_params(
-            "output_zip_path 必须是绝对 ZIP 路径。",
-        ));
-    }
-    let file = path
-        .file_name()
-        .ok_or_else(|| DmcError::invalid_params("缺少 ZIP 文件名。"))?;
-    let output = if ctx.dispatcher.channel == super::DispatchChannel::OfflineCli {
-        path.clone()
-    } else {
-        let parent = path
-            .parent()
-            .ok_or_else(|| DmcError::invalid_params("缺少 ZIP 父目录。"))?;
-        tokio::fs::canonicalize(parent).await?.join(file)
-    };
-    ctx.authorize(
-        RiskLevel::Critical,
-        &output.display().to_string(),
-        "导出脱敏崩溃包，可能覆盖指定 ZIP。",
-    )
-    .await?;
-    let bundle = ctx
-        .core()
-        .export_instance_crash_bundle(&p.instance_id, p.run_id, p.exit_code, &output)
-        .await?;
-    Ok(json!({"output_zip_path": bundle.output_zip_path, "file_count": bundle.file_count}))
-}
-
-/// 列出允许的工作区目录。
-pub(super) async fn workspace_list(ctx: Invocation<'_>, p: WorkspacePath) -> DmcResult<Value> {
-    authorize_workspace(&ctx, &p.instance_id, &p.rel_path).await?;
-    result(
-        ctx.core()
-            .workspace_list(&p.instance_id, &p.rel_path)
-            .await?,
-    )
-}
-
-/// 分页读取工作区文本。
-pub(super) async fn workspace_read(ctx: Invocation<'_>, p: WorkspaceRead) -> DmcResult<Value> {
-    authorize_workspace(&ctx, &p.instance_id, &p.rel_path).await?;
-    result(
-        ctx.core()
-            .workspace_read(
-                &p.instance_id,
-                &p.rel_path,
-                p.offset_line,
-                p.limit_lines,
-                p.max_bytes,
-            )
-            .await?,
-    )
-}
-
-/// 提交工作区文本写入。
-pub(super) async fn workspace_write(ctx: Invocation<'_>, p: WorkspaceWrite) -> DmcResult<Value> {
-    authorize_workspace(&ctx, &p.instance_id, &p.rel_path).await?;
-    result(
-        ctx.core()
-            .workspace_write(&p.instance_id, &p.rel_path, &p.text)
-            .await?,
-    )
-}
-
-/// 替换工作区内的唯一匹配。
-pub(super) async fn workspace_edit(ctx: Invocation<'_>, p: WorkspaceEdit) -> DmcResult<Value> {
-    authorize_workspace(&ctx, &p.instance_id, &p.rel_path).await?;
-    result(
-        ctx.core()
-            .workspace_edit(&p.instance_id, &p.rel_path, &p.old, &p.new)
-            .await?,
-    )
-}
-
-/// 删除指定玩家文件。
-pub(super) async fn workspace_delete(ctx: Invocation<'_>, p: WorkspacePath) -> DmcResult<Value> {
-    authorize_workspace(&ctx, &p.instance_id, &p.rel_path).await?;
-    ctx.core()
-        .workspace_delete(&p.instance_id, &p.rel_path)
-        .await?;
-    Ok(Value::Null)
-}
-
-/// 在工作区内搜索文本。
-pub(super) async fn workspace_search(ctx: Invocation<'_>, p: WorkspaceSearch) -> DmcResult<Value> {
-    authorize_workspace(&ctx, &p.instance_id, &p.rel_path).await?;
-    result(
-        ctx.core()
-            .workspace_search(
-                &p.instance_id,
-                &p.rel_path,
-                &p.query,
-                p.case_insensitive,
-                p.max_files,
-                p.max_hits,
-            )
-            .await?,
-    )
-}
-
-async fn authorize_workspace(ctx: &Invocation<'_>, id: &str, relative: &str) -> DmcResult<()> {
-    let root = ctx
-        .core()
-        .resolve_instance_subdir(id, InstanceSubdirKind::Root)?;
-    let risk = evaluate_risk(
-        &ctx.request.command,
-        RiskTarget::Instance {
-            root: &root,
-            relative: Some(Path::new(relative)),
-            is_clone: false,
-        },
-    )?;
-    ctx.authorize(risk, relative, "更改实例工作区。").await
+    result(res)
 }

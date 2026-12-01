@@ -79,3 +79,131 @@ fn revision_waits_for_inflight_dictionary_write_lock() {
     assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
     handle.join().unwrap();
 }
+
+#[test]
+fn redactor_recovers_from_poisoned_dictionary_lock_and_handles_unicode_home() {
+    let redactor = Redactor::with_home("/Users/Älice");
+    redactor.register("token", "secret_val");
+    assert_eq!(
+        redactor.redact_line("/users/älice/mods"),
+        "<USER_HOME>/mods"
+    );
+    assert_eq!(
+        redactor.redact_line("Authorization: Bearer secret_val"),
+        "Authorization: Bearer <REDACTED:token>"
+    );
+
+    let poisoner = redactor.clone();
+    let _ = std::thread::spawn(move || {
+        let _guard = poisoner.dictionary.write().unwrap();
+        panic!("intentional poison");
+    })
+    .join();
+
+    // All read/write/stream/revision paths must recover cleanly without cascading panic.
+    assert!(redactor.revision() >= 1);
+    assert_eq!(
+        redactor.redact_line("x secret_val y"),
+        "x <REDACTED:token> y"
+    );
+    redactor.register("api_key", "second_secret");
+    assert_eq!(redactor.redact_line("second_secret"), "<REDACTED:api_key>");
+    let mut out = Vec::new();
+    redactor
+        .redact_stream(&b"secret_val second_secret\n"[..], &mut out)
+        .unwrap();
+    assert_eq!(out, b"<REDACTED:token> <REDACTED:api_key>\n");
+}
+
+#[test]
+fn structural_prefilter_preserves_case_folding_and_encoded_home_paths() {
+    let redactor = Redactor::with_home("/home/player");
+    for (input, expected) in [
+        ("--AcceſſToKen=x", "--AcceſſToKen=<REDACTED:mc_token>"),
+        ("bEaReR\txyz", "bEaReR\t<REDACTED:token>"),
+        ("x %2fHOME%2fPlayer", "x <USER_HOME>"),
+        (
+            "SSH+proxy://u:p@x@y/z",
+            "SSH+proxy://<REDACTED:proxy_auth>@y/z",
+        ),
+    ] {
+        assert_eq!(redactor.redact_for_exit_cow(GameLog, input), expected);
+    }
+}
+
+#[test]
+fn bearer_values_preserve_horizontal_separators_and_existing_markers() {
+    let redactor = Redactor::with_home("");
+    for prefix in ["Bearer ", "bEaReR\t", "BEARER  \t \t"] {
+        let line = format!("下载 {prefix}临时值=x\r\n");
+        assert_eq!(
+            redactor.redact_for_exit_cow(GameLog, &line),
+            format!("下载 {prefix}<REDACTED:token>\r\n")
+        );
+        let masked = format!("{prefix}<REDACTED:previous_2>");
+        assert!(matches!(
+            redactor.redact_for_exit_cow(GameLog, &masked),
+            Cow::Borrowed(_)
+        ));
+    }
+    for line in [
+        "Bearer\nvalue",
+        "Bearer\u{2002}value",
+        "https://example.test/file.jar",
+    ] {
+        assert!(matches!(
+            redactor.redact_for_exit_cow(GameLog, line),
+            Cow::Borrowed(_)
+        ));
+    }
+}
+
+/// Run with cargo test --release -p dmc-core --lib benchmark_redactor_lines -- --ignored --nocapture
+#[test]
+#[ignore = "manual release timing fixture"]
+fn benchmark_redactor_lines() {
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    let redactor = Redactor::with_home("/home/player");
+    let secrets: Vec<_> = (0..16)
+        .map(|n| format!("SYNTHETIC-SECRET-{n:02}"))
+        .collect();
+    let entries: Vec<_> = secrets.iter().map(|s| ("value", s.as_str())).collect();
+    redactor.register_batch(&entries);
+    for (name, line) in [
+        (
+            "clean",
+            "[12:05:36] [Server thread/INFO]: Tick completed in dimension minecraft:overworld",
+        ),
+        (
+            "bearer",
+            "[12:05:36] [Server thread/INFO]: Authorization: Bearer synthetic--token",
+        ),
+        (
+            "download",
+            "[12:05:36] [Server thread/INFO]: Downloading https://example.test/repository/file.jar",
+        ),
+    ] {
+        let lines: Vec<_> = (0..10_000).map(|i| format!("{line} {i}")).collect();
+        let measure = || {
+            let start = Instant::now();
+            for input in &lines {
+                black_box(redactor.redact_for_exit_cow(GameLog, black_box(input)));
+            }
+            start.elapsed()
+        };
+        measure();
+        let mut times: Vec<_> = (0..51).map(|_| measure()).collect();
+        times.sort_unstable();
+        eprintln!("{name} (10,000 lines), median {:?}", times[25]);
+    }
+}
+
+#[test]
+fn apostrophe_in_unregistered_url_userinfo_is_redacted() {
+    assert_eq!(
+        super::exits::redact_urls_cow("http://alice:p'ass@proxy.example:8080"),
+        "http://<REDACTED:proxy_auth>@proxy.example:8080"
+    );
+}

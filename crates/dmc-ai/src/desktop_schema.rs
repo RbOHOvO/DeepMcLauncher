@@ -1,81 +1,28 @@
 //! 桌面端 `ai.*` 指令的参数模型、安全视图与确定性 JSON Schema 导出。
 
-use dmc_core::{CommandSchemaMap, DmcError, DmcResult, ReasoningReplayPolicy};
+mod harness;
+mod plugins;
+mod presets;
+mod profiles;
+pub use harness::*;
+pub use plugins::*;
+pub use presets::*;
+pub use profiles::*;
+
+use dmc_core::{CommandSchemaMap, DmcError, DmcResult};
 use schemars::{schema_for, JsonSchema};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::diary::{ForkOrigin, SessionScope};
-use crate::prompt::HostSummary;
+use crate::prompt::{HostSummary, ReasoningEffort};
+use crate::runtime::HarnessMode;
 use crate::tools::canonical_json;
-
-fn default_role() -> String {
-    "primary".to_owned()
-}
-
-const fn default_context_window() -> u32 {
-    65_536
-}
 
 /// 无参桌面 AI 指令输入。
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EmptyAiParams {}
-
-/// 新增或更新模型档案参数（`api_key` 仅单向写入加密凭据箱，绝不落入 `config.toml`）。
-#[derive(Clone, Debug, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct AiProfileUpsertParams {
-    /// 档案唯一标识。
-    pub id: String,
-    /// 界面展示名称。
-    pub name: String,
-    /// OpenAI 兼容接口根地址。
-    pub base_url: String,
-    /// 远端模型标识。
-    pub model_id: String,
-    /// 档案角色（如 `primary`）。
-    #[serde(default = "default_role")]
-    pub role: String,
-    /// 模型上下文窗口大小（Token）。
-    #[serde(default = "default_context_window")]
-    pub context_window: u32,
-    /// 历史思考链回放策略。
-    #[serde(default)]
-    pub reasoning_replay_policy: ReasoningReplayPolicy,
-    /// 是否设为同角色下的当前激活模型。
-    #[serde(default)]
-    pub is_active: bool,
-    /// 可选的新 API Key（省略或留空时保留凭据箱内既有密钥）。
-    #[serde(default)]
-    pub api_key: Option<String>,
-}
-
-/// 删除指定模型档案参数。
-#[derive(Clone, Debug, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct AiProfileDeleteParams {
-    /// 待删除的模型档案 ID。
-    pub id: String,
-}
-
-/// 测试模型连通性参数（支持按已保存 `id` 测试，或直传表单临时字段测试）。
-#[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct AiProfileTestParams {
-    /// 可选的已保存模型档案 ID。
-    #[serde(default)]
-    pub id: Option<String>,
-    /// 可选覆盖的接口根地址。
-    #[serde(default)]
-    pub base_url: Option<String>,
-    /// 可选覆盖的模型标识。
-    #[serde(default)]
-    pub model_id: Option<String>,
-    /// 可选覆盖的临时测试 API Key。
-    #[serde(default)]
-    pub api_key: Option<String>,
-}
 
 /// 按作用域列出历史会话参数。
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
@@ -89,6 +36,9 @@ pub struct AiSessionListParams {
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AiSessionOpenParams {
+    /// 缺失时是否创建会话。旧客户端默认创建。
+    #[serde(default)]
+    pub create_if_missing: Option<bool>,
     /// 全局或指定实例作用域。
     pub scope: SessionScope,
     /// 已有会话 ID；省略时自动分配新会话 ID。
@@ -97,6 +47,16 @@ pub struct AiSessionOpenParams {
     /// 首次建聊时采集的可选宿主机硬件摘要。
     #[serde(default)]
     pub host_summary: Option<HostSummary>,
+}
+
+/// 查询正在运行或已关闭会话的撤回状态。
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AiUndoStatusParams {
+    /// 会话作用域。
+    pub scope: SessionScope,
+    /// 已有会话的标识。
+    pub session_id: String,
 }
 
 /// 从指定序号分叉历史会话参数。
@@ -114,6 +74,25 @@ pub struct AiSessionForkParams {
     pub new_session_id: Option<String>,
 }
 
+/// 玩家随消息附带的单张图片输入（Base64 编码，由后端校验魔数并落盘到会话产物目录）。
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AiImageInput {
+    /// 图片 MIME 类型（`image/png` / `image/jpeg` / `image/webp` / `image/gif`）。
+    pub mime_type: String,
+    /// 纯 Base64 字符串或 `data:image/...;base64,...` Data URL。
+    pub data_base64: String,
+    /// 可选文件名（用于界面展示）。
+    #[serde(default)]
+    pub file_name: Option<String>,
+    /// 可选像素宽度。
+    #[serde(default)]
+    pub width: Option<u32>,
+    /// 可选像素高度。
+    #[serde(default)]
+    pub height: Option<u32>,
+}
+
 /// 发送玩家消息并驱动流式工具循环参数。
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -124,15 +103,30 @@ pub struct AiSendMessageParams {
     pub session_id: String,
     /// 玩家输入正文。
     pub text: String,
+    /// 本轮选择的内置或自定义工作流 ID。
+    #[serde(default)]
+    pub preset_id: Option<String>,
+    /// 可选随消息附带的截图或图片列表（最多 4 张）。
+    #[serde(default)]
+    pub images: Vec<AiImageInput>,
     /// 可选指定本轮使用的模型档案 ID。
     #[serde(default)]
     pub profile_id: Option<String>,
     /// 一键排错附带的运行 ID。
     #[serde(default)]
     pub attached_run_id: Option<String>,
+    /// 在实例会话中启用隔离副本排错保护。
+    #[serde(default)]
+    pub repair_mode: bool,
     /// 可选宿主机硬件摘要。
     #[serde(default)]
     pub host_summary: Option<HostSummary>,
+    /// 单轮权限与运行模式（默认标准审批）。
+    #[serde(default)]
+    pub mode: HarnessMode,
+    /// 单轮推理深度档位（默认跟随模型，DeepSeek 支持 off/low/high/max）。
+    #[serde(default)]
+    pub effort: ReasoningEffort,
 }
 
 /// 取消正在生成的会话轮次参数。
@@ -166,42 +160,6 @@ pub struct AiEvaluateCloneDiffParams {
     /// 玩家当前勾选的相对路径集合；省略表示默认全选。
     #[serde(default)]
     pub selected_paths: Option<Vec<String>>,
-}
-
-/// 向前端公开的模型档案脱敏视图（绝不含明文 API Key，守住 `INV-04`）。
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AiProfileSafeView {
-    /// 档案唯一标识。
-    pub id: String,
-    /// 展示名称。
-    pub name: String,
-    /// 接口根地址。
-    pub base_url: String,
-    /// 模型标识。
-    pub model_id: String,
-    /// 档案角色。
-    pub role: String,
-    /// 上下文窗口大小。
-    pub context_window: u32,
-    /// 思考链回放策略。
-    pub reasoning_replay_policy: ReasoningReplayPolicy,
-    /// 是否激活。
-    pub is_active: bool,
-    /// 加密凭据箱内是否已配置非空 API Key。
-    pub has_api_key: bool,
-}
-
-/// 模型连通性探针结果（所有异常说明均经脱敏处理）。
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AiProfileTestOutcome {
-    /// 探针请求是否成功连通。
-    pub ok: bool,
-    /// 往返耗时（毫秒）。
-    pub latency_ms: u64,
-    /// 测试的目标模型标识。
-    pub model_id: String,
-    /// 脱敏后的状态说明或错误提示。
-    pub message: String,
 }
 
 /// 会话列表条目摘要。
@@ -317,6 +275,10 @@ pub fn export_ai_command_schemas(filter: Option<&str>) -> DmcResult<CommandSchem
             ),
         ),
         (
+            "ai.undo_status",
+            schema_entry::<AiUndoStatusParams>("ai.undo_status", "只读查询最新撤回锚点", "safe"),
+        ),
+        (
             "ai.undo_turn",
             schema_entry::<AiUndoTurnParams>(
                 "ai.undo_turn",
@@ -326,7 +288,12 @@ pub fn export_ai_command_schemas(filter: Option<&str>) -> DmcResult<CommandSchem
         ),
     ];
     let mut map = CommandSchemaMap::new();
-    for (name, value) in entries {
+    for (name, value) in entries
+        .into_iter()
+        .chain(presets::schema_entries())
+        .chain(harness::harness_schema_entries())
+        .chain(plugins::plugins_schema_entries())
+    {
         if filter.is_none_or(|target| target == name) {
             map.insert(name.to_owned(), value);
         }

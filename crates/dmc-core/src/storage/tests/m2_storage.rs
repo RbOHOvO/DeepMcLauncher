@@ -861,3 +861,290 @@ async fn delete_snapshot_removes_only_target_and_blocks_pending_op() {
         .unwrap_err();
     assert_eq!(busy.code, ErrorCode::InstanceBusy);
 }
+
+#[test]
+fn changed_retirement_preserves_the_verified_blob_and_the_drifted_copy() {
+    let f = Fixture::new();
+    let rel = "mods/retire.jar";
+    f.write(rel, b"original");
+    let snap = f.snapshot(&SnapshotManager::default());
+    let entry = &snap.mods[0];
+    let source = dir_handle::BoundDir::open_trusted_root(&f.root)
+        .unwrap()
+        .target(std::path::Path::new(rel), false)
+        .unwrap();
+    let (mut file, _) = source.open().unwrap().unwrap();
+    let backup = f.trash.backup("lane-s2", entry, &mut file).unwrap();
+    drop(file);
+    f.write(rel, b"changed");
+    let err = f.trash.retire_file(&source, &backup).unwrap_err();
+    assert_eq!(err.code, ErrorCode::Conflict);
+    let displaced = fs::read_dir(f.paths.data_root.join("trash/blobs"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(".retire-")
+        })
+        .unwrap();
+    assert_eq!(fs::read(displaced).unwrap(), b"changed");
+    f.trash
+        .restore_blob_to(&entry.sha256, &source.path())
+        .unwrap();
+    assert_eq!(f.read(rel), b"original");
+}
+
+#[tokio::test]
+async fn rollback_recovers_renamed_mod_and_reports_only_skipped_paths() {
+    let f = Fixture::new();
+    let manager = SnapshotManager::new();
+    f.write("mods/z.jar", b"local only");
+    f.write("mods/gone.jar", b"unavailable");
+    let snap = f.snapshot(&manager);
+    fs::rename(f.root.join("mods/z.jar"), f.root.join("mods/a.jar")).unwrap();
+    fs::remove_file(f.root.join("mods/gone.jar")).unwrap();
+    let plan = manager
+        .preflight_rollback(&f.root, &snap.snapshot_id, &f.trash)
+        .unwrap();
+    assert_eq!(plan.missing_local_files, ["mods/gone.jar"]);
+    let skipped = manager
+        .rollback_cancellable(
+            &f.root,
+            "lane-s2",
+            &snap.snapshot_id,
+            &f.trash,
+            true,
+            None,
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(skipped, ["mods/gone.jar"]);
+    assert_eq!(f.read("mods/z.jar"), b"local only");
+    assert!(!f.root.join("mods/a.jar").exists());
+    assert!(!f.root.join("mods/gone.jar").exists());
+}
+
+#[tokio::test]
+async fn rollback_cancellation_interrupts_lock_wait_without_journal() {
+    use std::time::Duration;
+    let f = Fixture::new();
+    let manager = SnapshotManager::new();
+    let snap = f.snapshot(&manager);
+    let _lock = InstanceLockManager.acquire("lane-s2").await.unwrap();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let mut rollback = Box::pin(manager.rollback_cancellable(
+        &f.root,
+        "lane-s2",
+        &snap.snapshot_id,
+        &f.trash,
+        false,
+        None,
+        cancel.clone(),
+    ));
+    tokio::select! {
+        biased;
+        result = &mut rollback => panic!("rollback did not wait: {result:?}"),
+        () = tokio::task::yield_now() => {}
+    }
+    cancel.cancel();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), rollback)
+            .await
+            .unwrap()
+            .unwrap_err()
+            .code,
+        ErrorCode::Cancelled
+    );
+    assert!(!f.root.join(".dmc/pending_op.json").exists());
+}
+
+#[tokio::test]
+async fn metadata_snapshots_and_legacy_directories_restore_only_instance_toml() {
+    let f = Fixture::new();
+    let manager = SnapshotManager::new();
+    let store = InstanceStore::new(f.paths.clone(), f.db.clone()).unwrap();
+    let mut config = store.load_instance("lane-s2").unwrap();
+    let old_name = config.name.clone();
+    config.name = "Edited".into();
+    store.save_instance_atomic(&mut config).await.unwrap();
+    let history = manager.list_snapshots(&f.root).unwrap();
+    assert_eq!(history.len(), 1);
+    let id = &history[0].snapshot_id;
+    let manifest = f.root.join(".dmc/snapshots").join(id).join("manifest.json");
+    let full: SnapshotManifest = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    assert_eq!(full.schema_version, 3);
+    assert_eq!(full.snapshot_id, *id);
+    f.write("mods/untracked.jar", b"keep");
+    f.write("config/settings.txt", b"keep too");
+    for legacy in [false, true] {
+        if legacy {
+            fs::write(
+                &manifest,
+                serde_json::to_vec(&serde_json::json!({
+                    "op_kind":"save_instance_config", "base_rev":0,
+                    "items":[{"rel_path":"instance.toml", "old_sha256":full.configs[0].sha256}]
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        }
+        manager
+            .rollback_snapshot(&f.root, "lane-s2", id, &f.trash, false)
+            .await
+            .unwrap();
+        assert_eq!(store.load_instance("lane-s2").unwrap().name, old_name);
+        assert_eq!(f.read("mods/untracked.jar"), b"keep");
+        assert_eq!(f.read("config/settings.txt"), b"keep too");
+    }
+    manager.delete_snapshot(&f.root, id).unwrap();
+    assert!(!manifest.exists());
+}
+
+#[test]
+fn trash_scope_survives_root_switch_and_adopts_only_present_legacy_blobs() {
+    let f = Fixture::new();
+    f.write("mods/local.jar", b"old");
+    let old = f.trash("mods/local.jar", false);
+    let conn = rusqlite::Connection::open(f.paths.db_path()).unwrap();
+    conn.execute("UPDATE trash_entries SET data_root=''", [])
+        .unwrap();
+    let paths = FsPaths::from_roots(&f.paths.app_dir, f._temp.path().join("other"));
+    let other = Arc::new(AppDb::open_for_paths(&paths).unwrap());
+    let trash = TrashStore::new(paths.clone(), other.clone());
+    assert!(other.list_trash_entries().unwrap().is_empty());
+    assert_eq!(other.total_trash_bytes().unwrap(), 0);
+    assert!(!trash.has_valid_blob(&old.sha256).unwrap());
+    assert_eq!(trash.evict(0, 0, i64::MAX).unwrap().evicted_entries, 0);
+    let duplicate = paths.data_root.join("same.jar");
+    fs::write(&duplicate, b"old").unwrap();
+    let other_entry = trash
+        .move_to_trash(&duplicate, "other", "mods/same.jar", false)
+        .unwrap();
+    assert_eq!(old.sha256, other_entry.sha256);
+    assert_ne!(old.blob_filename, other_entry.blob_filename);
+    conn.execute("UPDATE trash_entries SET data_root=''", [])
+        .unwrap();
+    // Public standalone TrashStore creation must also adopt its own legacy records.
+    let direct = TrashStore::new(
+        paths.clone(),
+        Arc::new(AppDb::open(paths.db_path()).unwrap()),
+    );
+    assert!(direct.has_valid_blob(&other_entry.sha256).unwrap());
+    let other = AppDb::open_for_paths(&paths).unwrap();
+    assert_eq!(
+        other.list_trash_entries().unwrap().as_slice(),
+        std::slice::from_ref(&other_entry)
+    );
+    let first = AppDb::open_for_paths(&f.paths).unwrap();
+    assert_eq!(
+        first.list_trash_entries().unwrap().as_slice(),
+        std::slice::from_ref(&old)
+    );
+    assert_eq!(first.total_trash_bytes().unwrap(), 3);
+    assert!(f.trash.has_valid_blob(&old.sha256).unwrap());
+    assert_eq!(trash.evict(0, 0, i64::MAX).unwrap().evicted_entries, 1);
+    assert!(!trash.has_valid_blob(&old.sha256).unwrap());
+    assert!(f.trash.has_valid_blob(&old.sha256).unwrap());
+    assert_eq!(first.list_trash_entries().unwrap(), [old]);
+}
+
+#[test]
+fn rejects_a_retirement_on_a_different_bound_volume() {
+    assert_eq!(
+        trash::check_retirement_volume(100, 200).unwrap_err().code,
+        ErrorCode::InvalidParams
+    );
+    assert!(trash::check_retirement_volume(100, 100).is_ok());
+    #[cfg(unix)]
+    {
+        use std::path::Path;
+        let f = Fixture::new();
+        let local = dir_handle::BoundDir::open_trusted_root(&f.root)
+            .unwrap()
+            .target(Path::new("mods/local.jar"), false)
+            .unwrap();
+        f.trash.require_retirement_volume(&local).unwrap();
+        // /dev is a separate filesystem on Linux and macOS. Opening a target only
+        // binds its parent, so this check never creates or touches a device file.
+        let other = dir_handle::BoundDir::open_trusted_root(Path::new("/dev"))
+            .unwrap()
+            .file(Path::new("unused-retirement-test"))
+            .unwrap();
+        if local.directory_identity_and_name().0 .0 != other.directory_identity_and_name().0 .0 {
+            assert_eq!(
+                f.trash.require_retirement_volume(&other).unwrap_err().code,
+                ErrorCode::InvalidParams
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn cancelling_a_stalled_remote_rollback_cleans_stage_and_keeps_revision() {
+    use std::time::Duration;
+    use tokio_util::sync::CancellationToken;
+    let listener = match tokio::net::TcpListener::bind("127.0.0.1:0").await {
+        Ok(listener) => Some(listener),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => None,
+        Err(e) => panic!("bind loopback: {e}"),
+    };
+    let f = Fixture::new();
+    let manager = SnapshotManager::new();
+    let cancel = CancellationToken::new();
+    let rel = "mods/remote.jar";
+    f.write(rel, b"remote content");
+    let port = listener
+        .as_ref()
+        .map_or(9, |l| l.local_addr().unwrap().port());
+    let hints = BTreeMap::from([(rel.into(), Some(format!("http://127.0.0.1:{port}/mod.jar")))]);
+    let snap = manager
+        .create_snapshot(&f.root, 0, "remote", &hints)
+        .unwrap();
+    fs::remove_file(f.root.join(rel)).unwrap();
+    let original = f.read("instance.toml");
+    let Some(listener) = listener else {
+        // Sandboxes without listening sockets still exercise token propagation into
+        // the actual downloader and removal of its temporary recovery directory.
+        let plan = manager
+            .preflight_rollback(&f.root, &snap.snapshot_id, &f.trash)
+            .unwrap();
+        cancel.cancel();
+        let result =
+            trash::DownloadStage::download_sources(None, None, &f.root, &snap, &plan, cancel).await;
+        assert_eq!(result.err().unwrap().code, ErrorCode::Cancelled);
+        assert_eq!(
+            fs::read_dir(f.root.join(".dmc/snapshots")).unwrap().count(),
+            1
+        );
+        return;
+    };
+    let observed = cancel.clone();
+    let server = tokio::spawn(async move {
+        let (_socket, _) = listener.accept().await.unwrap();
+        observed.cancel();
+        std::future::pending::<()>().await;
+    });
+    let rollback = manager.rollback_cancellable(
+        &f.root,
+        "lane-s2",
+        &snap.snapshot_id,
+        &f.trash,
+        false,
+        None,
+        cancel,
+    );
+    let result = tokio::time::timeout(Duration::from_secs(15), rollback)
+        .await
+        .unwrap();
+    assert_eq!(result.unwrap_err().code, ErrorCode::Cancelled);
+    server.abort();
+    assert_eq!(f.read("instance.toml"), original);
+    assert!(!f.root.join(".dmc/pending_op.json").exists());
+    assert_eq!(
+        fs::read_dir(f.root.join(".dmc/snapshots")).unwrap().count(),
+        1
+    );
+}

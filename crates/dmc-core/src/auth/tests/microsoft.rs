@@ -37,6 +37,8 @@ struct MockState {
     grants: Mutex<Vec<String>>,
     device_errors: Vec<&'static str>,
     xsts_error: Option<u64>,
+    minecraft_login_error: Option<(StatusCode, &'static str)>,
+    mc_access_token: Option<String>,
     profile_missing: bool,
     profile_skins: Option<Value>,
 }
@@ -181,13 +183,25 @@ async fn xsts(State(state): State<Arc<MockState>>, Json(body): Json<Value>) -> i
     )
 }
 
-async fn minecraft(Json(body): Json<Value>) -> Json<Value> {
+async fn minecraft(
+    State(state): State<Arc<MockState>>,
+    Json(body): Json<Value>,
+) -> impl IntoResponse {
     assert_eq!(body["identityToken"], "XBL3.0 x=42;mock-xsts-token");
-    Json(json!({ "access_token": MC_TOKEN, "expires_in": 3600 }))
+    if let Some((status, msg)) = state.minecraft_login_error {
+        return (status, msg).into_response();
+    }
+    let token = state.mc_access_token.as_deref().unwrap_or(MC_TOKEN);
+    (
+        StatusCode::OK,
+        Json(json!({ "access_token": token, "expires_in": 3600 })),
+    )
+        .into_response()
 }
 
 async fn profile(State(state): State<Arc<MockState>>, headers: HeaderMap) -> impl IntoResponse {
-    assert_eq!(headers[header::AUTHORIZATION], format!("Bearer {MC_TOKEN}"));
+    let expected = state.mc_access_token.as_deref().unwrap_or(MC_TOKEN);
+    assert_eq!(headers[header::AUTHORIZATION], format!("Bearer {expected}"));
     if state.profile_missing {
         return (StatusCode::NOT_FOUND, Json(json!({})));
     }
@@ -207,6 +221,7 @@ fn browser_parameters(session: &MicrosoftBrowserLogin, http: &MockHttp) -> Brows
     assert_eq!(query["response_type"], "code");
     assert_eq!(query["code_challenge_method"], "S256");
     assert_eq!(query["scope"], "XboxLive.signin offline_access");
+    assert_eq!(query["prompt"], "select_account");
     assert!(!query.contains_key("code_verifier"));
 
     let redirect = Url::parse(&query["redirect_uri"]).unwrap();
@@ -227,8 +242,8 @@ fn browser_parameters(session: &MicrosoftBrowserLogin, http: &MockHttp) -> Brows
     }
 }
 
-async fn browser_callback(url: Url, params: &[(&str, &str)]) -> StatusCode {
-    reqwest::Client::builder()
+async fn browser_callback_full(url: Url, params: &[(&str, &str)]) -> (StatusCode, String, String) {
+    let response = reqwest::Client::builder()
         .no_proxy()
         .build()
         .unwrap()
@@ -236,8 +251,20 @@ async fn browser_callback(url: Url, params: &[(&str, &str)]) -> StatusCode {
         .query(params)
         .send()
         .await
-        .unwrap()
-        .status()
+        .unwrap();
+    let status = response.status();
+    let content_type = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    let body = response.text().await.unwrap();
+    (status, content_type, body)
+}
+
+async fn browser_callback(url: Url, params: &[(&str, &str)]) -> StatusCode {
+    browser_callback_full(url, params).await.0
 }
 
 #[tokio::test]
@@ -440,6 +467,7 @@ async fn microsoft_refreshes_once_for_concurrent_launches_and_saves_rotation() {
 #[tokio::test]
 async fn microsoft_maps_xsts_errors_to_safe_chinese_messages() {
     for (code, fragment) in [
+        (2148916227, "已被 Xbox Live 封禁"),
         (2148916233, "尚未创建 Xbox 档案"),
         (2148916238, "加入微软家庭组"),
         (2148916235, "地区不支持 Xbox 服务"),
@@ -628,4 +656,73 @@ async fn microsoft_profile_extracts_active_skin_and_upgrades_textures_to_https()
         outcome.account.skin_url.as_deref(),
         Some("https://textures.minecraft.net/texture/activeskin123")
     );
+}
+
+#[tokio::test]
+async fn browser_login_uses_select_account_and_returns_styled_html_callback() {
+    let state = Arc::new(MockState::default());
+    let (http, provider, _) = mock_provider(state.clone()).await;
+    let browser = provider.begin_browser_login().await.unwrap();
+    let parameters = browser_parameters(&browser, &http);
+    let query: HashMap<_, _> = browser.authorization_url().query_pairs().collect();
+    assert_eq!(query["prompt"], "select_account");
+    *state.browser.lock().unwrap() = Some(parameters);
+    let authorize_url = browser.authorization_url().clone();
+    let (outcome, (status, content_type, body)) = tokio::join!(
+        browser.complete(CancellationToken::new()),
+        browser_callback_full(authorize_url, &[]),
+    );
+    assert_eq!(status, StatusCode::OK);
+    assert!(content_type.contains("text/html"));
+    assert!(body.contains("DeepMinecraft"));
+    assert!(outcome.is_ok());
+}
+
+#[tokio::test]
+async fn microsoft_maps_http_403_invalid_app_registration_to_whitelist_guidance() {
+    let state = Arc::new(MockState {
+        minecraft_login_error: Some((
+            StatusCode::FORBIDDEN,
+            "Invalid app registration, see https://aka.ms/AppRegInfo",
+        )),
+        ..MockState::default()
+    });
+    let (_http, provider, _) = mock_provider(state).await;
+    let error = provider
+        .refresh(
+            &stored_account(),
+            &RedactedSecret::new("mock-expired-refresh"),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::AuthFailed);
+    assert!(error.message.contains("白名单审核"));
+    assert!(error
+        .hint
+        .as_deref()
+        .is_some_and(|hint| hint.contains("aka.ms/mce-reviewappid")));
+}
+
+#[tokio::test]
+async fn microsoft_extracts_jwt_xuid_and_populates_client_id_in_launch_tokens() {
+    let header_b64 = URL_SAFE_NO_PAD.encode(r#"{"alg":"RS256","typ":"JWT"}"#);
+    let payload_b64 = URL_SAFE_NO_PAD.encode(r#"{"xuid":"2533274839000001","ygt":"mock"}"#);
+    let jwt = format!("{header_b64}.{payload_b64}.mock-signature");
+    let state = Arc::new(MockState {
+        mc_access_token: Some(jwt.clone()),
+        ..MockState::default()
+    });
+    let (_http, provider, _) = mock_provider(state).await;
+    let outcome = provider
+        .refresh(
+            &stored_account(),
+            &RedactedSecret::new("mock-expired-refresh"),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome.tokens.access_token, jwt);
+    assert_eq!(outcome.tokens.xuid.as_deref(), Some("2533274839000001"));
+    assert_eq!(outcome.tokens.client_id.as_deref(), Some(CLIENT_ID));
 }

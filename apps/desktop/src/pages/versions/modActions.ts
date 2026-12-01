@@ -1,10 +1,12 @@
-/** 面向 PCL2 体验的 0ms 乐观模组与更新操作队列：启停/删除即时生效、单版本串行防锁冲突、更新同步写回并支持一键撤销。 */
+/** 串行提交同一版本的模组改动，同步乐观列表、更新徽标与撤销快照。 */
 import { dmcCall, toDmcError } from "@/api/dmc";
 import {
   diskSpaceKey,
   fetchCached,
   invalidatePrefix,
+  jarInspectKey,
   modListKey,
+  modMissingDepsPrefix,
   modUpdatesKey,
   peekCached,
   setCached,
@@ -12,53 +14,12 @@ import {
   trashListKey,
 } from "@/state/dataCache";
 
-export interface InstalledMod {
-  file_name: string;
-  rel_path: string;
-  enabled: boolean;
-  size_bytes: number;
-  mod_id?: string;
-  display_name?: string;
-  version?: string;
-  description?: string;
-  authors?: string[];
-  icon_data_url?: string;
-  mcmod_url?: string;
-  modrinth_url?: string;
-}
-
-export interface ModUpdateRelease {
-  id: string;
-  project_id: string;
-  version_number: string;
-  date_published: string;
-  game_versions?: string[];
-  loaders?: string[];
-  files?: unknown[];
-}
-
-export interface ModUpdateItem {
-  installed: InstalledMod;
-  current: ModUpdateRelease;
-  latest: ModUpdateRelease;
-  file: {
-    filename: string;
-    url: string;
-    primary: boolean;
-    size: number;
-    hashes: Record<string, string>;
-  };
-}
-
-export interface UpdatePlan {
-  updatable: ModUpdateItem[];
-  up_to_date: string[];
-  needs_manual_selection: string[];
-  unmatched_local: string[];
-}
+import { baseFileName, type InstalledMod, type ModUpdateItem, type UpdatePlan } from "./modFiles";
 
 export interface UndoRemoveInfo {
+  instanceId: string;
   snapshotId: string;
+  expectedRev: number;
   count: number;
   label: string;
 }
@@ -74,9 +35,14 @@ interface InstanceQueue {
 }
 
 const queues = new Map<string, InstanceQueue>();
+export function hasPendingModMutation(instanceId: string): boolean {
+  return queues.has(instanceId);
+}
+
+const undoConflict = "该版本在此期间有其他变更，为防止误撤回后续改动已中止撤销，请前往「配置快照」查看快照历史并恢复。";
 
 export function formatModError(failure: unknown): string {
-  if (failure instanceof Error) return failure.message;
+  if (failure instanceof Error) return failure.message.replaceAll("实例", "版本");
   const { code, message, hint } = toDmcError(failure);
   if (code === "INSTANCE_BUSY" && /unfinished operation|pending_op|未完成|未恢复/i.test(message)) {
     return "版本有未完成的写入。请在「配置快照」中检查并恢复中断操作。";
@@ -86,13 +52,13 @@ export function formatModError(failure: unknown): string {
     .join(" · ");
 }
 
-export function renameForToggle(fileName: string, enable: boolean): string {
-  const isDisabled = /\.disabled$/i.test(fileName);
-  if (enable) return isDisabled ? fileName.slice(0, -".disabled".length) : fileName;
-  return isDisabled ? fileName : `${fileName}.disabled`;
+function renameForToggle(fileName: string, enable: boolean): string {
+  if (enable) return baseFileName(fileName);
+  return /\.disabled$/i.test(fileName) ? fileName : `${fileName}.disabled`;
 }
 
-function enqueue(instanceId: string, task: () => Promise<void>, onIdle: () => void): void {
+// 同一版本只有一把写锁；队列清空后才通知界面重新读取快照。
+function enqueueModMutation(instanceId: string, task: () => Promise<void>, onIdle: () => void): void {
   const entry = queues.get(instanceId) ?? { tail: Promise.resolve(), depth: 0 };
   entry.depth += 1;
   entry.tail = entry.tail.then(task, task).finally(() => {
@@ -103,6 +69,17 @@ function enqueue(instanceId: string, task: () => Promise<void>, onIdle: () => vo
     }
   });
   queues.set(instanceId, entry);
+}
+
+function invalidateModMetadata(instanceId: string) {
+  invalidatePrefix(jarInspectKey(instanceId));
+  invalidatePrefix(modMissingDepsPrefix(instanceId));
+  invalidatePrefix(snapshotListKey(instanceId));
+}
+
+function invalidateStorageUsage() {
+  invalidatePrefix(trashListKey());
+  invalidatePrefix(diskSpaceKey());
 }
 
 export function reloadModsFromDisk(instanceId: string): Promise<InstalledMod[]> {
@@ -149,21 +126,20 @@ function patchCachedUpdatesOnRemove(instanceId: string, removed: Set<string>) {
   });
 }
 
-/** 0ms 乐观启停单个或批量模组：立即切换界面与首页计数，后台串行落盘并同步刷新快照。 */
+/** 0ms 乐观启停单个或批量模组：立即切换界面与首页计数，后台串行落盘并同步刷新快照与体检。 */
 export function toggleModsInstant(
   instanceId: string,
   fileNames: string[],
   enable: boolean,
-  callbacks: { onError: (message: string) => void },
+  callbacks: { onError: (message: string) => void; onSettled?: () => void },
 ): void {
   const current = peekCached<InstalledMod[]>(modListKey(instanceId));
   if (!current?.length) return;
   const targetSet = new Set(fileNames);
-  const ops: { fileName: string; enable: boolean }[] = [];
+  const occupied = new Set(current.map(({ file_name }) => file_name));
   const renamed = new Map<string, { nextFile: string; enable: boolean }>();
   const next = current.map((item) => {
     if (!targetSet.has(item.file_name) || item.enabled === enable) return item;
-    ops.push({ fileName: item.file_name, enable });
     const nextFile = renameForToggle(item.file_name, enable);
     renamed.set(item.file_name, { nextFile, enable });
     return {
@@ -173,29 +149,35 @@ export function toggleModsInstant(
       enabled: enable,
     };
   });
-  if (!ops.length) return;
+  if (!renamed.size) return;
+  if ([...renamed.values()].some(({ nextFile }) => occupied.has(nextFile))) {
+    callbacks.onError("目标模组文件名已存在，请先处理同名文件。");
+    return;
+  }
 
   setCached(modListKey(instanceId), next);
   patchCachedUpdatesOnToggle(instanceId, renamed);
 
-  enqueue(
+  enqueueModMutation(
     instanceId,
     async () => {
       try {
-        for (const op of ops) {
+        for (const fileName of renamed.keys()) {
           await dmcCall<MutationResult>("mod.toggle", {
             instance_id: instanceId,
-            file_name: op.fileName,
-            enable: op.enable,
+            file_name: fileName,
+            enable,
           });
         }
       } catch (failure) {
+        invalidatePrefix(modUpdatesKey(instanceId));
         callbacks.onError(formatModError(failure));
         await reloadModsFromDisk(instanceId).catch(() => undefined);
       }
     },
     () => {
-      invalidatePrefix(snapshotListKey(instanceId));
+      invalidateModMetadata(instanceId);
+      callbacks.onSettled?.();
     },
   );
 }
@@ -207,6 +189,7 @@ export function removeModsInstant(
   callbacks: {
     onUndoReady: (info: UndoRemoveInfo) => void;
     onError: (message: string) => void;
+    onSettled?: () => void;
   },
 ): void {
   if (!items.length) return;
@@ -220,61 +203,69 @@ export function removeModsInstant(
   patchCachedUpdatesOnRemove(instanceId, removeSet);
   const label = items.length === 1 ? items[0].displayName : `${items.length} 个模组`;
 
-  enqueue(
+  enqueueModMutation(
     instanceId,
     async () => {
       let firstSnapshot: string | null = null;
+      let finalRev: number | undefined;
+      let contiguous = true;
       try {
         for (const entry of items) {
           const result = await dmcCall<MutationResult>("mod.remove", {
             instance_id: instanceId,
             file_name: entry.fileName,
           });
-          if (!firstSnapshot && result?.pre_snapshot_id) {
-            firstSnapshot = result.pre_snapshot_id;
-          }
+          if (finalRev === undefined) firstSnapshot = result.pre_snapshot_id ?? null;
+          // CLI 或助手也可能在两次单文件提交之间修改同一版本。
+          if (!Number.isSafeInteger(result.mutation_rev)
+            || (finalRev !== undefined && result.mutation_rev !== finalRev + 1)) contiguous = false;
+          finalRev = result.mutation_rev;
         }
-        if (firstSnapshot) {
-          callbacks.onUndoReady({ snapshotId: firstSnapshot, count: items.length, label });
+        if (!contiguous) {
+          callbacks.onError(undoConflict);
+        } else if (firstSnapshot && finalRev !== undefined) {
+          callbacks.onUndoReady({ instanceId, snapshotId: firstSnapshot, expectedRev: finalRev, count: items.length, label });
         }
       } catch (failure) {
+        invalidatePrefix(modUpdatesKey(instanceId));
         callbacks.onError(formatModError(failure));
         await reloadModsFromDisk(instanceId).catch(() => undefined);
       }
     },
     () => {
-      invalidatePrefix(snapshotListKey(instanceId));
-      invalidatePrefix(trashListKey());
-      invalidatePrefix(diskSpaceKey());
+      invalidateModMetadata(instanceId);
+      invalidateStorageUsage();
+      callbacks.onSettled?.();
     },
   );
 }
 
 /** 一键撤销刚移除的模组（基于移除前自动生成的轻快照原样还原）。 */
 export function undoRemoveInstant(
-  instanceId: string,
-  snapshotId: string,
-  callbacks: { onDone?: () => void; onError: (message: string) => void },
+  { instanceId, snapshotId, expectedRev }: UndoRemoveInfo,
+  callbacks: { onDone?: () => void; onError: (message: string) => void; onSettled?: () => void },
 ): void {
-  enqueue(
+  invalidatePrefix(modUpdatesKey(instanceId));
+  enqueueModMutation(
     instanceId,
     async () => {
       try {
         await dmcCall("snapshot.rollback", {
           instance_id: instanceId,
           snapshot_id: snapshotId,
+          expected_rev: expectedRev,
           skip_missing: false,
         });
         await reloadModsFromDisk(instanceId);
         callbacks.onDone?.();
       } catch (failure) {
-        callbacks.onError(formatModError(failure));
+        callbacks.onError(toDmcError(failure).code === "CLONE_BASE_CONFLICT" ? undoConflict : formatModError(failure));
       }
     },
     () => {
-      invalidatePrefix(snapshotListKey(instanceId));
-      invalidatePrefix(trashListKey());
-      invalidatePrefix(diskSpaceKey());
+      invalidateModMetadata(instanceId);
+      invalidateStorageUsage();
+      callbacks.onSettled?.();
     },
   );
 }
@@ -305,7 +296,6 @@ export async function applyModUpdates(
     });
   }
   await reloadModsFromDisk(instanceId);
-  invalidatePrefix(snapshotListKey(instanceId));
-  invalidatePrefix(trashListKey());
-  invalidatePrefix(diskSpaceKey());
+  invalidateModMetadata(instanceId);
+  invalidateStorageUsage();
 }

@@ -3,9 +3,10 @@
 use std::{
     collections::HashMap,
     fs,
+    io::Write,
     path::PathBuf,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use axum::{
@@ -35,7 +36,14 @@ use tauri::{
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 
-use crate::{commands::*, events::forward_events, local_api::LocalApiHandle, DesktopState};
+use crate::{
+    commands::*,
+    drop_tickets::DropTicketStore,
+    events::forward_events,
+    local_api::LocalApiHandle,
+    native_open::{dmc_open_instance_subdir, validate_external_url},
+    DesktopState,
+};
 
 struct Fixture {
     app: App<MockRuntime>,
@@ -55,8 +63,12 @@ impl Fixture {
             bridge: DesktopBridge::new(Arc::new(core)),
             shutdown: CancellationToken::new(),
             local_api: Mutex::new(None),
+            active_work: Default::default(),
+            picked_dirs: Default::default(),
+            webview_tasks: Default::default(),
+            allow_close: Default::default(),
             in_flight: Arc::new(Mutex::new(HashMap::new())),
-            dropped_pack_paths: Arc::new(Mutex::new(Vec::new())),
+            drop_tickets: Arc::new(DropTicketStore::new(&paths.app_dir)),
         });
         Self {
             app,
@@ -70,12 +82,8 @@ impl Fixture {
     }
 
     fn api(&self) -> (LocalApiHandle, ApiEndpointInfo) {
-        let api = LocalApiHandle::publish(
-            &self.paths.app_dir,
-            self.state().bridge.local_http_dispatcher(),
-            12345,
-        )
-        .unwrap();
+        let api = LocalApiHandle::publish(&self.paths.app_dir, self.state().bridge.clone(), 12345)
+            .unwrap();
         let endpoint = read_api_endpoint(&self.paths.app_dir).unwrap().unwrap();
         (api, endpoint)
     }
@@ -115,11 +123,13 @@ async fn invoke_routes_core_and_ai_and_rejects_approval_commands() {
         assert_eq!(response.error.unwrap().code, ErrorCode::ApprovalDenied);
     }
     let tracked = CancellationToken::new();
-    f.state()
-        .in_flight
-        .lock()
-        .unwrap()
-        .insert("core_install_demo".into(), tracked.clone());
+    f.state().in_flight.lock().unwrap().insert(
+        "core_install_demo".into(),
+        InFlightCall {
+            gen: 0,
+            token: tracked.clone(),
+        },
+    );
     assert!(dmc_cancel_call(f.state(), "core_install_demo".into()));
     assert!(tracked.is_cancelled());
     assert!(!dmc_cancel_call(f.state(), "core_install_demo".into()));
@@ -144,6 +154,8 @@ async fn invoke_routes_core_and_ai_and_rejects_approval_commands() {
     assert_eq!(response.error.unwrap().code, ErrorCode::Cancelled);
     assert!(validate_external_url("https://www.mcmod.cn/class/2021.html").is_ok());
     assert!(validate_external_url("https://modrinth.com/mod/sodium").is_ok());
+    assert!(validate_external_url("https://www.curseforge.com/minecraft/mc-mods/jei").is_ok());
+    assert!(validate_external_url("https://www.curseforge.com").is_err());
     assert!(validate_external_url("https://www.microsoft.com/link").is_ok());
     assert!(validate_external_url("https://microsoft.com/devicelogin").is_ok());
     assert!(validate_external_url("https://login.live.com/oauth20_remoteconnect.srf").is_ok());
@@ -154,17 +166,101 @@ async fn invoke_routes_core_and_ai_and_rejects_approval_commands() {
     assert!(validate_external_url("https://www.microsoft.com/other").is_err());
     assert!(validate_external_url("https://www.mcmod.cn/@evil").is_ok());
     assert!(validate_external_url("https://www.mcmod.cn@evil.com/x").is_err());
+    assert_eq!(
+        validate_external_url("https://GITHUB.com:443/MyNameIsZRN/DeepMcLauncher/releases")
+            .unwrap(),
+        "https://github.com/MyNameIsZRN/DeepMcLauncher/releases"
+    );
+    assert!(validate_external_url("https://github.com/other/repo").is_err());
+    assert!(validate_external_url("https://github.com/MyNameIsZRN/DeepMcLauncher-fork").is_err());
+    assert!(validate_external_url(
+        "https://github.com/MyNameIsZRN/DeepMcLauncher/../../other/repo"
+    )
+    .is_err());
+    assert!(validate_external_url(
+        "https://github.com/MyNameIsZRN/DeepMcLauncher/%2e%2e/%2e%2e/other/repo"
+    )
+    .is_err());
+    assert!(validate_external_url("https://www.microsoft.com/link/../other").is_err());
+    assert!(validate_external_url("https://microsoft.com/devicelogin/../account").is_err());
+    assert!(validate_external_url(
+        "https://login.live.com/oauth20_remoteconnect.srf?otc=ABCD-1234"
+    )
+    .is_ok());
+    assert!(
+        validate_external_url("https://login.live.com/oauth20_remoteconnect.srf.evil").is_err()
+    );
+    assert!(
+        validate_external_url("https://login.live.com/oauth20_remoteconnect.srf/extra").is_err()
+    );
+    assert!(
+        validate_external_url("https://login.live.com/oauth20_remoteconnect.srf/../other").is_err()
+    );
+    assert!(crate::native_open::validate_external_url_with_feed(
+        "https://dl.deepmc.example/releases/v0.2.0.dmg",
+        Some("https://dl.deepmc.example/releases/latest.json"),
+    )
+    .is_ok());
 
     let shot_dir = tempfile::tempdir().unwrap();
     std::fs::write(shot_dir.path().join("2026-11-26_12.00.00.png"), b"\x89PNG").unwrap();
     std::fs::write(shot_dir.path().join("notes.txt"), b"ignore").unwrap();
+    let oversize = shot_dir.path().join("huge.png");
+    {
+        let f_huge = std::fs::File::create(&oversize).unwrap();
+        f_huge
+            .set_len(crate::screenshots::MAX_IMAGE_BYTES + 1)
+            .unwrap();
+    }
+    #[cfg(unix)]
+    {
+        let outside = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(outside.path(), b"\x89PNGsecret").unwrap();
+        std::os::unix::fs::symlink(outside.path(), shot_dir.path().join("linked.png")).unwrap();
+        assert!(crate::screenshots::read_screenshot_in_dir(shot_dir.path(), "linked.png").is_err());
+
+        // P0-R1: Ancestor symlink swap (`instances/<id>` -> `/outside` containing real `screenshots/secret.png`) MUST be rejected!
+        let fake_data_root = tempfile::tempdir().unwrap();
+        let real_inst_shots = fake_data_root
+            .path()
+            .join("instances")
+            .join("inst_ok")
+            .join("screenshots");
+        std::fs::create_dir_all(&real_inst_shots).unwrap();
+        std::fs::write(real_inst_shots.join("ok.png"), b"\x89PNGok").unwrap();
+        assert!(crate::screenshots::read_screenshot_under_root(
+            fake_data_root.path(),
+            &["instances", "inst_ok", "screenshots"],
+            "ok.png"
+        )
+        .is_ok());
+
+        let outside_inst = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(outside_inst.path().join("screenshots")).unwrap();
+        std::fs::write(
+            outside_inst.path().join("screenshots").join("secret.png"),
+            b"\x89PNGleak",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            outside_inst.path(),
+            fake_data_root.path().join("instances").join("inst_link"),
+        )
+        .unwrap();
+        assert!(crate::screenshots::read_screenshot_under_root(
+            fake_data_root.path(),
+            &["instances", "inst_link", "screenshots"],
+            "secret.png"
+        )
+        .is_err());
+    }
     let shots = crate::screenshots::list_screenshots_in_dir(shot_dir.path()).unwrap();
-    assert_eq!(shots.len(), 1);
-    assert_eq!(shots[0].file_name, "2026-11-26_12.00.00.png");
+    assert_eq!(shots.len(), 2);
     let data_url =
         crate::screenshots::read_screenshot_in_dir(shot_dir.path(), "2026-11-26_12.00.00.png")
             .unwrap();
     assert!(data_url.starts_with("data:image/png;base64,"));
+    assert!(crate::screenshots::read_screenshot_in_dir(shot_dir.path(), "huge.png").is_err());
     assert!(crate::screenshots::read_screenshot_in_dir(shot_dir.path(), "../secret.png").is_err());
     assert!(crate::screenshots::read_screenshot_in_dir(shot_dir.path(), "notes.txt").is_err());
 }
@@ -365,7 +461,7 @@ async fn http_l3_and_ai_cards_share_the_desktop_snapshot_and_single_use_resolver
         CancellationToken::new(),
     ));
     assert!(futures_util::poll!(&mut feedback).is_pending());
-    let snapshot = dmc_pending_approvals(f.state());
+    let snapshot = dmc_pending_approvals(f.app.handle().clone(), f.state());
     assert_eq!(snapshot.l3.len(), 1);
     assert_eq!(snapshot.l3[0].channel, "local_http_api");
     assert_eq!(snapshot.l3[0].fixed_timeout_secs, 60);
@@ -395,7 +491,7 @@ async fn http_l3_and_ai_cards_share_the_desktop_snapshot_and_single_use_resolver
         !dmc_resolve_ai_feedback(f.state(), "fb".into(), FeedbackDecision::Denied, None).unwrap()
     );
     assert_eq!(
-        serde_json::to_value(dmc_pending_approvals(f.state())).unwrap(),
+        serde_json::to_value(dmc_pending_approvals(f.app.handle().clone(), f.state())).unwrap(),
         json!({"l3":[], "ai_feedback":[]})
     );
 }
@@ -494,6 +590,9 @@ async fn lagged_webview_recovers_pending_l3_and_signals_state_loss() {
     let mut approval = Box::pin(bridge.approval_hub().request_approval(L3ApprovalRequest {
         channel: DispatchChannel::DesktopUi,
         command: "instance.delete".into(),
+        origin_session_id: None,
+        origin_turn_id: None,
+        require_typed_confirmation: true,
         target_summary: "test".into(),
         risk_summary: "test".into(),
         fixed_timeout_secs: 60,
@@ -592,6 +691,17 @@ fn tauri_ipc_checks_main_window_capabilities_and_camel_case_arguments() {
         args
     )
     .is_err());
+    for command in [
+        "dmc_pick_path",
+        "dmc_apply_picked_data_root",
+        "dmc_confirm_close",
+    ] {
+        assert!(invoke(&other, local_url, command, json!({})).is_err());
+        assert!(invoke(&main, "https://example.invalid", command, json!({})).is_err());
+    }
+    for command in ["plugin:dialog|open", "plugin:dialog|save"] {
+        assert!(invoke(&main, local_url, command, json!({})).is_err());
+    }
     assert!(invoke(&main, local_url, "unregistered", json!({})).is_err());
 }
 
@@ -645,3 +755,313 @@ async fn all_seven_topics_reach_the_tauri_event_listener_in_order() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn dropped_files_consume_one_time_tickets_and_require_l3_approval() {
+    let f = Fixture::new();
+    let root = f.instance().await;
+    let drops = f._tmp.path().join("os_drops");
+    fs::create_dir_all(&drops).unwrap();
+    let mod_jar = drops.join("lithium.jar");
+    let unauth_jar = drops.join("unauth.jar");
+    let shader_zip = drops.join("complementary.zip");
+    fs::write(&mod_jar, b"PK\x03\x04lithium").unwrap();
+    fs::write(&unauth_jar, b"PK\x03\x04unauth").unwrap();
+    fs::write(&shader_zip, b"PK\x03\x04shader").unwrap();
+
+    // Unauthorized path must be rejected with SandboxViolation before L3.
+    let rejected = crate::dropped_files::dmc_import_dropped_files(
+        f.state(),
+        "test".into(),
+        "mods".into(),
+        vec![mod_jar.to_string_lossy().into_owned()],
+    )
+    .await;
+    assert!(!rejected.ok);
+    assert_eq!(rejected.error.unwrap().code, ErrorCode::SandboxViolation);
+
+    // Authorize mod_jar & shader_zip (NOT unauth_jar).
+    f.state()
+        .record_dropped_paths(&[mod_jar.clone(), shader_zip.clone()]);
+
+    // Mixed authorized + unauthorized batch must fail closed WITHOUT consuming mod_jar's ticket.
+    let mixed = crate::dropped_files::dmc_import_dropped_files(
+        f.state(),
+        "test".into(),
+        "mods".into(),
+        vec![
+            mod_jar.to_string_lossy().into_owned(),
+            unauth_jar.to_string_lossy().into_owned(),
+        ],
+    )
+    .await;
+    assert!(!mixed.ok);
+    assert_eq!(mixed.error.unwrap().code, ErrorCode::SandboxViolation);
+
+    // Authorized mod import MUST pause on L3 60s human confirmation (P0-2) and consume the ticket.
+    let mut events = f.state().bridge.core().events().subscribe();
+    let mut import_fut = Box::pin(crate::dropped_files::dmc_import_dropped_files(
+        f.state(),
+        "test".into(),
+        "mods".into(),
+        vec![mod_jar.to_string_lossy().into_owned()],
+    ));
+    tokio::select! {
+        early = &mut import_fut => panic!("dropped mod import bypassed L3: {early:?}"),
+        ev = tokio::time::timeout(Duration::from_secs(5), events.recv()) => {
+            assert_eq!(ev.unwrap().unwrap().topic, TOPIC_DESKTOP_L3_APPROVAL_REQUESTED);
+        }
+    }
+    let pending = dmc_pending_approvals(f.app.handle().clone(), f.state());
+    assert_eq!(pending.l3.len(), 1);
+    assert_eq!(pending.l3[0].command, "content.import_local");
+    assert!(pending.l3[0].target_summary.ends_with("lithium.jar"));
+    assert!(!pending.l3[0].target_summary.contains("drop_staging"));
+    assert!(dmc_resolve_l3_approval(
+        f.state(),
+        pending.l3[0].request_id.clone(),
+        L3Decision::Approved
+    )
+    .unwrap());
+    let imported = import_fut.await;
+    assert!(imported.ok);
+    let payload = imported.result.unwrap();
+    assert_eq!(payload["imported"], json!(["lithium.jar"]));
+    assert_eq!(payload["mutation_rev"], 1);
+    assert!(root.join("mods/lithium.jar").is_file());
+
+    // Replaying the consumed mod_jar ticket without a new OS drop MUST fail closed (P1-11).
+    let replay = crate::dropped_files::dmc_import_dropped_files(
+        f.state(),
+        "test".into(),
+        "mods".into(),
+        vec![mod_jar.to_string_lossy().into_owned()],
+    )
+    .await;
+    assert!(!replay.ok);
+    assert_eq!(replay.error.unwrap().code, ErrorCode::SandboxViolation);
+
+    // L3 denial on shader_zip must abort import without writing to shaderpacks/.
+    let mut shader_fut = Box::pin(crate::dropped_files::dmc_import_dropped_files(
+        f.state(),
+        "test".into(),
+        "shaderpacks".into(),
+        vec![shader_zip.to_string_lossy().into_owned()],
+    ));
+    tokio::select! {
+        early = &mut shader_fut => panic!("dropped shader import bypassed L3: {early:?}"),
+        ev = tokio::time::timeout(Duration::from_secs(5), events.recv()) => {
+            assert_eq!(ev.unwrap().unwrap().topic, TOPIC_DESKTOP_L3_APPROVAL_REQUESTED);
+        }
+    }
+    let pending = dmc_pending_approvals(f.app.handle().clone(), f.state());
+    assert!(dmc_resolve_l3_approval(
+        f.state(),
+        pending.l3[0].request_id.clone(),
+        L3Decision::Denied
+    )
+    .unwrap());
+    let denied = shader_fut.await;
+    assert!(!denied.ok);
+    assert_eq!(denied.error.unwrap().code, ErrorCode::ApprovalDenied);
+    assert!(!root.join("shaderpacks/complementary.zip").exists());
+}
+
+#[tokio::test]
+async fn dropped_modpack_shares_staged_copy_across_inspect_and_requires_l3() {
+    let f = Fixture::new();
+    let drops = f._tmp.path().join("packs");
+    fs::create_dir_all(&drops).unwrap();
+    let pack_path = drops.join("demo.mrpack");
+    {
+        let file = fs::File::create(&pack_path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default();
+        zip.start_file("modrinth.index.json", opts).unwrap();
+        zip.write_all(
+            json!({
+                "formatVersion": 1,
+                "game": "minecraft",
+                "versionId": "1.0.0",
+                "name": "StagedPack",
+                "dependencies": { "minecraft": "1.21.1" },
+                "files": []
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+        zip.start_file("overrides/config/pack.txt", opts).unwrap();
+        zip.write_all(b"trusted-v1").unwrap();
+        zip.finish().unwrap();
+    }
+
+    f.state()
+        .record_dropped_paths(std::slice::from_ref(&pack_path));
+    let preview = crate::dropped_files::dmc_inspect_dropped_modpack(
+        f.state(),
+        pack_path.to_string_lossy().into_owned(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(preview.name, "StagedPack");
+
+    // Mutate/replace the source path on disk AFTER inspect: import must still require L3
+    // and never read untrusted replacement bytes or allow a second reuse.
+    let replacement = drops.join("evil.mrpack");
+    fs::write(&replacement, b"corrupted-not-a-zip").unwrap();
+    fs::rename(&replacement, &pack_path).unwrap();
+
+    let mut events = f.state().bridge.core().events().subscribe();
+    let mut import_fut = Box::pin(crate::dropped_files::dmc_import_dropped_modpack(
+        f.state(),
+        pack_path.to_string_lossy().into_owned(),
+        Some("StagedPack".into()),
+        Some("pack_call_1".into()),
+    ));
+    tokio::select! {
+        early = &mut import_fut => panic!("dropped modpack import bypassed L3: {early:?}"),
+        ev = tokio::time::timeout(Duration::from_secs(5), events.recv()) => {
+            assert_eq!(ev.unwrap().unwrap().topic, TOPIC_DESKTOP_L3_APPROVAL_REQUESTED);
+        }
+    }
+    let pending = dmc_pending_approvals(f.app.handle().clone(), f.state());
+    assert_eq!(pending.l3.len(), 1);
+    assert_eq!(pending.l3[0].command, "instance.import");
+    assert!(pending.l3[0].target_summary.ends_with("demo.mrpack"));
+    assert!(!pending.l3[0].target_summary.contains("drop_staging"));
+    assert!(dmc_resolve_l3_approval(
+        f.state(),
+        pending.l3[0].request_id.clone(),
+        L3Decision::Denied
+    )
+    .unwrap());
+    let denied = import_fut.await;
+    assert_eq!(denied.error.unwrap().code, ErrorCode::ApprovalDenied);
+
+    // Ticket was consumed on import attempt; reusing it again fails with SandboxViolation.
+    let second = crate::dropped_files::dmc_import_dropped_modpack(
+        f.state(),
+        pack_path.to_string_lossy().into_owned(),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(second.error.unwrap().code, ErrorCode::SandboxViolation);
+}
+
+#[test]
+fn call_guard_uses_generation_identity_and_never_removes_newer_call() {
+    let f = Fixture::new();
+    let in_flight = &f.state().in_flight;
+    let tok1 = CancellationToken::new();
+    let guard1 = register_call_guard(in_flight, Some("shared_id".into()), &tok1).unwrap();
+    // 模拟 dmc_cancel_call 先移除了 tok1（尚未 cancel），新调用立即以相同 call_id 登记 tok2。
+    let removed = in_flight.lock().unwrap().remove("shared_id").unwrap();
+    let tok2 = CancellationToken::new();
+    let guard2 = register_call_guard(in_flight, Some("shared_id".into()), &tok2).unwrap();
+    // 此时 tok1 与 tok2 均未取消，旧 guard1 释放绝不能误删新调用 tok2！
+    assert!(!tok1.is_cancelled() && !tok2.is_cancelled());
+    drop(guard1);
+    assert!(in_flight.lock().unwrap().contains_key("shared_id"));
+    // 即便两者同时被取消，旧 guard 也不得影响新条目；只有 guard2 释放才清除映射。
+    removed.token.cancel();
+    tok2.cancel();
+    drop(guard2);
+    assert!(!in_flight.lock().unwrap().contains_key("shared_id"));
+}
+
+#[test]
+fn drop_tickets_normalize_enforce_ttl_evict_lru_and_reject_in_place_mutation() {
+    let f = Fixture::new();
+    let store = &f.state().drop_tickets;
+    let dir = f._tmp.path().join("mods");
+    fs::create_dir_all(&dir).unwrap();
+    let t0 = Instant::now();
+
+    let batch: Vec<PathBuf> = (0..48)
+        .map(|i| {
+            let p = dir.join(format!("mod_{i}.jar"));
+            fs::write(&p, format!("jar-{i}")).unwrap();
+            p
+        })
+        .collect();
+    store.record_dropped_paths_at(&batch, t0);
+    assert_eq!(store.len_at(t0), 48);
+    let dotted = f._tmp.path().join(".").join("mods").join("mod_0.jar");
+    assert!(store.has_valid_ticket_at(&dotted, t0));
+
+    // Re-recording lexical alias refreshes LRU without duplicating.
+    store.record_dropped_paths_at(&[dotted], t0 + Duration::from_secs(1));
+    assert_eq!(store.len_at(t0 + Duration::from_secs(1)), 48);
+
+    // Push 255 new files so total exceeds MAX_DROPPED_TICKETS (256): mod_0 stays, mod_1 is evicted.
+    let more: Vec<PathBuf> = (100..355)
+        .map(|i| {
+            let p = dir.join(format!("extra_{i}.jar"));
+            fs::write(&p, format!("extra-{i}")).unwrap();
+            p
+        })
+        .collect();
+    let t1 = t0 + Duration::from_secs(2);
+    store.record_dropped_paths_at(&more, t1);
+    assert_eq!(store.len_at(t1), crate::drop_tickets::MAX_DROPPED_TICKETS);
+    assert!(store.has_valid_ticket_at(&batch[0], t1));
+    assert!(!store.has_valid_ticket_at(&batch[1], t1));
+
+    // In-place mutation of mod_0's bytes invalidates staging.
+    fs::write(&batch[0], "tampered-longer-bytes").unwrap();
+    let consumed = store.consume_one(&batch[0]).unwrap();
+    assert!(consumed.materialize(store.staging_root()).is_err());
+
+    // P1-R1: Concurrent stage_for_inspect + consume_one -> materialize never corrupts cursor or deletes active stage dir.
+    let race_file = dir.join("concurrent_mod.jar");
+    let expected_bytes = Arc::new(vec![0x5Au8; 256 * 1024]);
+    fs::write(&race_file, expected_bytes.as_slice()).unwrap();
+    store.record_dropped_paths_at(std::slice::from_ref(&race_file), t1);
+    let mut handles = Vec::new();
+    for i in 0..6 {
+        let s = Arc::clone(store);
+        let p = race_file.clone();
+        let expected = Arc::clone(&expected_bytes);
+        handles.push(std::thread::spawn(move || {
+            if i == 3 {
+                let ticket = s.consume_one(&p).unwrap();
+                let g = ticket.materialize(s.staging_root()).unwrap();
+                assert_eq!(fs::read(&g.staged_path).unwrap(), *expected);
+                Some(g)
+            } else {
+                s.stage_for_inspect(&p).ok().inspect(|g| {
+                    assert_eq!(fs::read(&g.staged_path).unwrap(), *expected);
+                })
+            }
+        }));
+    }
+    let guards: Vec<_> = handles
+        .into_iter()
+        .filter_map(|h| h.join().unwrap())
+        .collect();
+    assert!(!guards.is_empty());
+    for g in &guards {
+        assert_eq!(fs::read(&g.staged_path).unwrap(), *expected_bytes);
+    }
+    drop(guards);
+
+    // TTL sweeper cleans up expired staged copies on disk without needing a new drop.
+    let staged_exp = dir.join("expire_me.jar");
+    fs::write(&staged_exp, b"ephemeral-staged").unwrap();
+    store.record_dropped_paths_at(std::slice::from_ref(&staged_exp), t1);
+    let inspect_guard = store.stage_for_inspect(&staged_exp).unwrap();
+    let staged_disk_path = inspect_guard.staged_path.clone();
+    drop(inspect_guard);
+    assert!(staged_disk_path.exists());
+
+    // TTL expiration clears all remaining tickets and deletes their staged directories.
+    let expired = t1 + crate::drop_tickets::DROP_TICKET_TTL + Duration::from_secs(1);
+    store.sweep_expired_at(expired);
+    assert!(!staged_disk_path.exists());
+    assert_eq!(store.len_at(expired), 0);
+}
+
+#[path = "lifecycle_tests.rs"]
+mod lifecycle_tests;

@@ -49,6 +49,7 @@ impl DownloadStage {
         root: &Path,
         manifest: &SnapshotManifest,
         preflight: &RollbackPreflight,
+        cancel: CancellationToken,
     ) -> DmcResult<Option<DownloadStage>> {
         if preflight.downloadable_from_remote.is_empty() {
             return Ok(None);
@@ -91,7 +92,7 @@ impl DownloadStage {
                 Ulid::new().to_string(),
                 "snapshot rollback",
                 jobs.into_values().collect(),
-                CancellationToken::new(),
+                cancel,
             )
             .await?;
         Ok(Some(stage))

@@ -18,10 +18,28 @@ interface LoadedSkin {
   scale: number;
 }
 
+const PNG_DATA_URL_PREFIX = "data:image/png;base64,";
+const PNG_DATA_URL_RE = /^data:image\/png;base64,[A-Za-z0-9+/=]+$/;
+const MAX_SKIN_BYTES = 128 * 1024;
+const MAX_PNG_DATA_URL_LEN = 176_000;
+
+function decodedBytes(base64: string): number {
+  const pad = base64.endsWith("==") ? 2 : base64.endsWith("=") ? 1 : 0;
+  return Math.max(0, Math.floor((base64.length * 3) / 4) - pad);
+}
+
 function imageUrl(candidate?: string): string | undefined {
   if (!candidate) return undefined;
+  const trimmed = candidate.trim();
+  if (
+    trimmed.length <= MAX_PNG_DATA_URL_LEN
+    && PNG_DATA_URL_RE.test(trimmed)
+    && decodedBytes(trimmed.slice(PNG_DATA_URL_PREFIX.length)) <= MAX_SKIN_BYTES
+  ) {
+    return trimmed;
+  }
   try {
-    const url = new URL(candidate);
+    const url = new URL(trimmed);
     if ((url.protocol === "https:" || url.protocol === "http:") && !url.username && !url.password) {
       if (url.protocol === "http:" && url.hostname.toLowerCase() === "textures.minecraft.net") {
         url.protocol = "https:";

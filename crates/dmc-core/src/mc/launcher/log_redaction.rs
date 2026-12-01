@@ -3,7 +3,8 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use aho_corasick::{AhoCorasick, MatchKind};
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::sync::mpsc;
 
 use crate::security::{RedactionExit, Redactor};
 
@@ -19,7 +20,7 @@ pub(crate) enum GameLogRedactor {
 }
 
 impl GameLogRedactor {
-    fn redact<'a>(&self, text: &'a str) -> Cow<'a, str> {
+    pub(super) fn redact<'a>(&self, text: &'a str) -> Cow<'a, str> {
         match self {
             Self::Shared(redactor) => redactor.redact_for_exit_cow(RedactionExit::GameLog, text),
             Self::Callback(redact) => Cow::Owned(redact(text)),
@@ -27,42 +28,73 @@ impl GameLogRedactor {
     }
 }
 
-/// 仅对全局规则尚未覆盖的额外凭据构造备用匹配器。
-pub(super) fn build_unregistered_secret_matcher(
-    secrets_to_scrub: Vec<String>,
-    redactor: &GameLogRedactor,
-) -> Option<(AhoCorasick, Vec<&'static str>)> {
-    let mut filtered: Vec<String> = secrets_to_scrub
-        .into_iter()
-        .filter(|s| !s.is_empty() && redactor.redact(s).contains(s.as_str()))
-        .collect();
-    if filtered.is_empty() {
-        return None;
+const MAX_LINE: usize = 64 * 1024;
+pub(super) const OVERSIZED: &str = "<REDACTED:oversized_line>";
+
+impl GameLogRedactor {
+    /// Keep the live shared dictionary available to both pipes, including launch-only tokens.
+    pub(super) fn pipe_dictionary(&self, extra: &[String]) -> Arc<Redactor> {
+        let dictionary = match self {
+            Self::Shared(shared) => shared.clone(),
+            Self::Callback(_) => Arc::new(Redactor::with_home("")),
+        };
+        let tokens: Vec<_> = extra.iter().map(|s| ("mc_token", s.as_str())).collect();
+        dictionary.register_batch(&tokens);
+        dictionary
     }
-    filtered.sort_by_key(|s| std::cmp::Reverse(s.len()));
-    filtered.dedup();
-    let replacements = vec!["<REDACTED:mc_token>"; filtered.len()];
-    let ac = AhoCorasick::builder()
-        .match_kind(MatchKind::LeftmostLongest)
-        .build(&filtered)
-        .ok()?;
-    Some((ac, replacements))
 }
 
-/// 清洗管道中的完整行，无替换时把原有字符串交给批处理队列。
-pub(super) fn scrub_line(
-    raw: String,
-    extra_matcher: Option<&(AhoCorasick, Vec<&'static str>)>,
-    redactor: &GameLogRedactor,
-) -> String {
-    let line = redactor.redact(&raw);
-    match extra_matcher {
-        Some((ac, replacements)) if ac.is_match(line.as_bytes()) => {
-            ac.replace_all(&line, replacements)
+/// Each pipe has its own undecided byte suffix. Decode and split only decided, masked bytes.
+pub(super) async fn pipe_reader_lossy<R: AsyncRead + Unpin>(
+    mut reader: R,
+    tx: mpsc::Sender<String>,
+    dictionary: Arc<Redactor>,
+) {
+    let mut chunk = [0; 16 * 1024];
+    let mut pending = Vec::new();
+    let mut masked = Vec::new();
+    let mut line = Vec::new();
+    let mut oversized = false;
+    loop {
+        let n = match reader.read(&mut chunk).await {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return,
+        };
+        pending.extend_from_slice(&chunk[..n]);
+        masked.clear();
+        let consumed = dictionary.replace_registered_prefix(&pending, n == 0, &mut masked);
+        pending.drain(..consumed);
+        for piece in masked.split_inclusive(|b| *b == b'\n') {
+            let body = piece.strip_suffix(b"\n").unwrap_or(piece);
+            if line.len() + body.len() > MAX_LINE {
+                oversized = true;
+                line.clear();
+            }
+            if !oversized {
+                line.extend_from_slice(body);
+            }
+            if piece.ends_with(b"\n") {
+                if tx.send(decode_line(&line, oversized)).await.is_err() {
+                    return;
+                }
+                line.clear();
+                oversized = false;
+            }
         }
-        _ => match line {
-            Cow::Borrowed(_) => raw,
-            Cow::Owned(clean) => clean,
-        },
+        if n == 0 {
+            if oversized || !line.is_empty() {
+                let _ = tx.send(decode_line(&line, oversized)).await;
+            }
+            return;
+        }
+    }
+}
+
+fn decode_line(bytes: &[u8], oversized: bool) -> String {
+    if oversized {
+        OVERSIZED.to_owned()
+    } else {
+        String::from_utf8_lossy(bytes.strip_suffix(b"\r").unwrap_or(bytes)).into_owned()
     }
 }

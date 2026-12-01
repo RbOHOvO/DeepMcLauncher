@@ -5,56 +5,72 @@
 
 #[path = "handlers_install_content.rs"]
 mod content_ops;
+#[path = "handlers_export.rs"]
+mod export_ops;
 #[path = "handlers_import.rs"]
 mod import_ops;
 #[path = "handlers_java.rs"]
 mod java_ops;
+#[path = "handlers_loader_change.rs"]
+mod loader_change_ops;
+#[path = "loader_install.rs"]
+mod loader_install;
+#[path = "loader_resolve.rs"]
+mod loader_resolve;
 #[path = "mirror_select.rs"]
 mod mirror_select;
 #[path = "pool_metadata.rs"]
 mod pool_metadata;
 
+/// 下载缺失库并执行 Forge / NeoForge 安装器处理器。
+pub(super) use loader_install::download_core_and_run_processors;
+/// 解析加载器补丁与已验证安装器路径。
+pub(in crate::commands) use loader_resolve::{
+    resolve_loader_patch, resolve_loader_patch_with_installer,
+};
 /// 检查当前 Minecraft 下载源状态。
-pub(super) use mirror_select::ensure_mc_mirror;
+use mirror_select::ensure_mc_mirror;
 /// 读取或下载已校验的游戏版本详情清单。
-pub(super) use pool_metadata::{load_or_download_version_json, read_cached_version};
+pub(super) use pool_metadata::{
+    load_asset_index, load_launch_version, load_or_download_version_json,
+};
 
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use ulid::Ulid;
 
 use crate::app::meta_cache::MetaCache;
-use crate::java::HostPlatform;
 use crate::mc::{
-    filter_neoforge_versions, parse_forge_promotions_versions, FabricLoader, ForgeLoader,
-    NeoForgeLoader, QuiltLoader, RuleContext, SharedPool, VanillaLoader, VersionManifestV2,
-    FABRIC_META_BASE_URL, FORGE_MAVEN_BASE_URL, MOJANG_VERSION_MANIFEST_V2_URL,
-    NEOFORGE_MAVEN_BASE_URL, QUILT_META_BASE_URL,
+    filter_neoforge_versions, parse_forge_promotions_versions, ForgeLoader, NeoForgeLoader,
+    SharedPool, VanillaLoader, VersionManifestV2, FORGE_MAVEN_BASE_URL,
+    MOJANG_VERSION_MANIFEST_V2_URL, NEOFORGE_MAVEN_BASE_URL,
 };
 use crate::net::DEFAULT_BMCLAPI_BASE_URL;
 use crate::storage::locks::validate_version_segment;
-use crate::types::{
-    AssetKind, InstanceConfig, LoaderInstallRequest, LoaderKind, LoaderLibrary, LoaderProfilePatch,
-    LoaderVersion,
-};
-use crate::{DmcResult, ModLoader};
+use crate::types::{AssetKind, LoaderKind, LoaderVersion};
+use crate::DmcResult;
 
 use super::schema::result;
 use super::schema_gui::{InstallInstanceParams, ListLoaderVersions, ListMcVersions};
 use super::{check_cancel, Invocation};
+use loader_resolve::select_loader;
 use mirror_select::with_mc_mirror;
-use pool_metadata::load_asset_index;
 
 const MANIFEST_CACHE_TTL: Duration = Duration::from_secs(600);
 const LOADER_CACHE_TTL: Duration = Duration::from_secs(600);
 
-/// 市场查询与单包模组安装命令。
-pub(super) use content_ops::{get_project, install_mod, list_project_versions};
-/// 本地整合包导入命令。
-pub(super) use import_ops::import_instance;
+/// 市场查询与单包模组/资源安装命令。
+pub(super) use content_ops::{
+    get_project, install_content, install_mod, list_project_versions, verify_downloaded_hashes,
+};
+/// 正式实例导出整合包命令。
+pub(super) use export_ops::export_instance;
+/// 本地整合包导入与失败回滚辅助。
+pub(super) use import_ops::{import_instance, import_instance_authorized, rollback_failed_import};
 /// Java 管理及启动脚本命令。
 pub(super) use java_ops::{install_java, match_java, mc_export_script};
+/// 已安装版本原地变更加载器命令。
+pub(super) use loader_change_ops::mc_change_loader;
 
 /// 拉取 Mojang 版本清单（遵循当前镜像优先级，带二级缓存与单飞合并，镜像全关时仍守住 `PAUSED_NO_MIRROR`）。
 pub(super) async fn mc_list_versions(ctx: Invocation<'_>, p: ListMcVersions) -> DmcResult<Value> {
@@ -127,31 +143,21 @@ pub(super) async fn mc_list_loader_versions(
             result(filter_neoforge_versions(&all_versions, &p.mc_version))
         }
         LoaderKind::Forge => {
-            let key = format!("loader_raw:forge:{scope}");
+            let key = "loader_raw:forge:official";
             let core_fetch = core.clone();
             let raw_json: String = core
                 .meta_cache()
                 .get_or_fetch_json(
                     core.db_opt(),
-                    &key,
+                    key,
                     LOADER_CACHE_TTL,
                     p.force_refresh,
                     &ctx.cancel,
                     |body: &String| !body.is_empty(),
                     move |leader_cancel| async move {
                         let http = core_fetch.net_client().current_http();
-                        let bmcl = DEFAULT_BMCLAPI_BASE_URL.trim_end_matches('/');
-                        with_mc_mirror(core_fetch.mirrors(), &leader_cancel, |snap| {
-                            let base = if snap.mirror.id() == "bmclapi" {
-                                format!("{bmcl}/maven")
-                            } else {
-                                FORGE_MAVEN_BASE_URL.to_owned()
-                            };
-                            let loader = ForgeLoader::with_base_url(http.clone(), base);
-                            let cancel = leader_cancel.clone();
-                            Some(async move { loader.fetch_promotions_json(&cancel).await })
-                        })
-                        .await
+                        let loader = ForgeLoader::with_base_url(http, FORGE_MAVEN_BASE_URL);
+                        loader.fetch_promotions_json(&leader_cancel).await
                     },
                 )
                 .await?;
@@ -199,41 +205,52 @@ pub(super) async fn mc_install_instance(
     p: InstallInstanceParams,
 ) -> DmcResult<Value> {
     check_cancel(&ctx.cancel)?;
-    let instance = ctx.core().load_instance(&p.instance_id)?;
+    let _install_guard = ctx.core().begin_instance_install(&p.instance_id)?;
+    mc_install_instance_inner(ctx, p).await
+}
+
+/// 在调用方已持有单实例安装守卫时执行核心与加载器安装（供 `mc.install_instance` 与 `instance.import` 复用）。
+pub(super) async fn mc_install_instance_inner(
+    ctx: Invocation<'_>,
+    p: InstallInstanceParams,
+) -> DmcResult<Value> {
+    mc_install_instance_with_label(ctx, p, "mc.install_instance").await
+}
+
+/// 同 `mc_install_instance_inner`，允许自定义任务中心进度标签（如 `mc.change_loader` / `mc.verify_instance`）。
+pub(super) async fn mc_install_instance_with_label(
+    ctx: Invocation<'_>,
+    p: InstallInstanceParams,
+    progress_label: &str,
+) -> DmcResult<Value> {
+    check_cancel(&ctx.cancel)?;
+    let (instance, inst_fp) = ctx
+        .core()
+        .load_instance_with_fingerprint_async(&p.instance_id)
+        .await?;
     let game = &instance.game;
     validate_version_segment(&game.mc_version)?;
     let pool = SharedPool::from_data_root(&ctx.core().paths()?.data_root);
     ensure_mc_mirror(ctx.core().mirrors())?;
     let version = load_or_download_version_json(&ctx, &pool, &game.mc_version).await?;
     let asset_index = load_asset_index(&ctx, &pool, &version).await?;
-    let (extra_libs, companion_mods, _) = resolve_loader_patch(&ctx, &instance, &pool).await?;
+    let force_online_reverify = progress_label == "mc.verify_instance";
+    let (extra_libs, companion_mods, _, installer_path) =
+        resolve_loader_patch_with_installer(&ctx, &instance, &pool, force_online_reverify).await?;
 
-    let mut missing = pool
-        .collect_missing_files_async(
-            version.clone(),
-            extra_libs,
-            asset_index.filter(|_| p.download_assets),
-            RuleContext::for_platform(HostPlatform::current()),
-            false,
-        )
-        .await?;
-    // 索引只能经由清单读取、校验和发布流程写入。
-    missing.retain(|file| file.asset_kind != AssetKind::Manifest);
-    let (downloaded_files, downloaded_bytes) = if missing.is_empty() {
-        (0usize, 0u64)
-    } else {
-        let report = ctx
-            .core()
-            .downloader()
-            .download_batch(
-                format!("install_{}", Ulid::new()),
-                "mc.install_instance",
-                missing,
-                ctx.cancel.clone(),
-            )
-            .await?;
-        (report.completed_files, report.total_bytes)
-    };
+    let (downloaded_files, downloaded_bytes) = download_core_and_run_processors(
+        &ctx,
+        &instance,
+        &inst_fp,
+        false,
+        &version,
+        &pool,
+        extra_libs,
+        asset_index.filter(|_| p.download_assets),
+        installer_path,
+        progress_label,
+    )
+    .await?;
 
     Ok(json!({
         "instance_id": instance.id,
@@ -282,85 +299,4 @@ async fn fetch_manifest_with_mirrors_opts(
             },
         )
         .await
-}
-
-/// 解析当前游戏加载器所需的补丁与伴生模组。
-pub(in crate::commands) async fn resolve_loader_patch(
-    ctx: &Invocation<'_>,
-    instance: &InstanceConfig,
-    pool: &SharedPool,
-) -> DmcResult<(Vec<LoaderLibrary>, Vec<String>, Option<LoaderProfilePatch>)> {
-    let game = &instance.game;
-    if game.loader == LoaderKind::Vanilla {
-        return Ok((Vec::new(), Vec::new(), None));
-    }
-    validate_version_segment(&game.loader_version)?;
-    let http = ctx.core().net_client().current_http();
-    let req = LoaderInstallRequest {
-        mc_version: game.mc_version.clone(),
-        loader_version: game.loader_version.clone(),
-        pool_dir: pool.pool_root().to_owned(),
-        // 四种内置加载器仅解析元数据，实际 JVM 由启动或脚本导出阶段匹配。
-        java_path: None,
-    };
-    let cancel = &ctx.cancel;
-    let req = &req;
-    let patch = with_mc_mirror(ctx.core().mirrors(), cancel, |snap| {
-        let loader = select_loader(game.loader, &http, snap.mirror.id())?;
-        Some(async move { loader.install_profile(req, cancel.clone()).await })
-    })
-    .await?;
-    for library in &patch.libraries {
-        pool.loader_library_path(&library.path)?;
-    }
-    Ok((
-        patch.libraries.clone(),
-        patch.recommended_companion_mods.clone(),
-        Some(patch),
-    ))
-}
-
-fn select_loader(
-    kind: LoaderKind,
-    http: &reqwest::Client,
-    mirror: &str,
-) -> Option<Box<dyn ModLoader>> {
-    let use_bmclapi = mirror == "bmclapi";
-    if use_bmclapi && kind == LoaderKind::Quilt {
-        return None;
-    }
-    Some(build_loader(kind, http.clone(), use_bmclapi))
-}
-
-fn build_loader(kind: LoaderKind, http: reqwest::Client, use_bmclapi: bool) -> Box<dyn ModLoader> {
-    let bmcl = DEFAULT_BMCLAPI_BASE_URL.trim_end_matches('/');
-    match kind {
-        LoaderKind::Vanilla => unreachable!(),
-        LoaderKind::Fabric => Box::new(FabricLoader::with_base_url(
-            http,
-            if use_bmclapi {
-                format!("{bmcl}/fabric-meta")
-            } else {
-                FABRIC_META_BASE_URL.to_owned()
-            },
-            false,
-        )),
-        LoaderKind::NeoForge => Box::new(NeoForgeLoader::with_base_url(
-            http,
-            if use_bmclapi {
-                format!("{bmcl}/maven")
-            } else {
-                NEOFORGE_MAVEN_BASE_URL.to_owned()
-            },
-        )),
-        LoaderKind::Forge => Box::new(ForgeLoader::with_base_url(
-            http,
-            if use_bmclapi {
-                format!("{bmcl}/maven")
-            } else {
-                FORGE_MAVEN_BASE_URL.to_owned()
-            },
-        )),
-        LoaderKind::Quilt => Box::new(QuiltLoader::with_base_url(http, QUILT_META_BASE_URL)),
-    }
 }

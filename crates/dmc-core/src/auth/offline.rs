@@ -6,6 +6,8 @@
 use std::path::PathBuf;
 
 use async_trait::async_trait;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
@@ -81,6 +83,38 @@ pub fn offline_uuid(username: &str) -> Uuid {
     uuid::Builder::from_md5_bytes(md5::digest(bytes.as_bytes())).into_uuid()
 }
 
+/// 离线账号自定义皮肤 PNG 原始字节上限（128 KiB）。
+pub const MAX_OFFLINE_SKIN_BYTES: usize = 128 * 1024;
+const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+
+/// 校验离线账号自定义皮肤 Data URL（须为 `data:image/png;base64,...`，解码后 `<= 131_072` 字节且含 PNG 文件头）。
+pub fn validate_offline_skin_data_url(raw: &str) -> DmcResult<String> {
+    let trimmed = raw.trim();
+    let payload = trimmed
+        .strip_prefix("data:image/png;base64,")
+        .ok_or_else(|| {
+            DmcError::invalid_params("离线皮肤必须为 data:image/png;base64,... 格式。")
+        })?;
+    let max_b64_len = MAX_OFFLINE_SKIN_BYTES.div_ceil(3) * 4;
+    if payload.is_empty()
+        || payload.len() > max_b64_len
+        || payload.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(DmcError::invalid_params(
+            "离线皮肤 PNG 体积超过 128 KiB 上限或 Base64 格式无效。",
+        ));
+    }
+    let decoded = BASE64_STANDARD
+        .decode(payload)
+        .map_err(|_| DmcError::invalid_params("离线皮肤 Base64 解码失败。"))?;
+    if decoded.len() > MAX_OFFLINE_SKIN_BYTES || !decoded.starts_with(PNG_MAGIC) {
+        return Err(DmcError::invalid_params(
+            "离线皮肤必须是 128 KiB 以内的合法 PNG 图像。",
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
 fn validate_name(username: &str) -> DmcResult<()> {
     if username.trim().is_empty() || username.chars().any(char::is_control) {
         Err(DmcError::auth_failed("请输入有效的离线玩家名。"))
@@ -116,6 +150,8 @@ impl AuthProvider for OfflineAuthProvider {
             uuid: uuid.simple().to_string(),
             access_token: "0".to_owned(),
             user_type: "legacy".to_owned(),
+            xuid: None,
+            client_id: None,
             extra_jvm_args: Vec::new(),
         })
     }

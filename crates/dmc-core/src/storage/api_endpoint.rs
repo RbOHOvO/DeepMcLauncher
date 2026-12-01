@@ -47,6 +47,40 @@ impl fmt::Debug for ApiEndpointInfo {
     }
 }
 
+/// Private discovery record. Older publishers omit the optional process birth timestamp.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiEndpoint {
+    #[serde(flatten)]
+    pub info: ApiEndpointInfo,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_birth_ns: Option<u64>,
+}
+
+impl ApiEndpoint {
+    /// Returns false only for a definitely dead owner. Ambiguity and reuse fail closed.
+    pub fn owner_is_live(&self) -> DmcResult<bool> {
+        use crate::mc::launcher::process_identity::{observe_process, ProcessIdentity};
+        match observe_process(self.info.pid) {
+            ProcessIdentity::Gone => Ok(false),
+            ProcessIdentity::Started(ns)
+                if self
+                    .process_birth_ns
+                    .is_none_or(|birth| Some(birth) == u64::try_from(ns).ok()) =>
+            {
+                Ok(true)
+            }
+            _ => Err(DmcError::conflict(
+                "Cannot verify the recorded desktop process identity",
+            )),
+        }
+    }
+}
+
+/// Stable local identity for comparing canonical roots without disclosing a user path.
+pub fn data_root_identity(root: &Path) -> DmcResult<[u8; 32]> {
+    Ok(Sha256::digest(root.canonicalize()?.as_os_str().as_encoded_bytes()).into())
+}
+
 /// 生成 32 字节系统随机口令，编码为 64 位小写十六进制字符串。
 pub fn generate_api_token() -> String {
     let mut bytes = [0; 32];
@@ -56,7 +90,13 @@ pub fn generate_api_token() -> String {
 
 /// 在持有应用排他锁的桌面进程中原子发布 `run/api.json`。
 pub fn write_api_endpoint(app_dir: &Path, info: &ApiEndpointInfo) -> DmcResult<PathBuf> {
-    let bytes = serde_json::to_vec(info)?;
+    let process_birth_ns =
+        crate::mc::launcher::process_identity::query_proc_start_time_ns(info.pid)
+            .and_then(|ns| u64::try_from(ns).ok());
+    let bytes = serde_json::to_vec(&ApiEndpoint {
+        info: info.clone(),
+        process_birth_ns,
+    })?;
     let _guard = endpoint_lock()?;
     check_size(&bytes)?;
     ensure_tree(app_dir, &["run"])?;
@@ -78,6 +118,11 @@ pub fn write_api_endpoint(app_dir: &Path, info: &ApiEndpointInfo) -> DmcResult<P
 
 /// 读取私有端点文件，文件不存在时返回空。
 pub fn read_api_endpoint(app_dir: &Path) -> DmcResult<Option<ApiEndpointInfo>> {
+    Ok(read_api_endpoint_record(app_dir)?.map(|record| record.info))
+}
+
+/// Read both legacy discovery fields and the kernel process birth timestamp atomically.
+pub fn read_api_endpoint_record(app_dir: &Path) -> DmcResult<Option<ApiEndpoint>> {
     match run_dir(app_dir) {
         Ok(run) => read_endpoint(&run, app_dir),
         Err(err) if err.code == ErrorCode::NotFound => Ok(None),
@@ -93,7 +138,7 @@ pub fn remove_api_endpoint_if_pid(app_dir: &Path, pid: u32) -> DmcResult<()> {
         Err(err) if err.code == ErrorCode::NotFound => return Ok(()),
         Err(err) => return Err(err),
     };
-    if read_endpoint(&run, app_dir)?.is_some_and(|info| info.pid == pid) {
+    if read_endpoint(&run, app_dir)?.is_some_and(|record| record.info.pid == pid) {
         run.unlink(ENDPOINT_FILENAME)?;
     }
     Ok(())
@@ -109,7 +154,7 @@ fn run_dir(app_dir: &Path) -> DmcResult<MetadataDir> {
     Rc::new(MetadataDir::open(app_dir)?).child("run")
 }
 
-fn read_endpoint(run: &MetadataDir, app_dir: &Path) -> DmcResult<Option<ApiEndpointInfo>> {
+fn read_endpoint(run: &MetadataDir, app_dir: &Path) -> DmcResult<Option<ApiEndpoint>> {
     let before = match fs::symlink_metadata(app_dir.join("run").join(ENDPOINT_FILENAME)) {
         Ok(meta) => meta,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),

@@ -30,10 +30,11 @@ pub struct InstanceListOutcome {
 }
 
 impl InstanceStore {
-    /// 应用启动时恢复未运行实例的存档覆盖；异常日志留给实例维护入口处理。
-    pub(crate) fn recover_save_restores_on_open(&self) -> DmcResult<()> {
+    /// Recover saves and ordinary journals on idle instances, retaining ambiguous changes for review.
+    pub(crate) fn recover_journals_on_open(&self) -> DmcResult<()> {
         use crate::mc::saves::{recover_pending_save_restore, SAVE_RESTORE_JOURNAL};
         use crate::storage::InstanceLockManager;
+        let trash = crate::storage::TrashStore::new(self.paths.clone(), self.db.clone());
         let base = self.base()?;
         for entry in fs::read_dir(self.paths.instances_dir())? {
             let entry = entry?;
@@ -44,24 +45,37 @@ impl InstanceStore {
             let Ok(instance) = base.child(id) else {
                 continue;
             };
-            let Some(_guard) = InstanceLockManager.try_acquire(id)? else {
+            let Some(_guard) = InstanceLockManager.try_acquire(id, &self.db)? else {
                 continue;
             };
-            match instance
-                .child(".dmc")
-                .and_then(|meta| meta.has_file(SAVE_RESTORE_JOURNAL))
-            {
+            match instance.child(".dmc").and_then(|meta| {
+                Ok(meta.has_file(SAVE_RESTORE_JOURNAL)? || meta.has_file("pending_op.json")?)
+            }) {
                 Ok(false) => continue,
                 Err(err) if err.code == ErrorCode::NotFound => continue,
                 Err(err) => {
-                    tracing::warn!(instance_id = id, code = %err.code, "Save restore recovery deferred");
+                    tracing::warn!(instance_id = id, code = %err.code, "Instance journal recovery deferred");
                     continue;
                 }
                 Ok(true) => {}
             }
-            if self.db.list_active_for_instance(id)?.is_empty() {
-                if let Err(err) = recover_pending_save_restore(&entry.path()) {
-                    tracing::warn!(instance_id = id, code = %err.code, "Save restore recovery deferred");
+            if self.db.require_shared_idle(id, false).is_ok()
+                && self.db.list_active_for_instance(id)?.is_empty()
+            {
+                let result = (|| -> DmcResult<()> {
+                    recover_pending_save_restore(&entry.path())?;
+                    if crate::storage::pending_op::read_pending_op(&entry.path())?
+                        .is_some_and(|op| op.op_kind == super::journal::KIND)
+                    {
+                        self.recover_instance_config_sync(id)?;
+                        return Ok(());
+                    }
+                    let _trash = trash.lock()?;
+                    crate::storage::pending_op::recover(&entry.path(), &trash)?;
+                    Ok(())
+                })();
+                if let Err(err) = result {
+                    tracing::warn!(instance_id = id, code = %err.code, "Instance journal recovery deferred");
                 }
             }
         }

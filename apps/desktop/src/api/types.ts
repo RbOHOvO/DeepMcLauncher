@@ -1,4 +1,11 @@
-/** Rust 序列化的桌面命令、配置、版本与运行时数据契约。 */
+/** 桌面命令协议的公共类型入口，集中导出以保持调用方的导入路径稳定。 */
+export type PickPathKind = "modpack_file" | "java_executable" | "directory" | "crash_zip_save";
+export interface PickedPathResult {
+  path: string;
+  ticket_id?: string;
+}
+export type DesktopCloseAction = "cancel_and_exit" | "continue_in_background";
+
 export type ErrorCode =
   | "INVALID_PARAMS" | "NOT_FOUND" | "PROCESS_NOT_FOUND" | "NETWORK_ERROR"
   | "HASH_MISMATCH" | "DISK_FULL" | "AUTH_FAILED" | "CREDENTIALS_INSECURE_PERMISSIONS"
@@ -12,6 +19,7 @@ export interface DmcError {
   message: string;
   retryable: boolean;
   hint?: string;
+  rolled_back?: boolean;
 }
 
 export interface CallResponse<T = unknown> {
@@ -84,9 +92,16 @@ export interface AccountRecord {
   updated_at: string;
 }
 
+export interface MicrosoftAuthStatus {
+  configured: boolean;
+  source: "config" | "env" | "builtin" | "none";
+  custom_client_id?: string | null;
+}
+
 export interface AccountList {
   accounts: AccountRecord[];
   default_account_id: string | null;
+  microsoft_auth?: MicrosoftAuthStatus;
 }
 
 export interface AppConfig {
@@ -96,6 +111,9 @@ export interface AppConfig {
   network: NetworkSettings;
   accounts: AccountRecord[];
   default_account_id?: string;
+  ms_client_id?: string;
+  default_memory_mb?: number;
+  update_feed_url?: string;
   ai_enabled: boolean;
   ai_profiles: AiProfileMeta[];
   ui: UiSettings;
@@ -112,7 +130,7 @@ export interface GameSpec {
 export interface RuntimeSpec {
   java_mode: "auto" | "custom";
   java_path: string;
-  memory_mode: "auto" | "fixed";
+  memory_mode: "global" | "auto" | "fixed";
   max_memory_mb: number;
   extra_jvm_args: string[];
   window_width: number;
@@ -120,7 +138,9 @@ export interface RuntimeSpec {
   fullscreen: boolean;
   window_title: string;
   quick_play_server: string;
-  launcher_behavior: "keep" | "minimize" | "hide";
+  /** Current core settings use launcher_behavior; accept after_launch on version records as well. */
+  launcher_behavior?: "keep" | "minimize" | "hide";
+  after_launch?: "keep" | "minimize" | "hide";
 }
 
 export interface InstanceRecord {
@@ -139,6 +159,10 @@ export interface InstanceRecord {
   stats: { play_time_sec: number; last_played_at?: string };
 }
 
+export type NetworkConfigPatch = {
+  [K in keyof NetworkSettings]?: NetworkSettings[K] | null;
+};
+
 export interface JavaRuntime {
   path: string;
   major_version: number;
@@ -156,6 +180,27 @@ export interface LaunchHandle {
   started_at: number;
 }
 
+export type SuggestedActionKind =
+  | "increase_heap" | "tune_jvm_arguments" | "auto_select_java" | "install_missing_dependency"
+  | "upgrade_loader" | "disable_older_mod" | "trash_and_redownload" | "check_mod_compatibility"
+  | "update_gpu_driver" | "add_first_thread_argument" | "use_rosetta_java" | "close_duplicate_game"
+  | "restore_save_backup" | "open_config" | "restore_snapshot" | "check_native_driver";
+
+export interface SuggestedAction { kind: SuggestedActionKind; label_zh: string }
+
+export interface CrashFinding {
+  rule_id: string; title: string; summary_zh: string; detail_zh: string;
+  evidence: string[]; suggested_actions: SuggestedAction[]; extracted?: Record<string, string>;
+}
+
+export interface CrashReport {
+  summary_zh: string;
+  findings: CrashFinding[];
+  suspect_mods: {
+    mod_id: string; file_name: string; confidence_label: string; hit_count: number; matched_frames: string[];
+  }[];
+}
+
 export type InstanceSubdirKind =
   | "root" | "mods" | "config" | "saves" | "logs" | "crash_reports"
   | "screenshots" | "resource_packs" | "shader_packs";
@@ -167,20 +212,104 @@ export interface DiskSpace {
   trash_bytes: number;
 }
 
-export interface ZhModSearchHit {
-  modrinth_slug: string | null;
-  curseforge_id: number | null;
-  mcmod_id: number | null;
-  en_name: string;
-  zh_name: string;
-  aliases: string;
-  updated_at: string;
-  score: number;
+export type * from "./marketTypes";
+
+export interface SaveSummary {
+  name: string;
+  rel_path: string;
+  size_bytes: number;
+  modified_at: number | null;
+  has_level_dat: boolean;
+  has_session_lock: boolean;
+  level_name?: string | null;
+  game_type?: number | null;
+  hardcore?: boolean;
+  allow_commands?: boolean;
+  seed?: string | null;
+  version_name?: string | null;
+  icon_data_url?: string | null;
+}
+
+export type LocalResourceKind = "mods" | "resource_packs" | "shader_packs";
+
+export interface ImportLocalContentResult {
+  imported: string[];
+  replaced: string[];
+  skipped: string[];
+  mutation_rev: number;
+}
+
+export interface ExternalMcVersion {
+  version_id: string;
+  version_dir?: string;
+  mc_version: string;
+  loader: LoaderKind;
+  loader_version: string;
+  isolated: boolean;
+  mods_count: number;
+  saves_count: number;
+  has_config: boolean;
+  has_resourcepacks: boolean;
+  has_shaderpacks: boolean;
+}
+
+export interface ExternalMcScanResult {
+  mc_dir: string;
+  versions: ExternalMcVersion[];
+}
+
+export interface ExternalMcImportResult {
+  instance_id: string;
+  name: string;
+  mc_version: string;
+  loader: LoaderKind;
+  loader_version: string;
+  copied_files: number;
+  downloaded_core_files: number;
+}
+
+export type ModpackExportFormat = "mrpack" | "zip";
+
+export interface ExportModpackReport {
+  instance_id: string;
+  output_path: string;
+  format: ModpackExportFormat;
+  file_count: number;
+  total_bytes: number;
+}
+
+export type * from "./inspectionTypes";
+
+export interface VerifyInstanceResult {
+  instance_id: string;
+  verified_ok: boolean;
+  repaired_files: number;
+  repaired_bytes: number;
+  required_java_major: number;
+}
+
+export interface CreateShortcutResult {
+  instance_id: string;
+  shortcut_path: string;
+  platform: string;
+}
+
+export interface AppUpdateCheckResult {
+  current_version: string;
+  latest_version: string;
+  update_available: boolean;
+  published_at?: string | null;
+  changelog?: string | null;
+  download_url?: string | null;
+  sha256?: string | null;
+  release_page_url?: string | null;
+  deferred_by_running_game: boolean;
+  source: string;
 }
 
 export type {
   AiStreamDeltaEvent, AppCapabilitiesEvent, DesktopAiFeedbackEvent, DesktopL3ApprovalEvent,
-  DmcEventEnvelope, DmcEventTopic, FeedbackDecision, L3Decision, McLogBatch,
-  McProcessStateEvent, PendingApprovalsSnapshot, RunState, TaskProgressBatch, TaskProgressItem,
-  TurnSnapshotRef,
+  CloseGuardRequest, DmcEventEnvelope, DmcEventTopic, FeedbackDecision, LaunchStage, L3Decision, McLaunchStageEvent, McLogBatch,
+  McProcessStateEvent, PendingApprovalsSnapshot, RunState, TaskProgressBatch, TaskProgressItem, TurnSnapshotRef,
 } from "./eventTypes";
+export type { ActiveRunRecord, ActiveTasksSnapshot } from "./eventTypes";

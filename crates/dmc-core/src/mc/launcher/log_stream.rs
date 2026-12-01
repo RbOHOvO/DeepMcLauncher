@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::fs::{File, OpenOptions};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader, BufWriter};
+use tokio::io::{AsyncWriteExt, BufWriter};
 use tokio::process::{Child, ChildStderr, ChildStdout};
 use tokio::sync::{mpsc, oneshot, Mutex};
 use tokio::time::Instant;
@@ -17,19 +17,16 @@ use tokio::time::Instant;
 /// 游戏日志自定义脱敏回调。
 pub use super::log_redaction::LogRedactorFn;
 
-use super::log_redaction::{build_unregistered_secret_matcher, scrub_line, GameLogRedactor};
+use super::log_redaction::{pipe_reader_lossy, GameLogRedactor, OVERSIZED};
 use super::{send_force_kill, send_graceful_terminate, ManagedProcessEntry, RunLifecycleHook};
 use crate::events::{
-    EventBus, McLogBatch, McProcessStateEvent, TOPIC_MC_LOG_BATCH, TOPIC_MC_PROCESS_STATE,
+    EventBus, LaunchStage, McLogBatch, McProcessStateEvent, TOPIC_MC_LOG_BATCH,
+    TOPIC_MC_PROCESS_STATE,
 };
 use crate::types::RunState;
 
 const LOG_BATCH_INTERVAL: Duration = Duration::from_millis(50);
 const LOG_BATCH_MAX_LINES: usize = 200;
-// 单行日志硬上限 64 KiB：超限无换行时整行丢弃并输出 `<REDACTED:oversized_line>`，
-// 既防刷屏爆内存，也防止跨 64 KiB 边界截断的凭据逃过脱敏匹配（INV-04）。
-const MAX_LOG_LINE_BYTES: usize = 64 * 1024;
-const OVERSIZED_LINE_PLACEHOLDER: &str = "<REDACTED:oversized_line>";
 // 主进程退出后的管道排空上限：防止孙进程继承 stdout/stderr 写端导致管道永不 EOF 而卡死 `active_runs`。
 const POST_EXIT_PIPE_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 
@@ -39,8 +36,7 @@ pub(super) struct LogSupervisorParams {
     pub(super) run_id: String,
     /// 实例标识。
     pub(super) instance_id: String,
-    /// 子进程 PID。
-    pub(super) pid: u32,
+    pub(super) clone_id: Option<String>,
     /// 被托管的子进程。
     pub(super) child: Child,
     /// 标准输出管道。
@@ -61,89 +57,8 @@ pub(super) struct LogSupervisorParams {
     pub(super) hook: Arc<dyn RunLifecycleHook>,
     /// 受控停机通知。
     pub(super) kill_rx: oneshot::Receiver<Duration>,
-}
-
-/// 按原始字节逐行读取管道并做 `from_utf8_lossy` 容错解码（兼容 Windows GBK 模组日志不中断）。
-///
-/// 任意无 `\n` 超过 64 KiB 的超长行会零分配持续排空至 `\n`/EOF，随后整行替换为
-/// `<REDACTED:oversized_line>`，避免截断边界泄露敏感凭据。
-async fn pipe_reader_lossy<R: AsyncRead + Unpin>(reader: R, tx: mpsc::Sender<String>) {
-    let mut buf_reader = BufReader::with_capacity(16 * 1024, reader);
-    let mut line_buf: Vec<u8> = Vec::with_capacity(512);
-
-    loop {
-        line_buf.clear();
-        let mut hit_newline = false;
-        let mut eof = false;
-        let mut oversized = false;
-
-        loop {
-            let available = match buf_reader.fill_buf().await {
-                Ok([]) => {
-                    eof = true;
-                    break;
-                }
-                Ok(chunk) => chunk,
-                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => {
-                    eof = true;
-                    break;
-                }
-            };
-
-            if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
-                if !oversized && line_buf.len() + nl_pos <= MAX_LOG_LINE_BYTES {
-                    line_buf.extend_from_slice(&available[..nl_pos]);
-                } else {
-                    line_buf.clear();
-                    oversized = true;
-                }
-                buf_reader.consume(nl_pos + 1);
-                hit_newline = true;
-                break;
-            } else {
-                let avail_len = available.len();
-                if !oversized && line_buf.len() + avail_len <= MAX_LOG_LINE_BYTES {
-                    line_buf.extend_from_slice(available);
-                } else {
-                    line_buf.clear();
-                    oversized = true;
-                }
-                buf_reader.consume(avail_len);
-            }
-        }
-
-        if oversized {
-            if tx
-                .send(OVERSIZED_LINE_PLACEHOLDER.to_string())
-                .await
-                .is_err()
-            {
-                break;
-            }
-            if eof {
-                break;
-            }
-            continue;
-        }
-
-        if eof && line_buf.is_empty() {
-            break;
-        }
-
-        if line_buf.last() == Some(&b'\r') {
-            line_buf.pop();
-        }
-
-        let decoded = String::from_utf8_lossy(&line_buf).into_owned();
-        if tx.send(decoded).await.is_err() {
-            break;
-        }
-
-        if eof && !hit_newline {
-            break;
-        }
-    }
+    /// 正式实例的窗口就绪兜底时间；副本不探测。
+    pub(super) ready_deadline: Option<Instant>,
 }
 
 /// 启动后台看门狗：并发读取并脱敏 stdout/stderr、50ms 批刷盘推送事件、非阻塞处理停机宽限期并有序落盘退出态。
@@ -151,7 +66,7 @@ pub(super) fn spawn_log_and_exit_supervisor(params: LogSupervisorParams) {
     let LogSupervisorParams {
         run_id,
         instance_id,
-        pid,
+        clone_id,
         mut child,
         stdout,
         stderr,
@@ -162,21 +77,21 @@ pub(super) fn spawn_log_and_exit_supervisor(params: LogSupervisorParams) {
         active_map,
         hook,
         mut kill_rx,
+        mut ready_deadline,
     } = params;
 
     let (line_tx, mut line_rx) = mpsc::channel::<String>(1024);
 
+    let dictionary = redactor.pipe_dictionary(&secrets_to_scrub);
     if let Some(out) = stdout {
         let tx = line_tx.clone();
-        tokio::spawn(pipe_reader_lossy(out, tx));
+        tokio::spawn(pipe_reader_lossy(out, tx, dictionary.clone()));
     }
     if let Some(err) = stderr {
         let tx = line_tx.clone();
-        tokio::spawn(pipe_reader_lossy(err, tx));
+        tokio::spawn(pipe_reader_lossy(err, tx, dictionary));
     }
     drop(line_tx);
-
-    let extra_matcher = build_unregistered_secret_matcher(secrets_to_scrub, &redactor);
 
     tokio::spawn(async move {
         let mut file = OpenOptions::new()
@@ -208,10 +123,17 @@ pub(super) fn spawn_log_and_exit_supervisor(params: LogSupervisorParams) {
                 maybe_line = line_rx.recv(), if !log_closed => {
                     match maybe_line {
                         Some(raw_line) => {
-                            let scrubbed = if raw_line == OVERSIZED_LINE_PLACEHOLDER {
+                            if ready_deadline.is_some() && has_window_ready_marker(&raw_line) {
+                                ready_deadline = None;
+                                publish_window_ready_if_running(&mut child, &events, &instance_id, &run_id);
+                            }
+                            let scrubbed = if raw_line == OVERSIZED {
                                 raw_line
                             } else {
-                                scrub_line(raw_line, extra_matcher.as_ref(), &redactor)
+                                match redactor.redact(&raw_line) {
+                                    std::borrow::Cow::Borrowed(_) => raw_line,
+                                    std::borrow::Cow::Owned(clean) => clean,
+                                }
                             };
                             if let Some(ref mut writer) = file {
                                 let _ = writer.write_all(scrubbed.as_bytes()).await;
@@ -219,36 +141,41 @@ pub(super) fn spawn_log_and_exit_supervisor(params: LogSupervisorParams) {
                             }
                             batch.push(scrubbed);
                             if batch.len() >= LOG_BATCH_MAX_LINES {
-                                flush_log_batch(&events, &run_id, &mut seq, &mut batch, &mut file).await;
+                                flush_log_batch(&events, &run_id, clone_id.as_deref(), &mut seq, &mut batch, &mut file).await;
                             }
                         }
                         None => {
                             log_closed = true;
-                            flush_log_batch(&events, &run_id, &mut seq, &mut batch, &mut file).await;
+                            flush_log_batch(&events, &run_id, clone_id.as_deref(), &mut seq, &mut batch, &mut file).await;
                         }
                     }
                 }
                 _ = ticker.tick(), if !batch.is_empty() => {
-                    flush_log_batch(&events, &run_id, &mut seq, &mut batch, &mut file).await;
+                    flush_log_batch(&events, &run_id, clone_id.as_deref(), &mut seq, &mut batch, &mut file).await;
                 }
                 status_res = child.wait(), if !child_exited => {
                     exit_code = status_res.ok().and_then(|s| s.code());
                     child_exited = true;
                     kill_deadline = None;
+                    ready_deadline = None;
                     if !log_closed {
                         post_exit_drain_deadline = Some(Instant::now() + POST_EXIT_PIPE_DRAIN_TIMEOUT);
                     }
                 }
+                _ = sleep_until_opt(ready_deadline), if ready_deadline.is_some() => {
+                    ready_deadline = None;
+                    publish_window_ready_if_running(&mut child, &events, &instance_id, &run_id);
+                }
                 Ok(grace) = &mut kill_rx, if !stop_requested && !child_exited => {
                     // 非阻塞优雅停机：仅发终止信号并登记强杀截止时间，宽限期内继续抽干日志并实时响应提前退出。
                     stop_requested = true;
-                    send_graceful_terminate(pid);
+                    ready_deadline = None;
+                    send_graceful_terminate(&mut child);
                     kill_deadline = Some(Instant::now() + grace);
                 }
                 _ = sleep_until_opt(kill_deadline), if kill_deadline.is_some() && !child_exited => {
                     kill_deadline = None;
-                    send_force_kill(pid);
-                    let _ = child.start_kill();
+                    send_force_kill(&mut child);
                 }
                 _ = sleep_until_opt(post_exit_drain_deadline), if post_exit_drain_deadline.is_some() && !log_closed => {
                     break;
@@ -256,7 +183,15 @@ pub(super) fn spawn_log_and_exit_supervisor(params: LogSupervisorParams) {
             }
         }
 
-        flush_log_batch(&events, &run_id, &mut seq, &mut batch, &mut file).await;
+        flush_log_batch(
+            &events,
+            &run_id,
+            clone_id.as_deref(),
+            &mut seq,
+            &mut batch,
+            &mut file,
+        )
+        .await;
         drop(line_rx);
 
         // 严格顺序：必须先调 `hook.on_exited_with_stop` 把 `EXITED`、退出码与受控停机标记落盘，
@@ -275,18 +210,66 @@ pub(super) fn spawn_log_and_exit_supervisor(params: LogSupervisorParams) {
             let mut active = active_map.lock().await;
             active.remove(&run_id);
         }
+        if let Some(game_dir) = log_file
+            .parent()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+        {
+            let gd = game_dir.to_path_buf();
+            let rid = run_id.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                super::natives::cleanup_isolated_natives_dir(&gd, &rid);
+            })
+            .await;
+        }
 
         events.publish_typed(
             TOPIC_MC_PROCESS_STATE,
             &McProcessStateEvent {
                 run_id,
                 instance_id,
+                clone_id,
+                stop_reason: Some(
+                    if stop_requested {
+                        "user_stop"
+                    } else if exit_code == Some(0) {
+                        "normal_exit"
+                    } else {
+                        "crash"
+                    }
+                    .into(),
+                ),
                 state: RunState::Exited,
                 exit_code,
                 message: None,
             },
         );
     });
+}
+
+fn has_window_ready_marker(line: &str) -> bool {
+    let line = line.to_ascii_lowercase();
+    [
+        "backend library: lwjgl",
+        "sound engine started",
+        "openal initialized",
+        "created: ",
+        "setting user:",
+    ]
+    .iter()
+    .any(|marker| line.contains(marker))
+}
+
+fn publish_window_ready_if_running(
+    child: &mut Child,
+    events: &EventBus,
+    instance_id: &str,
+    run_id: &str,
+) {
+    // 日志或计时器与退出同时就绪时，先确认 JVM 仍存活。
+    if matches!(child.try_wait(), Ok(None)) {
+        events.publish_launch_stage(instance_id, Some(run_id), LaunchStage::WindowReady);
+    }
 }
 
 async fn sleep_until_opt(deadline: Option<Instant>) {
@@ -299,6 +282,7 @@ async fn sleep_until_opt(deadline: Option<Instant>) {
 async fn flush_log_batch(
     events: &EventBus,
     run_id: &str,
+    clone_id: Option<&str>,
     seq: &mut u64,
     batch: &mut Vec<String>,
     file: &mut Option<BufWriter<File>>,
@@ -309,11 +293,16 @@ async fn flush_log_batch(
     if batch.is_empty() {
         return;
     }
+    if events.receiver_count() == 0 {
+        batch.clear();
+        return;
+    }
     *seq += 1;
-    let lines = std::mem::take(batch);
+    let lines = std::mem::replace(batch, Vec::with_capacity(LOG_BATCH_MAX_LINES));
     events.publish_typed(
         TOPIC_MC_LOG_BATCH,
         &McLogBatch {
+            clone_id: clone_id.map(str::to_owned),
             run_id: run_id.to_string(),
             seq: *seq,
             dropped_frames: 0,

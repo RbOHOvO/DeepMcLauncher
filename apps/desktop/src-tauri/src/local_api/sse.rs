@@ -1,25 +1,34 @@
 //! 为本机 CLI 筛选事件，慢订阅者按有界队列合并预览帧。
 
 use super::{failure, LocalApiState};
+use axum::body::{Body, Bytes};
 use axum::extract::{rejection::QueryRejection, Query, State};
-use axum::http::StatusCode;
-use axum::response::{
-    sse::{Event, KeepAlive, Sse},
-    IntoResponse, Response,
-};
+use axum::http::{header, StatusCode};
+use axum::response::{IntoResponse, Response};
 use dmc_core::{
     DmcError, DmcEventEnvelope, EventBus, TOPIC_MC_LOG_BATCH, TOPIC_TASK_PROGRESS_BATCH,
 };
 use futures_util::stream;
-use serde::Deserialize;
-use serde_json::json;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::{BTreeSet, VecDeque};
 use std::convert::Infallible;
+use std::sync::Arc;
 use tokio::sync::broadcast::{
     error::{RecvError, TryRecvError},
     Receiver,
 };
+use tokio::time::{timeout_at, Duration, Instant};
 use tokio_util::sync::CancellationToken;
+
+const KEEP_ALIVE: Duration = Duration::from_secs(15);
+
+#[derive(Serialize)]
+struct DroppedEventFrame<'a> {
+    topic: &'a str,
+    payload: &'a Value,
+    dropped_frames: u64,
+}
 
 #[derive(Default, Deserialize)]
 pub(super) struct EventQuery {
@@ -48,44 +57,56 @@ pub(super) async fn events(
         .filter(|topic| !topic.is_empty())
         .map(str::to_owned)
         .collect();
-    let frames = stream::unfold(
-        EventFrames {
-            rx: state.dispatcher.core().events().subscribe(),
-            shutdown: state.shutdown,
-            topics,
-            pending: VecDeque::new(),
-            dropped: 0,
-        },
-        |mut frames| async move {
-            let frame = frames.next().await?;
-            Some((Ok::<_, Infallible>(frame), frames))
+    let frames = EventFrames {
+        rx: state.dispatcher.core().events().subscribe(),
+        shutdown: state.shutdown,
+        topics,
+        pending: VecDeque::new(),
+        dropped: 0,
+    };
+    let body = stream::unfold(
+        (frames, Instant::now() + KEEP_ALIVE),
+        |(mut frames, deadline)| async move {
+            let bytes = frames.next_before(deadline).await?;
+            Some((
+                Ok::<_, Infallible>(bytes),
+                (frames, Instant::now() + KEEP_ALIVE),
+            ))
         },
     );
-    Sse::new(frames)
-        .keep_alive(KeepAlive::default())
+    (
+        [
+            (header::CONTENT_TYPE, "text/event-stream"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        Body::from_stream(body),
+    )
         .into_response()
 }
 
 struct EventFrames {
-    rx: Receiver<DmcEventEnvelope>,
+    rx: Receiver<Arc<DmcEventEnvelope>>,
     shutdown: CancellationToken,
     topics: BTreeSet<String>,
-    pending: VecDeque<DmcEventEnvelope>,
+    pending: VecDeque<Arc<DmcEventEnvelope>>,
     dropped: u64,
 }
 
 impl EventFrames {
-    async fn next(&mut self) -> Option<Event> {
+    async fn next_before(&mut self, deadline: Instant) -> Option<Bytes> {
+        match timeout_at(deadline, self.next()).await {
+            Ok(frame) => frame,
+            Err(_) => Some(Bytes::from_static(b":\n\n")),
+        }
+    }
+
+    async fn next(&mut self) -> Option<Bytes> {
         loop {
             if self.shutdown.is_cancelled() {
                 return None;
             }
             if let Some(event) = self.pending.pop_front() {
-                let mut frame = json!(event);
-                if self.dropped > 0 {
-                    frame["dropped_frames"] = json!(std::mem::take(&mut self.dropped));
-                }
-                return Some(Event::default().data(frame.to_string()));
+                return Some(self.encode(&event));
             }
             let received = tokio::select! {
                 biased;
@@ -93,7 +114,7 @@ impl EventFrames {
                 res = self.rx.recv() => res,
             };
             match received {
-                Ok(event) if self.matches(&event) => self.pending.push_back(event),
+                Ok(event) if self.matches(&event) => return Some(self.encode(&event)),
                 Ok(_) => {}
                 Err(RecvError::Lagged(skipped)) => {
                     self.dropped = self.dropped.saturating_add(skipped);
@@ -102,6 +123,31 @@ impl EventFrames {
                 Err(RecvError::Closed) => return None,
             }
         }
+    }
+
+    fn encode(&mut self, event: &DmcEventEnvelope) -> Bytes {
+        // Compact JSON escapes CR/LF inside every string, including topic names and object keys.
+        // Serialize directly into the wire frame so the HTTP body can take ownership of it.
+        let mut frame = Vec::with_capacity(256);
+        frame.extend_from_slice(b"data: ");
+        let encoded = if self.dropped == 0 {
+            serde_json::to_writer(&mut frame, event)
+        } else {
+            let DmcEventEnvelope { topic, payload } = event;
+            serde_json::to_writer(
+                &mut frame,
+                &DroppedEventFrame {
+                    topic,
+                    payload,
+                    dropped_frames: std::mem::take(&mut self.dropped),
+                },
+            )
+        };
+        if encoded.is_err() {
+            return Bytes::from_static(b"data: {}\n\n");
+        }
+        frame.extend_from_slice(b"\n\n");
+        Bytes::from(frame)
     }
 
     fn matches(&self, event: &DmcEventEnvelope) -> bool {
@@ -137,5 +183,35 @@ impl EventFrames {
                 Err(TryRecvError::Empty | TryRecvError::Closed) => break,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn idle_heartbeat_and_json_frame_boundaries() {
+        let (tx, rx) = tokio::sync::broadcast::channel(1);
+        let mut frames = EventFrames {
+            rx,
+            shutdown: CancellationToken::new(),
+            topics: BTreeSet::new(),
+            pending: VecDeque::new(),
+            dropped: 0,
+        };
+        assert_eq!(frames.next_before(Instant::now()).await.unwrap(), ":\n\n");
+        let event = DmcEventEnvelope::new(
+            TOPIC_MC_LOG_BATCH,
+            serde_json::json!({"lines": ["first\r\n\ndata: next", "末行"]}),
+        );
+        let expected = format!("data: {}\n\n", serde_json::to_string(&event).unwrap());
+        tx.send(Arc::new(event)).unwrap();
+        assert_eq!(
+            frames.next_before(Instant::now()).await.unwrap().as_ref(),
+            expected.as_bytes()
+        );
+        drop(tx);
+        assert!(frames.next_before(Instant::now()).await.is_none());
     }
 }

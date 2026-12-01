@@ -12,6 +12,11 @@ commands.allow = [
   "dmc_open_external_url",
   "dmc_inspect_dropped_modpack",
   "dmc_import_dropped_modpack",
+  "dmc_import_dropped_files",
+  "dmc_pick_path",
+  "dmc_apply_picked_data_root",
+  "dmc_confirm_close",
   "dmc_list_screenshots",
   "dmc_read_screenshot",
+  "dmc_set_theme_icon",
 ]

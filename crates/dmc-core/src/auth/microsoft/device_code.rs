@@ -10,7 +10,8 @@ use tokio::time::{sleep, timeout_at, Instant};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use super::token_chain::{oauth_error, OAuthError, OAuthToken};
+use super::token_chain::OAuthToken;
+use super::token_errors::{oauth_error, OAuthError};
 use super::{MicrosoftAuthProvider, MicrosoftLoginOutcome, SCOPE};
 use crate::auth::{cancellable, json, secure_endpoint, send};
 use crate::error::{DmcError, DmcResult};

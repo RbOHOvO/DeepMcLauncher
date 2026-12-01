@@ -65,6 +65,15 @@ pub struct ParsedModDependency {
     pub target_mod_id: String,
     pub kind: String,
     pub version_range: String,
+    /// 同条依赖的可替代候选模组 ID（满足其中任一即可，如 Quilt `depends` 任选数组）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alternatives: Vec<String>,
+    /// 条件豁免模组 ID（其中任一已安装时跳过本条依赖，如 Quilt `unless`）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unless: Vec<String>,
+    /// Accepted version predicates for each Quilt exemption. Older records allow any version.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub unless_ranges: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 /// 从模组 JAR 中解析出的单个 Mod 身份、别名（`provides`）与依赖列表（M2 体检器使用）。

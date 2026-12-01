@@ -18,12 +18,15 @@ pub(crate) mod dir_handle;
 pub mod hash;
 /// 正式实例及其配置事务。
 pub mod instances;
+pub(crate) mod launch_trust;
 /// 应用写者与实例锁。
 pub mod locks;
 /// 绑定目录句柄和安全文件打开。
 pub(crate) mod metadata_dir;
 /// 双根目录和持久化路径。
 pub mod paths;
+mod pending_op;
+mod run_leases;
 /// 轻快照配置的归档预算。
 pub(crate) mod snapshot_budget;
 /// 轻快照、回滚预检与防半残恢复。
@@ -52,7 +55,9 @@ pub use instances::{
     compute_toml_fingerprint, BrokenInstanceDiagnostic, InstanceListOutcome, InstanceStore,
 };
 /// 应用写者和实例锁接口。
-pub use locks::{validate_id, AppLock, InstanceLockManager};
+pub use locks::{validate_id, AppLock, InstallRegistry, InstanceInstallGuard, InstanceLockManager};
+/// 拒绝跟随软链或重解析点的只读普通文件句柄打开器。
+pub use metadata_dir::open_regular_nofollow as open_regular_file_nofollow;
 /// 应用目录与数据根路径。
 pub use paths::FsPaths;
 
@@ -72,8 +77,9 @@ pub use workspace::*;
 mod m2_storage;
 
 /// 隔离副本复用的句柄绑定 I/O 和回收区事务。
-pub(crate) mod clone_io {
-    use std::fs::{File, Metadata};
+/// 副本文件受控读写与句柄绑定替换助手。
+pub mod clone_io {
+    use std::fs::File;
     use std::path::Path;
     use std::rc::Rc;
 
@@ -90,9 +96,7 @@ pub(crate) mod clone_io {
     }
 
     /// 判断软链或 Windows 重解析点。
-    pub(crate) fn is_link(meta: &Metadata) -> bool {
-        paths::is_link(meta)
-    }
+    pub(crate) use super::paths::is_symlink_or_reparse as is_link;
 
     /// 建立私有目录树。
     pub(crate) fn ensure_tree(root: &Path, children: &[&str]) -> DmcResult<()> {
@@ -135,6 +139,47 @@ pub(crate) mod clone_io {
         MetadataDir::open(root)?.read_bounded(name, limit)
     }
 
+    /// Reopen every component below the data root without following links. The clone
+    /// lifecycle has already checked the metadata identity under the target lock.
+    fn managed_clone(root: &Path) -> DmcResult<MetadataDir> {
+        let invalid = || DmcError::sandbox_violation("Expected a managed clone directory");
+        let id = root
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(invalid)?;
+        let collection = root.parent().ok_or_else(invalid)?;
+        if collection.file_name().and_then(|s| s.to_str()) != Some("clones") {
+            return Err(invalid());
+        }
+        MetadataDir::open(collection.parent().ok_or_else(invalid)?)?
+            .child("clones")?
+            .child(id)
+    }
+
+    const BISECT: &str = "bisect.json";
+
+    pub(crate) fn read_bisect(root: &Path, limit: u64) -> DmcResult<Option<Vec<u8>>> {
+        let clone = managed_clone(root)?;
+        match clone
+            .child(".dmc")
+            .and_then(|dir| dir.read_bounded(BISECT, limit))
+        {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(err) if err.code == crate::ErrorCode::NotFound => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    pub(crate) fn write_bisect(root: &Path, bytes: &[u8]) -> DmcResult<()> {
+        managed_clone(root)?
+            .ensure_directory(".dmc")?
+            .replace(BISECT, bytes)
+    }
+
+    pub(crate) fn remove_bisect(root: &Path) -> DmcResult<()> {
+        managed_clone(root)?.child(".dmc")?.unlink(BISECT)
+    }
+
     /// 原子发布已完成的私有副本。
     pub(crate) fn publish(parent: &Path, temporary: &str, name: &str) -> DmcResult<()> {
         MetadataDir::open(parent)?.publish(temporary, name)
@@ -171,19 +216,21 @@ pub(crate) mod clone_io {
     }
 
     /// 经已验证的打开句柄复制，指纹吻合后才发布。
-    pub(crate) fn replace_file(
-        root: &Path,
-        rel: &str,
-        source: &mut File,
-        sha: &str,
-    ) -> DmcResult<()> {
+    pub fn replace_file(root: &Path, rel: &str, source: &mut File, sha: &str) -> DmcResult<()> {
         api_endpoint::copy_verified(&workspace::target(root, rel, true)?, source, sha)
+    }
+
+    /// Bind the same managed mods directory used by the no-replace rename.
+    pub(crate) fn bound_mods(root: &Path) -> DmcResult<super::dir_handle::BoundDir> {
+        super::dir_handle::BoundDir::from_metadata(
+            managed_clone(root)?.child("mods")?,
+            root.join("mods"),
+        )
     }
 
     /// 在副本模组目录内原子改名，不覆盖已有模组。
     pub(crate) fn rename_mod(root: &Path, from: &str, to: &str) -> DmcResult<()> {
-        let root = Rc::new(MetadataDir::open(root)?);
-        let mods = root.child("mods")?;
+        let mods = managed_clone(root)?.child("mods")?;
         let (from, to) = (from.strip_prefix("mods/"), to.strip_prefix("mods/"));
         match (from, to) {
             (Some(from), Some(to)) if !from.contains('/') && !to.contains('/') => {

@@ -201,6 +201,20 @@ impl MirrorRegistry {
             .unwrap_or(false)
     }
 
+    /// 按实际地址识别专属镜像，即使该镜像已关闭也不将它归入官方直连源。
+    pub(crate) fn explicit_provider(&self, url: &url::Url) -> Option<&'static str> {
+        if providers::is_bmclapi_host(url) {
+            return Some("bmclapi");
+        }
+        self.inner
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .entries
+            .values()
+            .find(|e| e.mirror.owns_url(url))
+            .map(|e| e.mirror.id())
+    }
+
     /// 获取指定镜像源当前的取消令牌副本；未注册时返回 `None`。
     pub fn mirror_cancel_token(&self, mirror_id: &str) -> Option<CancellationToken> {
         self.inner
@@ -216,6 +230,17 @@ impl MirrorRegistry {
             .ok()
             .map(|g| g.entries.values().any(|e| e.enabled))
             .unwrap_or(false)
+    }
+
+    pub(crate) fn has_multiple_active_mirrors(&self) -> bool {
+        self.inner.read().is_ok_and(|guard| {
+            guard
+                .entries
+                .values()
+                .filter(|entry| entry.enabled)
+                .nth(1)
+                .is_some()
+        })
     }
 
     /// 返回当前所有已启用镜像的快照列表，按「生效优先级降序 -> `priority_order` 顺序 -> `id` 字典序」稳定排列。

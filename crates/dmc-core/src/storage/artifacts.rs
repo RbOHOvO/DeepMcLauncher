@@ -1,7 +1,7 @@
 //! 按可信会话隔离脱敏工具产物，支持流式分页和有界保留。
 
 use std::fs::{self, File};
-use std::io::{self, BufReader, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Mutex, MutexGuard};
@@ -39,7 +39,7 @@ mod fork;
 #[path = "artifacts_line.rs"]
 mod line;
 
-use line::read_bounded_line;
+use line::scan_artifact_page;
 
 /// 数据根内的会话产物存储。
 #[derive(Clone, Debug)]
@@ -151,6 +151,18 @@ impl ArtifactStore {
         offset_line: usize,
         limit_lines: usize,
     ) -> DmcResult<ArtifactPage> {
+        self.read_artifact_page_filtered(session_id, artifact_id, offset_line, limit_lines, None)
+    }
+
+    /// 读取可信会话产物；传入非空 `query` 时按不区分大小写关键词流式过滤并附 `L<0-based行号>:` 前缀。
+    pub fn read_artifact_page_filtered(
+        &self,
+        session_id: &str,
+        artifact_id: &str,
+        offset_line: usize,
+        limit_lines: usize,
+        query: Option<&str>,
+    ) -> DmcResult<ArtifactPage> {
         let session_id = id(session_id)?;
         let artifact_id = id(artifact_id)?;
         if !valid_artifact_id(artifact_id) {
@@ -166,41 +178,7 @@ impl ArtifactStore {
                 }
             })?
         };
-        let limit_lines = limit_lines.min(MAX_PAGE_LINES);
-        let end = offset_line.saturating_add(limit_lines);
-        let mut page = ArtifactPage {
-            artifact_id: artifact_id.into(),
-            offset_line,
-            limit_lines,
-            total_lines: 0,
-            has_more: false,
-            lines: Vec::new(),
-        };
-        let (mut reader, mut buf) = (
-            BufReader::new(file),
-            Vec::with_capacity(ARTIFACT_MAX_LINE_BYTES + 1),
-        );
-        let (mut page_bytes, mut budget_full) = (0usize, false);
-        while let Some(maybe_line) = read_bounded_line(
-            &mut reader,
-            (offset_line..end).contains(&page.total_lines) && !budget_full,
-            &mut buf,
-        )? {
-            if let Some(text) = maybe_line {
-                if !page.lines.is_empty()
-                    && page_bytes.saturating_add(text.len()) > ARTIFACT_MAX_PAGE_BYTES
-                {
-                    budget_full = true;
-                } else {
-                    page_bytes = page_bytes.saturating_add(text.len());
-                    budget_full = page_bytes >= ARTIFACT_MAX_PAGE_BYTES;
-                    page.lines.push(text);
-                }
-            }
-            page.total_lines += 1;
-        }
-        page.has_more = offset_line.saturating_add(page.lines.len()) < page.total_lines;
-        Ok(page)
+        scan_artifact_page(file, artifact_id, offset_line, limit_lines, query)
     }
 
     /// 清理超龄或超出总容量的产物，返回删除的文件数。
@@ -251,6 +229,29 @@ impl ArtifactStore {
             }
         }
         Ok(removed)
+    }
+
+    /// 在存储锁内校验 `.session-id` 归属后，经绑定目录句柄安全删除指定会话的全部外置产物。
+    pub fn delete_session_artifacts(&self, session_id: &str) -> DmcResult<bool> {
+        let session_id = id(session_id)?;
+        let _guard = lock()?;
+        let root = match self.open_root() {
+            Ok(root) => root,
+            Err(err) if err.code == ErrorCode::NotFound => return Ok(false),
+            Err(err) => return Err(err),
+        };
+        let path = self.root.join(session_id);
+        match fs::symlink_metadata(&path) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(err.into()),
+            Ok(meta) if !is_link(&meta) && meta.is_dir() => {}
+            Ok(_) => return Err(boundary_error()),
+        }
+        let session = root.child(session_id)?;
+        check_kind(&path.join(SESSION_OWNER), false, false)?;
+        check_owner(&session, session_id)?;
+        root.remove_dir_tree_bound(session_id)?;
+        Ok(true)
     }
 
     fn ensure_session(&self, session_id: &str) -> DmcResult<Rc<MetadataDir>> {

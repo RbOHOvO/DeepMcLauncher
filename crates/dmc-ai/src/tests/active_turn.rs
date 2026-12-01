@@ -9,7 +9,7 @@ async fn dropping_turn_waiter_cancels_before_the_task_releases_registration() {
     let cancel = CancellationToken::new();
     let map = Arc::new(StdMutex::new(BTreeMap::from([(
         id.clone(),
-        cancel.clone(),
+        SessionOpState::Running(cancel.clone()),
     )])));
     let active = ActiveTurnGuard {
         map: Arc::clone(&map),

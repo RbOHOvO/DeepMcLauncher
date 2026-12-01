@@ -17,7 +17,7 @@ fn stream_redaction_preserves_discriminants_and_field_names() {
         },
     )
     .publish(&core);
-    let text = events.try_recv().unwrap().payload;
+    let text = events.try_recv().unwrap().payload.clone();
     assert_eq!(text["kind"], "text");
     let decoded: AiStreamDeltaEvent = serde_json::from_value(text).unwrap();
     assert_eq!(
@@ -39,7 +39,7 @@ fn stream_redaction_preserves_discriminants_and_field_names() {
         },
     );
     result.publish(&core);
-    let payload = events.try_recv().unwrap().payload;
+    let payload = events.try_recv().unwrap().payload.clone();
     assert_eq!(payload["kind"], "tool_result");
     assert_eq!(payload["tool_name"], "provider-<REDACTED:test>");
     assert_eq!(payload["call_id"], "call_id");
@@ -63,7 +63,7 @@ fn stream_redaction_preserves_discriminants_and_field_names() {
         },
     )
     .publish(&core);
-    let payload = events.try_recv().unwrap().payload;
+    let payload = events.try_recv().unwrap().payload.clone();
     assert_eq!(payload["kind"], "tool_call");
     assert_eq!(payload["tool_name"], "provider-<REDACTED:test>");
 }

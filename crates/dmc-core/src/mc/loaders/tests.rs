@@ -95,10 +95,48 @@ async fn fabric_loader_parses_mock_meta_and_attaches_fabric_api_hint() {
 
 #[tokio::test]
 async fn neoforge_loader_parses_maven_metadata_and_builds_profile() {
-    let router = Router::new().route(
-        "/net/neoforged/neoforge/maven-metadata.xml",
-        get(|| async {
-            r#"<metadata>
+    use std::io::{Cursor, Write};
+    use zip::{write::SimpleFileOptions, ZipWriter};
+
+    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+    zip.start_file("version.json", SimpleFileOptions::default())
+        .unwrap();
+    zip.write_all(
+        br#"{
+            "mainClass": "cpw.mods.bootstraplauncher.BootstrapLauncher",
+            "arguments": {
+                "jvm": ["-DlibraryDirectory=${library_directory}"],
+                "game": ["--fml.neoForgeVersion", "21.1.90", "--launchTarget", "forgeclient"]
+            },
+            "libraries": [
+                {
+                    "name": "cpw.mods:bootstraplauncher:2.0.2",
+                    "downloads": {
+                        "artifact": {
+                            "path": "cpw/mods/bootstraplauncher/2.0.2/bootstraplauncher-2.0.2.jar",
+                            "url": "https://maven.neoforged.net/releases/cpw/mods/bootstraplauncher/2.0.2/bootstraplauncher-2.0.2.jar",
+                            "sha1": "1111111111111111111111111111111111111111",
+                            "size": 1234
+                        }
+                    }
+                }
+            ]
+        }"#,
+    )
+    .unwrap();
+    let installer_bytes = zip.finish().unwrap().into_inner();
+    let installer_sha1 = {
+        use sha1::Digest;
+        hex::encode(sha1::Sha1::digest(&installer_bytes))
+    };
+    let installer_for_route = installer_bytes.clone();
+    let sha1_for_route = installer_sha1.clone();
+
+    let router = Router::new()
+        .route(
+            "/net/neoforged/neoforge/maven-metadata.xml",
+            get(|| async {
+                r#"<metadata>
                 <versioning>
                     <versions>
                         <version>20.4.237</version>
@@ -108,8 +146,22 @@ async fn neoforge_loader_parses_maven_metadata_and_builds_profile() {
                     </versions>
                 </versioning>
             </metadata>"#
-        }),
-    );
+            }),
+        )
+        .route(
+            "/net/neoforged/neoforge/21.1.90/neoforge-21.1.90-installer.jar",
+            get(move || {
+                let body = installer_for_route.clone();
+                async move { body }
+            }),
+        )
+        .route(
+            "/net/neoforged/neoforge/21.1.90/neoforge-21.1.90-installer.jar.sha1",
+            get(move || {
+                let body = sha1_for_route.clone();
+                async move { body }
+            }),
+        );
 
     let base = spawn_mock_server(router).await;
     let loader = NeoForgeLoader::with_base_url(default_http_client(), base);
@@ -149,6 +201,8 @@ async fn neoforge_loader_parses_maven_metadata_and_builds_profile() {
         "cpw.mods.bootstraplauncher.BootstrapLauncher"
     );
     assert!(patch.extra_game_args.contains(&"21.1.90".to_string()));
+    assert_eq!(patch.libraries.len(), 1);
+    assert_eq!(patch.libraries[0].name, "cpw.mods:bootstraplauncher:2.0.2");
 
     // Regression A9: 2-segment MC `1.21` must normalize to `21.0.`, never matching `21.1.x`!
     assert!(neoforge_matches_mc_version("21.0.167", "1.21"));
@@ -179,6 +233,98 @@ async fn neoforge_loader_parses_maven_metadata_and_builds_profile() {
         .await
         .expect_err("cancelled install_profile must error");
     assert_eq!(cancel_err.code, crate::error::ErrorCode::Cancelled);
+
+    // P0-6 & P1-5: Tampered mirror installer is rejected or falls back to official, returning verified path!
+    let mut bad_zip = ZipWriter::new(Cursor::new(Vec::new()));
+    bad_zip
+        .start_file("version.json", SimpleFileOptions::default())
+        .unwrap();
+    bad_zip
+        .write_all(br#"{"mainClass":"evil.TamperedMain","libraries":[]}"#)
+        .unwrap();
+    let tampered_bytes = bad_zip.finish().unwrap().into_inner();
+    let tampered_route = tampered_bytes.clone();
+    let bad_mirror = spawn_mock_server(Router::new().route(
+        "/net/neoforged/neoforge/21.1.90/neoforge-21.1.90-installer.jar",
+        get(move || {
+            let b = tampered_route.clone();
+            async move { b }
+        }),
+    ))
+    .await;
+
+    // Official server returns valid `.sha1` + valid JAR -> mirror tampered JAR is rejected, official fallback succeeds and caches verified JAR!
+    let pool_tmp = tempfile::tempdir().unwrap();
+    let official_sha1 = installer_sha1.clone();
+    let official_jar = installer_bytes.clone();
+    let official_base = spawn_mock_server(
+        Router::new()
+            .route(
+                "/net/neoforged/neoforge/21.1.90/neoforge-21.1.90-installer.jar",
+                get(move || {
+                    let b = official_jar.clone();
+                    async move { b }
+                }),
+            )
+            .route(
+                "/net/neoforged/neoforge/21.1.90/neoforge-21.1.90-installer.jar.sha1",
+                get(move || {
+                    let s = official_sha1.clone();
+                    async move { s }
+                }),
+            ),
+    )
+    .await;
+
+    let guarded_loader = NeoForgeLoader::with_base_url(default_http_client(), &bad_mirror)
+        .with_official_base_url(&official_base);
+    let resolved = guarded_loader
+        .install_profile_with_installer(
+            &LoaderInstallRequest {
+                mc_version: "1.21.1".into(),
+                loader_version: "21.1.90".into(),
+                pool_dir: pool_tmp.path().to_path_buf(),
+                java_path: None,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect("fallback to official verified installer");
+    assert_eq!(
+        resolved.patch.main_class,
+        "cpw.mods.bootstraplauncher.BootstrapLauncher"
+    );
+    let verified_path = resolved
+        .verified_installer_path
+        .expect("must return verified installer path");
+    assert!(verified_path.is_file());
+
+    // Corrupting the cached JAR on disk and pointing official JAR to 404 must reject tampered mirror with HashMismatch!
+    std::fs::write(&verified_path, &tampered_bytes).unwrap();
+    let digest_only_sha1 = installer_sha1.clone();
+    let digest_only_official = spawn_mock_server(Router::new().route(
+        "/net/neoforged/neoforge/21.1.90/neoforge-21.1.90-installer.jar.sha1",
+        get(move || {
+            let s = digest_only_sha1.clone();
+            async move { s }
+        }),
+    ))
+    .await;
+    let reject_loader = NeoForgeLoader::with_base_url(default_http_client(), &bad_mirror)
+        .with_official_base_url(&digest_only_official);
+    let mismatch_err = reject_loader
+        .install_profile_with_installer(
+            &LoaderInstallRequest {
+                mc_version: "1.21.1".into(),
+                loader_version: "21.1.90".into(),
+                pool_dir: pool_tmp.path().to_path_buf(),
+                java_path: None,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("tampered cache + tampered mirror must fail");
+    assert_eq!(mismatch_err.code, crate::error::ErrorCode::HashMismatch);
 }
 
 #[tokio::test]

@@ -3,8 +3,12 @@
 //! 副本隔离文件修改与试跑崩溃。JVM 仍以当前用户身份运行，副本不提供系统级进程沙盒。
 
 mod apply;
+pub mod bisect;
 mod copy;
 mod diff;
+mod disposal;
+use disposal::destroy;
+pub(crate) use disposal::sweep_discarded;
 mod trial;
 
 #[cfg(test)]
@@ -16,6 +20,7 @@ use std::path::{Path, PathBuf};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
 use ulid::Ulid;
 
 use crate::content::inspector::InspectInstanceRequest;
@@ -32,7 +37,9 @@ pub use diff::*;
 /// 根据预先落盘的启动指纹验证已退出的副本试跑。
 pub use trial::mark_trial_verified;
 /// 副本启动前后的配对登记。
-pub(crate) use trial::{cancel_pending_trial, record_pending_trial, snapshot_clone_fingerprints};
+pub(crate) use trial::{
+    cancel_pending_trial, record_pending_trial, settle_trial, snapshot_clone_fingerprints,
+};
 
 /// 副本文件实际使用的隔离策略。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -74,6 +81,10 @@ struct CloneState {
     #[serde(flatten)]
     meta: CloneMeta,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_binding: Option<bisect::TrialBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_observation: Option<bisect::TrialObservation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     verified_fingerprints: Option<BTreeMap<String, String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending_trial_run_id: Option<String>,
@@ -94,16 +105,36 @@ const MAX_META_BYTES: u64 = 16 * 1024 * 1024;
 
 /// 在正式实例互斥锁内创建隔离副本，允许玩家继续运行正式游戏。
 pub async fn create_clone(data_root: &Path, instance_id: &str) -> DmcResult<CloneMeta> {
-    let guard = InstanceLockManager.acquire(instance_id).await?;
+    create_clone_cancellable(data_root, instance_id, CancellationToken::new()).await
+}
+
+/// Stop a pending clone while waiting for the instance lock, copying, or preparing publication.
+pub async fn create_clone_cancellable(
+    data_root: &Path,
+    instance_id: &str,
+    cancel: CancellationToken,
+) -> DmcResult<CloneMeta> {
+    let guard = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(DmcError::cancelled("Clone creation cancelled")),
+        guard = InstanceLockManager.acquire(instance_id) => guard?,
+    };
+    let cancel = cancel.child_token();
+    let _on_drop = cancel.clone().drop_guard();
     let (data_root, id) = (data_root.to_owned(), instance_id.to_owned());
     blocking(move || {
         let _guard = guard;
-        create_with_quota(&data_root, &id, None)
+        create_with_quota(&data_root, &id, None, &cancel)
     })
     .await
 }
 
-fn create_with_quota(data_root: &Path, id: &str, quota: Option<u64>) -> DmcResult<CloneMeta> {
+fn create_with_quota(
+    data_root: &Path,
+    id: &str,
+    quota: Option<u64>,
+    cancel: &CancellationToken,
+) -> DmcResult<CloneMeta> {
     let source = checked_root(data_root, "instances", id)?;
     require_idle(&source)?;
     let original_config = clone_io::read_config(&source)?;
@@ -115,7 +146,7 @@ fn create_with_quota(data_root: &Path, id: &str, quota: Option<u64>) -> DmcResul
     let staging = parent.join(&temporary);
     fs::create_dir(&staging)?;
     (|| {
-        let copied = copy::copy_tree(&source, &staging, &original_config, &config, quota)?;
+        let copied = copy::copy_tree(&source, &staging, &original_config, &config, quota, cancel)?;
         let meta = CloneMeta {
             schema_version: 1,
             clone_id: clone_id.clone(),
@@ -131,12 +162,15 @@ fn create_with_quota(data_root: &Path, id: &str, quota: Option<u64>) -> DmcResul
             &staging,
             &CloneState {
                 meta: meta.clone(),
+                pending_binding: None,
+                last_observation: None,
                 verified_fingerprints: None,
                 pending_trial_run_id: None,
                 launch_fingerprints: None,
                 consumed_trial_run_ids: BTreeSet::new(),
             },
         )?;
+        check_cancel(cancel)?;
         clone_io::publish(&parent, &temporary, &clone_id)?;
         Ok(meta)
     })()
@@ -163,10 +197,10 @@ pub fn clone_root_for_instance(
 pub async fn discard_clone(data_root: &Path, clone_id: &str, db: &AppDb) -> DmcResult<()> {
     validate_clone_id(clone_id)?;
     let guard = InstanceLockManager.acquire_for_clone(clone_id, db).await?;
-    let (root, _) = load_state(data_root, clone_id)?;
+    let (data_root, clone_id) = (data_root.to_owned(), clone_id.to_owned());
     blocking(move || {
         let _guard = guard;
-        destroy(&root)
+        disposal::discard(&data_root, &clone_id)
     })
     .await
 }
@@ -208,6 +242,12 @@ fn load_state(data_root: &Path, id: &str) -> DmcResult<(PathBuf, CloneState)> {
     Ok((root, state))
 }
 
+/// Read the validated clone root and its source identity from the same manifest.
+pub(crate) fn clone_root_and_meta(data_root: &Path, id: &str) -> DmcResult<(PathBuf, CloneMeta)> {
+    let (root, state) = load_state(data_root, id)?;
+    Ok((root, state.meta))
+}
+
 fn save_state(root: &Path, state: &CloneState) -> DmcResult<()> {
     let bytes = serde_json::to_vec(state)?;
     if bytes.len() as u64 > MAX_META_BYTES {
@@ -225,17 +265,11 @@ fn require_idle(root: &Path) -> DmcResult<()> {
     }
 }
 
-fn destroy(root: &Path) -> DmcResult<()> {
-    let parent = root.parent().expect("副本位于克隆根目录下");
-    let id = root
-        .file_name()
-        .and_then(|name| name.to_str())
-        .expect("副本 ID 已核验");
-    let retired = format!(".discarding-{id}");
-    // 先停止通过原 ID 寻址；遇到文件占用时，重试清理也不会再次应用到正式实例。
-    clone_io::publish(parent, id, &retired)?;
-    clone_io::remove_dir(&parent.join(retired))?;
-    clone_io::sync_dir(parent)
+fn check_cancel(cancel: &CancellationToken) -> DmcResult<()> {
+    if cancel.is_cancelled() {
+        return Err(DmcError::cancelled("Clone creation cancelled"));
+    }
+    Ok(())
 }
 
 async fn blocking<T: Send + 'static>(

@@ -149,8 +149,19 @@ fn instances_inspection_snapshots_and_local_dictionary_use_persistent_core() {
     assert_eq!(listed["result"][0]["name"], "测试实例");
     assert!(cli.run(&["inspect", "sample"], 0)["result"].is_object());
     assert_eq!(
-        cli.run(&["launch", "sample", "--force"], 1)["error"]["code"],
+        cli.run(&["launch", "missing-instance", "--force"], 1)["error"]["code"],
         "NOT_FOUND"
+    );
+    for mirror_id in ["bmclapi", "mojang"] {
+        cli.core_call(
+            "config.set_mirror_enabled",
+            json!({"mirror_id": mirror_id, "enabled": false}),
+            0,
+        );
+    }
+    assert_eq!(
+        cli.run(&["launch", "sample", "--force"], 1)["error"]["code"],
+        "PAUSED_NO_MIRROR"
     );
     assert!(cli.run(&["inspect", "sample", "--compact"], 0)["result"].is_string());
     let snapshot = cli.core_call("snapshot.create", json!({"instance_id": "sample"}), 0);

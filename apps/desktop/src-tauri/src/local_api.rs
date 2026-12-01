@@ -8,6 +8,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use dmc_ai::DesktopBridge;
 use dmc_core::storage::{
     generate_api_token, read_api_endpoint, remove_api_endpoint_if_pid, write_api_endpoint,
     ApiEndpointInfo,
@@ -29,24 +30,29 @@ static ENDPOINT_LIFECYCLE: Mutex<()> = Mutex::new(());
 /// 路由共享的指令调度、端点凭据与关闭信号。
 #[derive(Clone)]
 struct LocalApiState {
+    bridge: DesktopBridge,
     dispatcher: Arc<CommandDispatcher>,
     endpoint: Arc<ApiEndpointInfo>,
     shutdown: CancellationToken,
     tasks: TaskTracker,
+    active_work: crate::lifecycle::ActiveWork,
 }
 
 impl LocalApiState {
     /// 共享桌面桥接派生的 HTTP 调度器，发布端点前登记脱敏口令。
-    fn new(dispatcher: Arc<CommandDispatcher>, endpoint: ApiEndpointInfo) -> Self {
-        dispatcher
+    fn new(bridge: DesktopBridge, endpoint: ApiEndpointInfo) -> Self {
+        let dispatcher = bridge.local_http_dispatcher();
+        bridge
             .core()
             .redactor()
             .register("api_token", &endpoint.token);
         Self {
+            bridge,
             dispatcher,
             endpoint: Arc::new(endpoint),
             shutdown: CancellationToken::new(),
             tasks: TaskTracker::new(),
+            active_work: Default::default(),
         }
     }
 }
@@ -122,12 +128,7 @@ async fn call(
             )
         }
     };
-    let name = request.command.to_ascii_lowercase();
-    if is_forbidden_http_command(&name)
-        || ["resolve_l3", "resolve_feedback", "resolve_ai_feedback"]
-            .iter()
-            .any(|part| name.contains(part))
-    {
+    if is_approval_decision(&request.command) {
         return failure(
             StatusCode::FORBIDDEN,
             DmcError::approval_denied("审批决议只能由桌面界面提交。"),
@@ -136,15 +137,31 @@ async fn call(
     let cancel = state.shutdown.child_token();
     let _disconnect = cancel.clone().drop_guard();
     // 断线时通知任务取消，已进入提交阶段的核心事务仍可完成。
-    let task = state
-        .tasks
-        .spawn(async move { state.dispatcher.dispatch(request, cancel).await });
+    let work = crate::lifecycle::WorkGuard::register(&state.active_work, &request.command);
+    let task = state.tasks.spawn(async move {
+        let _work = work;
+        if request.command.starts_with("ai.") {
+            state.bridge.invoke_desktop(request, cancel).await
+        } else {
+            state.dispatcher.dispatch(request, cancel).await
+        }
+    });
     let response = match task.await {
         Ok(Ok(value)) => CallResponse::success(value),
         Ok(Err(error)) => CallResponse::failure(error),
         Err(_) => CallResponse::failure(DmcError::internal("本机命令任务异常结束。")),
     };
     Json(response).into_response()
+}
+
+fn is_approval_decision(command: &str) -> bool {
+    // Normalize only for denial. Dispatch always uses the exact registered command.
+    let name: String = command
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    is_forbidden_http_command(&name) || ["feedback", "l3"].iter().any(|part| name.contains(part))
 }
 
 fn failure(status: StatusCode, error: DmcError) -> Response {
@@ -159,18 +176,14 @@ pub(super) struct LocalApiHandle {
 
 impl LocalApiHandle {
     // 调用方已经绑定随机端口，且 dispatcher 持有 AppCore 的跨进程排他锁。
-    pub(super) fn publish(
-        app_dir: &Path,
-        dispatcher: Arc<CommandDispatcher>,
-        port: u16,
-    ) -> DmcResult<Self> {
+    pub(super) fn publish(app_dir: &Path, bridge: DesktopBridge, port: u16) -> DmcResult<Self> {
         let endpoint = ApiEndpointInfo {
             port,
             token: generate_api_token(),
             pid: std::process::id(),
             version: env!("CARGO_PKG_VERSION").into(),
         };
-        let state = LocalApiState::new(dispatcher, endpoint);
+        let state = LocalApiState::new(bridge, endpoint);
         {
             let _guard = ENDPOINT_LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
             write_api_endpoint(app_dir, &state.endpoint)?;
@@ -183,6 +196,14 @@ impl LocalApiHandle {
 
     pub(super) fn router(&self) -> Router {
         build_local_api_router(self.state.clone())
+    }
+
+    pub(super) fn active_work(&self) -> crate::lifecycle::ActiveWork {
+        self.state.active_work.clone()
+    }
+
+    pub(super) fn cancel(&self) {
+        self.state.shutdown.cancel();
     }
 
     fn stop(&self) -> DmcResult<()> {
@@ -208,10 +229,10 @@ impl Drop for LocalApiHandle {
 
 pub(super) async fn spawn_local_api_server(
     app_dir: &Path,
-    dispatcher: Arc<CommandDispatcher>,
+    bridge: DesktopBridge,
 ) -> DmcResult<LocalApiHandle> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-    let handle = LocalApiHandle::publish(app_dir, dispatcher, listener.local_addr()?.port())?;
+    let handle = LocalApiHandle::publish(app_dir, bridge, listener.local_addr()?.port())?;
     let router = handle.router();
     let shutdown = handle.state.shutdown.clone();
     let endpoint = Arc::clone(&handle.state.endpoint);

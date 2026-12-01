@@ -36,6 +36,8 @@ pub enum ErrorCode {
     InstanceBusy,
     /// 应用副本或启动准备期间，正式实例配置已被其他写者并发修改。
     CloneBaseConflict,
+    /// An active bisection owns this clone’s mod mask.
+    BisectActive,
     /// 已审批的具体内容与当前状态不一致。
     Conflict,
     /// 快照回滚预检发现所需本地绝版文件已缺失，已中止以防半残。
@@ -76,6 +78,7 @@ impl ErrorCode {
             Self::CredentialsInsecurePermissions => "CREDENTIALS_INSECURE_PERMISSIONS",
             Self::InstanceBusy => "INSTANCE_BUSY",
             Self::CloneBaseConflict => "CLONE_BASE_CONFLICT",
+            Self::BisectActive => "BISECT_ACTIVE",
             Self::Conflict => "CONFLICT",
             Self::RollbackMissingFiles => "ROLLBACK_MISSING_FILES",
             Self::DepConflict => "DEP_CONFLICT",
@@ -121,6 +124,9 @@ pub struct DmcError {
     /// 可选的下一步纠偏建议（供界面引导与 AI 自纠错）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hint: Option<String>,
+    /// Whether a failed mutation actually restored its previous configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rolled_back: Option<bool>,
 }
 
 impl DmcError {
@@ -131,6 +137,7 @@ impl DmcError {
             message: message.into(),
             retryable: false,
             hint: None,
+            rolled_back: None,
         }
     }
 
@@ -141,6 +148,7 @@ impl DmcError {
             message: message.into(),
             retryable: true,
             hint: None,
+            rolled_back: None,
         }
     }
 
