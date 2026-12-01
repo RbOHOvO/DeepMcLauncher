@@ -8,7 +8,7 @@ export const config: AppConfig = {
     bmclapi: { enabled: true, priority: 100 }, mojang: { enabled: true, priority: 10 },
     priority_order: ["bmclapi", "mojang"],
   },
-  network: { doh_enabled: false, proxy_kind: "direct", max_concurrency: 16, user_agent: "DeepMinecraft/0.1.0" },
+  network: { doh_enabled: false, proxy_kind: "direct", max_concurrency: 16, user_agent: "DeepMinecraft/1.0.0" },
   accounts: [
     { id: "preview-player", username: "Rubidium", kind: "microsoft",
       uuid: "00000000-0000-4000-8000-000000000001", updated_at: "2026-01-01T00:00:00Z" },

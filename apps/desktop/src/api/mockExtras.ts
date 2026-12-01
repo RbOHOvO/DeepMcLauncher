@@ -179,11 +179,11 @@ export function previewExternalMcVersions(mc_dir: string): ExternalMcScanResult 
 export function previewCheckUpdate(feedUrl: string | undefined, deferredByRunningGame: boolean): AppUpdateCheckResult {
   const custom = feedUrl?.trim();
   const releaseUrl = custom
-    ? `${new URL(custom).origin}/releases/v0.2.0`
-    : "https://github.com/DeepMinecraft/DeepMinecraft/releases/tag/v0.2.0";
+    ? `${new URL(custom).origin}/releases/v1.1.0`
+    : "https://github.com/RbOHOvO/DeepMcLauncher/releases/tag/v1.1.0";
   return {
-    current_version: "0.1.0",
-    latest_version: "0.2.0",
+    current_version: "1.0.0",
+    latest_version: "1.1.0",
     update_available: true,
     published_at: "2026-11-27T12:00:00Z",
     changelog: [

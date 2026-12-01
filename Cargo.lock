@@ -1163,7 +1163,7 @@ dependencies = [
 
 [[package]]
 name = "dmc-ai"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -1188,7 +1188,7 @@ dependencies = [
 
 [[package]]
 name = "dmc-cli"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "axum",
  "clap",
@@ -1204,7 +1204,7 @@ dependencies = [
 
 [[package]]
 name = "dmc-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "aho-corasick",
  "async-trait",
@@ -1248,7 +1248,7 @@ dependencies = [
 
 [[package]]
 name = "dmc-desktop"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "axum",
  "base64 0.22.1",

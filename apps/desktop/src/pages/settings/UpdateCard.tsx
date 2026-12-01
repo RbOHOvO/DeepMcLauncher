@@ -5,7 +5,7 @@ import type { AppUpdateCheckResult } from "@/api/types";
 import { copyToClipboard } from "@/pages/assistant/assistantMenus";
 import { useAppActions, useAppSelector } from "@/state/store";
 
-const FALLBACK_VERSION = "0.1.0";
+const FALLBACK_VERSION = "1.0.0";
 
 function safeOrigin(url: string): string | undefined {
   try {
